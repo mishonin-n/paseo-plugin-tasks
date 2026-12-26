@@ -94,8 +94,10 @@ export function chainProjects(store: TasksApiStore, chain: ChainConfig): Project
 // Owner replies wake the chain (§10.3): tasks that wait on the owner carry their comments.
 const OWNER_WAIT_LABEL_KEYS = ["question", "owner", "approve"] as const;
 
-function taskView(store: TasksApiStore, task: Task, prefix: string, withComments: boolean, ownerLabels: readonly string[] = []): TaskView {
+function taskView(store: TasksApiStore, task: Task, prefix: string, withComments: boolean, ownerLabels: readonly string[] = [], epicLabel = "epic"): TaskView {
   const labels = store.tasks.listLabelsForTask(task.id).map((l) => l.name);
+  // An epic in In Review waits for its plan's approval: the plan is in the description (PLG-49).
+  const planUnderReview = task.status === "in_review" && labels.includes(epicLabel);
   const waitsForOwner = task.status === "on_hold" || labels.some((l) => ownerLabels.includes(l));
   withComments ||= waitsForOwner;
   return {
@@ -109,6 +111,7 @@ function taskView(store: TasksApiStore, task: Task, prefix: string, withComments
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
     labels,
+    ...(planUnderReview ? { description: task.description ?? "" } : {}),
     stopped: task.attention === "stopped",
     threads: store.tasks.listTaskThreads(task.id).map((t) => ({
       threadId: t.threadId,
@@ -175,7 +178,7 @@ export async function buildSnapshot(input: SnapshotInput): Promise<ChainSnapshot
   for (const project of projects) {
     for (const task of store.tasks.listTasks({ projectId: project.id })) {
       const withComments = openTaskIds.has(task.id) || task.status === "in_review" || task.key.toUpperCase() === homeKey;
-      tasks.push(taskView(store, task, project.prefix, withComments, ownerLabels));
+      tasks.push(taskView(store, task, project.prefix, withComments, ownerLabels, labelName(config, "epic")));
     }
   }
   let home = tasks.find((t) => t.key.toUpperCase() === homeKey) ?? null;

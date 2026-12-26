@@ -31,6 +31,8 @@ export interface TaskView {
   createdAt: string;
   updatedAt: string;
   labels: string[];
+  // Only for an epic in In Review: its plan (PLG-49).
+  description?: string;
   stopped: boolean;
   threads: ThreadView[];
   comments: CommentView[];
@@ -81,7 +83,7 @@ export interface ChainSnapshot {
   dryRun: boolean;
 }
 
-export type LaunchKind = "executor" | "reviewer" | "handoff";
+export type LaunchKind = "executor" | "reviewer" | "handoff" | "product";
 
 export type Action =
   | { kind: "closeRun"; runId: string; outcome: RunOutcome; detail?: string; reportCommentId?: string | null; suggestion?: string | null }
@@ -113,6 +115,8 @@ export type Action =
       ownerReplies?: string[];
       ownerSeen?: string;
     }
+  // The product of a direction answers questions from below (PLG-49); the run sits on the first task.
+  | { kind: "launchProduct"; prefix: string; presetName: string; why?: string; attempt: number; taskIds: string[] }
   | { kind: "send"; agentId: string; text: string; onceKey: string; nudgeTaskId?: string; nudgeRunId?: string; nudgeTurns?: number }
   // channel "decision": the owner must decide, sent batched; "digest": automation trouble, daily digest.
   // holdMinutes: counts only while re-emitted for that long (a permission still hanging).

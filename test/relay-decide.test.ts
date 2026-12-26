@@ -498,7 +498,7 @@ describe("relay: review in In Review (§14)", () => {
     const t = inReview([comment({ threadId: r.agentId, body: "Вердикт: приёмка владельца — видят пользователи" })]);
     const actions = decide(snap({ tasks: [t], openRuns: [r] }));
     expect(of(actions, "setStatus")[0]!.addLabels).toEqual(["approve"]);
-    expect(of(actions, "notify")).toEqual([expect.objectContaining({ channel: "decision", message: expect.stringContaining("«Task PLG-5» (PLG-5): проверяющий просит вашей приёмки") })]);
+    expect(of(actions, "notify")).toEqual([expect.objectContaining({ channel: "decision", message: expect.stringContaining("«Task PLG-5» (PLG-5): приёмка: решает директор") })]);
 
     const done = { ...r, endedAt: iso(10 * MIN), outcome: "owner" as const, startedAt: iso(20 * MIN) };
     const runs = new Map([["t-PLG-5", [done]]]);

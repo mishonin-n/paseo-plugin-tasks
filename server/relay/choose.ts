@@ -8,7 +8,7 @@ import type { PresetView } from "./model";
 import { providerKey, type ProviderLimit } from "./provider-limit";
 import { clock } from "./time";
 
-export type LaunchRole = "executor" | "reviewer" | "handoff";
+export type LaunchRole = "executor" | "reviewer" | "handoff" | "product";
 
 export interface PresetRequest {
   role: LaunchRole;
@@ -39,7 +39,7 @@ export interface ChooseContext {
   timeZone?: string;
 }
 
-export type PresetMiss = "no-project" | "no-reviewer";
+export type PresetMiss = "no-project" | "no-reviewer" | "no-product";
 
 export function choosePreset(request: PresetRequest, ctx: ChooseContext): PresetChoice | PresetMiss {
   const choice = chooseByConfig(request, ctx);
@@ -62,6 +62,11 @@ function chooseByConfig(request: PresetRequest, ctx: ChooseContext): PresetChoic
   if (request.role === "handoff") {
     const { preset, fallbackPreset } = ctx.chain.handoff;
     return request.attempt > 1 ? retry(preset, fallbackPreset) : pick(preset, "заготовка передающего");
+  }
+  if (request.role === "product") {
+    if (!ctx.chain.product) return "no-product";
+    const { preset, fallbackPreset } = ctx.chain.product;
+    return request.attempt > 1 ? retry(preset, fallbackPreset) : pick(preset, "заготовка продакта");
   }
   const cfg = request.prefix ? ctx.chain.executors[request.prefix] ?? null : null;
   if (!cfg) return "no-project";
@@ -119,6 +124,7 @@ function candidates(request: PresetRequest, ctx: ChooseContext): string[] {
   const chainOf = (preset: string, fallback: string | null) => [preset, ...(fallback ? [fallback] : []), ...ownFallbacks(preset), ...ownFallbacks(fallback)];
   let list: string[];
   if (request.role === "handoff") list = chainOf(ctx.chain.handoff.preset, ctx.chain.handoff.fallbackPreset);
+  else if (request.role === "product") list = ctx.chain.product ? chainOf(ctx.chain.product.preset, ctx.chain.product.fallbackPreset) : [];
   else {
     const cfg = request.prefix ? ctx.chain.executors[request.prefix] : undefined;
     if (!cfg) return [];

@@ -26,6 +26,9 @@ remembers a provider's "usage limit" refusal for 30 minutes and sends fresh laun
 provider's preset meanwhile (`server/relay/provider-limit.ts`, PLG-36).
 relay.json `version: 2` is one board for every project (`server/relay/config.ts` reads it into one chain,
 `server/relay/board.ts` resolves the projects on each pass); `version: 1` chains are still read.
+Lists of questions (PLG-49, design §19e): `server/relay/ladder.ts` reads the answers of the
+director and the product; a «Вопрос:» wakes the product of the task's project (run role `product`,
+preset `presets.product`); notifications go by channel through relay.json `notify`.
 Pause, resume and status live in `server/relay/control.ts` (pause state in `relay_chain_state`,
 relay.json `paused` is only the default). It watches task changes by wrapping methods of the `domain` object at start-up
 (`watchDomain`), so `server/domain.ts` is not edited.

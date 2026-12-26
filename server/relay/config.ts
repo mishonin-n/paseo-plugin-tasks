@@ -37,6 +37,8 @@ const chainSchema = z.object({
   }),
   // Epic lead: stage 4, accepted and ignored for now.
   lead: z.unknown().optional(),
+  // Product of a direction (PLG-49): woken by questions from below, one per project at a time.
+  product: z.object({ preset: z.string().min(1), fallbackPreset: z.string().nullable().default(null) }).nullable().default(null),
   executors: z.record(z.string(), executorSchema),
   limits: z.object({
     launchesPerDay: z.number().int().min(0).default(20),
@@ -51,6 +53,31 @@ const chainSchema = z.object({
   askLeadHoldMinutes: z.number().min(1).default(30),
   archiveHandoffAgents: z.boolean().default(true),
 });
+
+// Notification routes by channel (lists of questions, PLG-49): "decision" — what the next step of the
+// ladder (the director) must decide; "digest" — automation trouble; "urgent" — Telegram to the owner.
+// A route is a command (`{taskKey}`, `{message}` in its parts) or { command, batch }: batch false sends
+// every notice on its own at once (an inbox file needs no 15-minute batches or a daily digest).
+// A channel without a route uses notifyCommand.
+const routeSchema = z.union([
+  z.array(z.string()).min(1).transform((command) => ({ command, batch: true })),
+  z.object({ command: z.array(z.string()).min(1), batch: z.boolean().default(true) }),
+]);
+const notifySchema = z.object({
+  decision: routeSchema.optional(),
+  digest: routeSchema.optional(),
+  urgent: routeSchema.optional(),
+}).default({});
+export type NotifyRoute = { command: string[]; batch: boolean };
+
+// Who answers questions besides the owner (lists of questions, PLG-49). A comment that starts with
+// one of these words and a colon («Директор: …», «Директор 27.12: …», «Ответ директора: …») is that
+// role's answer. `accept`: roles whose «да» accepts a result or an epic plan.
+const ladderSchema = z.object({
+  answer: z.array(z.string().min(1)).default(["директор", "продакт"]),
+  accept: z.array(z.string().min(1)).default(["директор"]),
+}).default({ answer: ["директор", "продакт"], accept: ["директор"] });
+export type LadderConfig = z.infer<typeof ladderSchema>;
 
 const DEFAULT_SKILLS = {
   executor: "relay-executor",
@@ -69,6 +96,9 @@ const boardPresetsSchema = z.object({
   reviewers: z.array(z.string().min(1)).default([]),
   handoff: z.string().min(1),
   handoffFallback: z.string().nullable().default(null),
+  // Product of a direction (skill skills.lead): answers «Вопрос:» of executors and reviewers (PLG-49).
+  product: z.string().min(1).nullable().default(null),
+  productFallback: z.string().nullable().default(null),
   byProject: z.record(z.string(), z.object({
     executor: z.string().min(1).optional(),
     executorFallback: z.string().nullable().optional(),
@@ -93,6 +123,8 @@ const boardSchema = z.object({
   homeTask: z.string().min(1),
   planFile: z.string().nullable().default(null),
   notifyCommand: z.array(z.string()).min(1).nullable().default(null),
+  notify: notifySchema,
+  ladder: ladderSchema,
   presets: boardPresetsSchema,
   triageBatch: z.number().int().min(1).default(10),
   limits: z.object({
@@ -119,6 +151,8 @@ export type LabelKey = (typeof LABEL_KEYS)[number];
 const relaySchema = z.object({
   version: z.literal(1),
   notifyCommand: z.array(z.string()).min(1).nullable().default(null),
+  notify: notifySchema,
+  ladder: ladderSchema,
   maxAgents: z.number().int().min(0).default(3),
   urgentExtra: z.number().int().min(0).default(1),
   skills: z.object({
@@ -161,6 +195,8 @@ function boardToRelay(board: z.infer<typeof boardSchema>): unknown {
   return {
     version: 1,
     notifyCommand: board.notifyCommand,
+    notify: board.notify,
+    ladder: board.ladder,
     maxAgents: board.maxAgents,
     urgentExtra: board.urgentExtra,
     ...(board.skills ? { skills: board.skills } : {}),
@@ -179,6 +215,7 @@ function boardToRelay(board: z.infer<typeof boardSchema>): unknown {
       planFile: board.planFile,
       handoff: { preset: presets.handoff, fallbackPreset: presets.handoffFallback, triageBatch: board.triageBatch },
       lead: board.lead,
+      product: presets.product ? { preset: presets.product, fallbackPreset: presets.productFallback } : null,
       executors,
       limits: board.limits,
       workHours: board.workHours,
@@ -281,4 +318,11 @@ export function readRelayConfig(dataDir: string): RelayConfigResult {
 
 export function labelName(config: RelayConfig, key: LabelKey): string {
   return config.labels[key] ?? key;
+}
+
+// The route of a channel: its own, else notifyCommand (batched as before); null — nowhere to send.
+export function notifyRoute(config: RelayConfig, channel: "decision" | "digest" | "urgent"): NotifyRoute | null {
+  const own = config.notify[channel];
+  if (own) return own;
+  return config.notifyCommand ? { command: config.notifyCommand, batch: true } : null;
 }

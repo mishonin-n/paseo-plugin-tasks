@@ -4,14 +4,18 @@ import { STATUS_LABELS, TASK_PRIORITIES, type TaskStatus } from "../../shared/co
 import { choosePreset, type PresetRequest } from "./choose";
 import { labelName, type LabelKey } from "./config";
 import type { Action, ChainSnapshot, CommentView, TaskView } from "./model";
-import { isOwnerYes, ownerAnswerFor, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
+import { isOwnerComment, ownerAnswers, planDecision, questionRemoved, questionSince, upperAnswers } from "./ladder";
+import { isOwnerYes, toDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
 import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
 
 export { nextReviewPreset, pickReviewPreset } from "./choose";
+export { isOwnerComment, ownerAnswers } from "./ladder";
 import { isLimitRefusal, providerKey, providerLimits, PROVIDER_LIMIT_MINUTES } from "./provider-limit";
 import { dayKey, inWorkHours } from "./time";
 
 const WORKING = new Set(["running", "initializing"]);
+// A question from below starts with «Вопрос:» (owner-zones).
+const QUESTION_LINE = /^[\s*_]*Вопрос[\s*_]*:[\s*_]*/i;
 const MINUTE = 60_000;
 
 export interface QueueItem {
@@ -111,8 +115,9 @@ export function decide(s: ChainSnapshot): Action[] {
     touched.add(run.taskId);
     actions.push({ kind: "closeRun", runId: run.id, outcome, ...extra });
   };
-  // Owner notifications (rule of 2026-12-26, §19d): "decision" — only what the owner must decide,
-  // human text, batched; "digest" — automation trouble, one line in a daily digest. The rest is the feed.
+  // Notifications (§19d; lists of questions, PLG-49): "decision" — what the next step of the ladder
+  // (the director) must decide, human text; "digest" — automation trouble. Routes: relay.json `notify`.
+  // The rest is the feed.
   const decision = (task: TaskView, message: string, onceKey: string) =>
     actions.push({ kind: "notify", channel: "decision", taskKey: task.key, message: `«${task.title}» (${task.key}): ${message}`, onceKey });
   const digest = (taskKey: string, message: string, onceKey: string, holdMinutes?: number) =>
@@ -306,7 +311,7 @@ export function decide(s: ChainSnapshot): Action[] {
       } else if (verdict.verdict === "owner") {
         close(run, "owner", { detail: verdict.why, reportCommentId: lastOwn?.id ?? null });
         setStatus(task, { add: ["approve"] });
-        decision(task, `проверяющий просит вашей приёмки${verdict.why ? ` — ${verdict.why}` : ""}. Ответьте «да» — задача будет Done, или напишите, что поправить.`, `notify:owner:${run.id}`);
+        decision(task, `приёмка: решает директор${verdict.why ? ` — ${verdict.why}` : ""} (проверяющий просит приёмки выше; владелец — если в результате его зона). «Директор: да» в задаче — Done, «Директор: …» с замечаниями — на доработку.`, `notify:owner:${run.id}`);
       } else {
         const returns = allRuns(task.id).filter((r) => r.role === "reviewer" && r.outcome === "returned").length + 1;
         close(run, "returned", { reportCommentId: lastOwn?.id ?? null, detail: `возврат ${returns}` });
@@ -319,9 +324,9 @@ export function decide(s: ChainSnapshot): Action[] {
             kind: "comment",
             taskId: task.id,
             onceKey: `rework-limit:${run.id}`,
-            body: `Эстафета: проверяющий вернул задачу ${returns}-й раз, а возвратов не больше ${chain.limits.maxReworks}. Третий круг не запускаю — решение за владельцем.\n\nЗамечания по кругам:\n${history.join("\n")}`,
+            body: `Эстафета: проверяющий вернул задачу ${returns}-й раз, а возвратов не больше ${chain.limits.maxReworks}. Третий круг не запускаю — решение за директором (лестница вопросов): «Директор: принять как есть», «Директор: вернуть — что сделать» или отменить задачу.\n\nЗамечания по кругам:\n${history.join("\n")}`,
           });
-          decision(task, `исполнитель и проверяющий не сошлись за ${returns} круга, замечания — в карточке. Ответьте: «принять как есть», «вернуть: что сделать» или «отменить».`, `notify:rework-limit:${run.id}`);
+          decision(task, `исполнитель и проверяющий не сошлись за ${returns} круга — решает директор, замечания в карточке: «принять как есть», «вернуть: что сделать» или отменить.`, `notify:rework-limit:${run.id}`);
         } else {
           setStatus(task, { status: "todo", add: ["rework"] });
           actions.push({ kind: "putResume", resume: { taskId: task.id, reason: "rework", workspaceId: executorWorkspace(task.id), reportCommentId: executorReport(task.id), note: lastOwn?.id ?? null } });
@@ -485,9 +490,38 @@ export function decide(s: ChainSnapshot): Action[] {
     }
   }
 
+  // ── Product runs (PLG-49) ────────────────────────────────────────────
+  // The product of a direction answers questions from below and ends its turn; one per project.
+  const productOpen = new Set<string>();
+  const onProduct = (run: RelayRun) => {
+    const prefix = (run.reason ?? "").replace(/^product:/, "").toUpperCase();
+    const task = byId.get(run.taskId);
+    const agent = run.agentId ? s.live.get(run.agentId) : undefined;
+    const turnDone = !agent || (!WORKING.has(agent.status) && agent.pendingPermissionIds.length === 0);
+    const fail = (why: string) => {
+      close(run, "failed", { detail: why });
+      if (agent) archive(run, false);
+      journal(`Продакт ${prefix} не справился: ${why}.`, `product-failed:${run.id}`, "error", run.taskId, run.agentId ?? undefined);
+    };
+    if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
+    if (!agent) return fail("сессия продакта закрыта без ответа");
+    if (task && agent.pendingPermissionIds.length > 0) notifyPermissions(task, agent.pendingPermissionIds);
+    if (now - Date.parse(run.startedAt) > 2 * chain.handoffTimeoutMinutes * MINUTE && agent.pendingPermissionIds.length === 0) {
+      return fail(`молчит дольше ${2 * chain.handoffTimeoutMinutes} мин`);
+    }
+    if (turnDone && run.lastTurn === "completed") {
+      close(run, "reported");
+      archive(run, false);
+      journal(`Продакт ${prefix} закончил разбор вопросов.`, `product-done:${run.id}`, "run", run.taskId, run.agentId ?? undefined);
+      return;
+    }
+    productOpen.add(prefix);
+  };
+
   for (const run of s.openRuns) {
     if (run.role === "executor") onExecutor(run);
     else if (run.role === "reviewer") onReviewer(run);
+    else if (run.role === "product") onProduct(run);
     else onHandoff(run);
   }
 
@@ -500,19 +534,117 @@ export function decide(s: ChainSnapshot): Action[] {
     if (!lastReview || lastReview.outcome !== "owner" || lastReview.startedAt < since) continue;
     awaitingOwner.add(task.id);
     // The answer may come in this task or, from a batched message, in another one as «KEY: да».
-    const reply = ownerAnswers(s.tasks, task, lastReview.endedAt!)[0];
+    // The director's «да» accepts too (lists of questions, PLG-49).
+    const reply = upperAnswers(config, s.tasks, task, lastReview.endedAt!, "accept")[0];
     if (reply) {
+      const whose = reply.who === "владелец" ? "владельца" : reply.who === "директор" ? "директора" : reply.who;
       if (isOwnerYes(reply.text)) {
         setStatus(task, { status: "done", remove: ["approve", "rework"] });
-        journal(`${task.key}: владелец принял.`);
+        journal(`${task.key}: ${reply.who} принял.`);
       } else {
         setStatus(task, { status: "todo", add: ["rework"], remove: ["approve"] });
         actions.push({ kind: "putResume", resume: { taskId: task.id, reason: "owner-rework", workspaceId: executorWorkspace(task.id), reportCommentId: executorReport(task.id), note: reply.comment.id } });
-        journal(`${task.key}: замечания владельца — на доработку.`);
+        journal(`${task.key}: замечания ${whose} — на доработку.`);
       }
     } else if (!has(task, "approve")) {
       setStatus(task, { status: "done", remove: ["rework"] });
-      journal(`${task.key}: владелец снял approve — принято.`);
+      journal(`${task.key}: approve снят — принято.`);
+    }
+  }
+
+  // ── A question answered up the ladder (PLG-49) ──────────────────────
+  // «Вопрос:» + question waits On Hold (or in Todo). The director or the product answers in the
+  // task («Директор: …», «Продакт: …») or takes the label off: the task goes back to Todo without
+  // question, as after the owner's answer. The owner's own answers still wake the handoff (§10.3).
+  // Not an epic (its question is the lead's) and not while someone of the relay works on it.
+  const questionLabel = label("question");
+  for (const task of tasks) {
+    if (touched.has(task.id) || !inChain(task) || has(task, "epic") || has(task, "owner")) continue;
+    if (task.status !== "on_hold" && task.status !== "todo") continue;
+    if (s.openRuns.some((r) => r.taskId === task.id && r.role !== "handoff")) continue;
+    if (has(task, "question")) {
+      const answer = upperAnswers(config, s.tasks, task, questionSince(task, questionLabel), "answer").filter((a) => a.who !== "владелец").at(-1);
+      if (!answer) continue;
+      setStatus(task, { status: "todo", remove: ["question"] });
+      journal(`${task.key}: ответ (${answer.who}) на вопрос — задача в Todo, question снята.`, `ladder-answer:${answer.comment.id}`, "status", task.id);
+    } else if (task.status === "on_hold" && !has(task, "approve")) {
+      const removed = questionRemoved(task, questionLabel);
+      if (!removed) continue;
+      setStatus(task, { status: "todo" });
+      journal(`${task.key}: question снята (${removed.author}) — задача в Todo.`, `ladder-removed:${task.id}:${removed.at}`, "status", task.id);
+    }
+  }
+
+  // ── Questions from below → the product of the direction (PLG-49) ────
+  // Steps are not skipped: a «Вопрос:» goes to the product of the task's project (a launch with the
+  // skill skills.lead), not to the director. The product answers («Продакт: …» + Todo) or passes it
+  // up with «К директору: …» — then one notice to the director's inbox. A product that ended without
+  // either, failed twice, or is not configured: the question goes to the director too. An epic's
+  // question is its lead's (the product itself) and goes to the director at once.
+  const productRuns = recentRuns.filter((r) => r.role === "product");
+  const productQuestions = new Map<string, TaskView[]>();
+  const askedOf = new Map<string, CommentView>();
+  const short = (text: string) => {
+    const line = text.split(/\r?\n/).find((l) => l.trim())?.trim() ?? "";
+    return line.length > 200 ? `${line.slice(0, 200)}…` : line;
+  };
+  for (const task of tasks) {
+    if (touched.has(task.id) || !inChain(task) || !has(task, "question") || ["backlog", "done", "canceled"].includes(task.status)) continue;
+    const asked = task.comments.filter((c) => c.kind !== "system" && QUESTION_LINE.test(c.body)).at(-1);
+    const since = asked?.createdAt ?? questionSince(task, questionLabel);
+    const up = task.comments.filter((c) => c.kind !== "system" && c.createdAt >= since && toDirector(c.body) !== null).at(-1);
+    if (up) {
+      if (upperAnswers(config, s.tasks, task, up.createdAt, "accept").length === 0) {
+        decision(task, `вопрос к директору от продакта: ${short(toDirector(up.body)!)}`, `notify:to-director:${up.id}`);
+      }
+      continue;
+    }
+    if (!asked || upperAnswers(config, s.tasks, task, asked.createdAt, "answer").length > 0) continue;
+    const text = short(asked.body.replace(QUESTION_LINE, ""));
+    if (has(task, "epic")) {
+      decision(task, `вопрос ведущего эпика — решает директор: ${text}`, `notify:question:${asked.id}`);
+      continue;
+    }
+    if (s.openRuns.some((r) => r.taskId === task.id && r.role !== "product")) continue;
+    const prefix = task.prefix.toUpperCase();
+    const tried = productRuns.filter((r) => r.reason === `product:${prefix}` && r.startedAt >= asked.createdAt);
+    // At work, or finished in this pass (its answers are read on the next one).
+    if (tried.some((r) => r.endedAt === null)) continue;
+    if (tried.some((r) => r.outcome !== "failed")) {
+      decision(task, `продакт ${prefix} не ответил на вопрос — решает директор: ${text}`, `notify:question:${asked.id}`);
+      continue;
+    }
+    if (tried.length >= 2) {
+      decision(task, `продакт ${prefix} дважды не справился — вопрос решает директор: ${text}`, `notify:question:${asked.id}`);
+      continue;
+    }
+    askedOf.set(task.id, asked);
+    productQuestions.set(prefix, [...(productQuestions.get(prefix) ?? []), task]);
+  }
+
+  // ── Epic plan (§16.2; PLG-49) ────────────────────────────────────────
+  // The lead puts the epic In Review with its plan: the code sets approve and the director gets one
+  // notice. The director's «да» approves when the plan has no items of the owner's zone (lines with
+  // «зона владельца»), the owner's «да» always; other words are remarks. Approved or remarks → back
+  // In Progress for the lead, without approve.
+  for (const task of tasks) {
+    if (task.status !== "in_review" || touched.has(task.id) || !inChain(task) || !has(task, "epic")) continue;
+    const since = inReviewSince(task);
+    const plan = planDecision(config, s.tasks, task, since, label("approve"), isOwnerYes);
+    if (plan.kind === "wait") {
+      if (!has(task, "approve")) setStatus(task, { add: ["approve"] });
+      decision(task, `план эпика ждёт одобрения — решает директор (владелец, если в плане его зона). «Директор: да» в эпике — одобрен, «Директор: …» — правки ведущему.`, `notify:epic-plan:${task.id}:${since}`);
+    } else if (plan.kind === "owner-zone") {
+      actions.push({ kind: "comment", taskId: task.id, onceKey: `epic-plan-owner:${plan.commentId}`, body: `Эстафета: «да» директора не одобряет план — в нём пункты зоны владельца:\n${plan.items.map((i) => `- ${i}`).join("\n")}\nНужен «да» владельца; директор несёт его в пачке.` });
+      decision(task, `директор одобрил план, но в нём зона владельца (${plan.items.length}) — нужен «да» владельца.`, `notify:epic-plan-owner:${plan.commentId}`);
+    } else if (plan.kind === "approved") {
+      setStatus(task, { status: "in_progress", remove: ["approve"] });
+      actions.push({ kind: "comment", taskId: task.id, onceKey: `epic-plan-approved:${task.id}:${since}`, body: `Эстафета: план одобрен (${plan.who}) ${new Date(now).toISOString().slice(0, 10)}${plan.commentId ? `, комментарий ${plan.commentId}` : ""}. Ведущему: строка в журнал решений, режь подзадачи по плану.` });
+      journal(`${task.key}: план эпика одобрен (${plan.who}).`, `epic-plan-approved:${task.id}:${since}`, "status", task.id);
+    } else {
+      setStatus(task, { status: "in_progress", remove: ["approve"] });
+      actions.push({ kind: "comment", taskId: task.id, onceKey: `epic-plan-remarks:${plan.commentId}`, body: `Эстафета: правки к плану (${plan.who}, комментарий ${plan.commentId}). Ведущему: переделай план и верни эпик в In Review.` });
+      journal(`${task.key}: правки к плану эпика (${plan.who}) — ведущему.`, `epic-plan-remarks:${plan.commentId}`, "status", task.id);
     }
   }
 
@@ -522,12 +654,12 @@ export function decide(s: ChainSnapshot): Action[] {
   // The labels of waiting (approve, question) would hide it from the reviewer for good.
   // An agent that needs the owner again puts the task On Hold (relay-executor), not In Review.
   for (const task of tasks) {
-    if (task.status !== "in_review" || touched.has(task.id) || awaitingOwner.has(task.id) || !inChain(task)) continue;
+    if (task.status !== "in_review" || touched.has(task.id) || awaitingOwner.has(task.id) || !inChain(task) || has(task, "epic")) continue;
     if (!has(task, "approve") && !has(task, "question")) continue;
     const changes = statusChanges(task);
     const [held, review] = changes.slice(-2);
     if (!held || !review || held.status !== "on_hold" || review.status !== "in_review" || !review.author.startsWith("agent")) continue;
-    const answer = ownerAnswers(s.tasks, task, held.at).filter((a) => a.comment.createdAt < review.at).at(-1);
+    const answer = upperAnswers(config, s.tasks, task, held.at, "answer").filter((a) => a.comment.createdAt < review.at).at(-1);
     if (!answer) continue;
     const waiting = (["approve", "question"] as const).filter((key) => has(task, key));
     setStatus(task, { remove: [...waiting] });
@@ -579,7 +711,7 @@ export function decide(s: ChainSnapshot): Action[] {
       }
     }
   }
-  const boardWorking = () => s.boardWorkingElsewhere + chainWorking + (handoffOpen ? 1 : 0);
+  const boardWorking = () => s.boardWorkingElsewhere + chainWorking + (handoffOpen ? 1 : 0) + productOpen.size;
 
   // ── Handoff ──────────────────────────────────────────────────────────
   const hours = inWorkHours(now, chain.workHours);
@@ -654,6 +786,30 @@ export function decide(s: ChainSnapshot): Action[] {
     }
   }
 
+  // ── Product launches (PLG-49): not an executor's slot, counted in launchesPerDay and maxAgents ──
+  for (const [prefix, list] of productQuestions) {
+    if (productOpen.has(prefix)) continue;
+    const failedBefore = productRuns.filter((r) => r.reason === `product:${prefix}` && r.outcome === "failed" && list.some((t) => r.startedAt >= askedOf.get(t.id)!.createdAt));
+    const attempt = failedBefore.length > 0 ? 2 : 1;
+    const choice = choosePreset({ role: "product", prefix, attempt, previous: failedBefore.at(-1)?.presetName ?? null }, chooseCtx);
+    if (typeof choice === "string") {
+      journal(`${prefix}: нет заготовки продакта (presets.product) — вопросы идут директору.`, `noproduct:${prefix}:${today}`, "error");
+      for (const task of list) decision(task, `вопрос — продакта нет, решает директор: ${short(askedOf.get(task.id)!.body.replace(QUESTION_LINE, ""))}`, `notify:question:${askedOf.get(task.id)!.id}`);
+      continue;
+    }
+    if (paused) blocked.add("paused");
+    else if (!hours) blocked.add("hours");
+    else if (launchesLeft <= 0) blocked.add("launches");
+    else if (boardWorking() >= config.maxAgents) blocked.add("maxAgents");
+    else {
+      launchesLeft -= 1;
+      launched += 1;
+      productOpen.add(prefix);
+      launchedOn(choice);
+      actions.push({ kind: "launchProduct", prefix, presetName: choice.presetName, why: choice.why, attempt, taskIds: list.map((t) => t.id) });
+    }
+  }
+
   // ── Queue ────────────────────────────────────────────────────────────
   // Tasks the queue will not start today (runsPerTaskPerDay, two failures): one event per task
   // and day with the reason (PLG-37), and the sleep line names them.
@@ -706,6 +862,7 @@ export function decide(s: ChainSnapshot): Action[] {
       journal(`${item.task.key}: нет заготовки исполнителя для проекта ${item.task.prefix}.`, `nopreset:${item.task.id}:${today}`, "error", item.task.id);
       continue;
     }
+    if (choice === "no-product") continue; // not asked here
     if (choice === "no-reviewer") {
       journal(`${item.task.key}: у проекта ${item.task.prefix} нет заготовки проверяющего — проверка не запущена.`, `noreviewer:${item.task.id}:${today}`, "error", item.task.id);
       digest(item.task.key, `у проекта ${item.task.prefix} нет заготовки проверяющего, ${item.task.key} ждёт проверки.`, `notify:noreviewer:${item.task.prefix}:${today}`);
@@ -806,11 +963,6 @@ function isBlocked(task: TaskView, has: (task: TaskView, key: LabelKey) => boole
   return task.status === "todo" && (has(task, "waiting") || has(task, "rethink"));
 }
 
-// The owner writes from the app ("You") or by Telegram (the bridge's comment header).
-export function isOwnerComment(comment: CommentView): boolean {
-  return (comment.kind === "user" && comment.authorName === "You") || comment.body.startsWith("**Владелец ответил в Telegram**");
-}
-
 // New owner comments the handoff has not seen: on the home task and on tasks that wait on the
 // owner (On Hold, question, owner) with nobody of the relay at work on them. In Review + approve
 // is the owner's acceptance, read by the code itself.
@@ -826,20 +978,6 @@ function ownerReplies(s: ChainSnapshot, has: (task: TaskView, key: LabelKey) => 
     for (const { comment } of ownerAnswers(s.tasks, task, since)) out.push({ task, comment });
   }
   return out;
-}
-
-// Owner comments after `since` meant for `task` (prompts.ts ownerAnswerFor): in the task itself,
-// and «KEY: …» lines of a batched answer that landed in another task. Oldest first.
-export function ownerAnswers(tasks: readonly TaskView[], task: TaskView, since: string): { comment: CommentView; text: string }[] {
-  const out: { comment: CommentView; text: string }[] = [];
-  for (const host of tasks) {
-    for (const comment of host.comments) {
-      if (comment.createdAt <= since || !isOwnerComment(comment)) continue;
-      const text = ownerAnswerFor(comment.body, task.key, host.id === task.id);
-      if (text !== null) out.push({ comment, text });
-    }
-  }
-  return out.sort((a, b) => a.comment.createdAt.localeCompare(b.comment.createdAt));
 }
 
 // Todo cards of the inbox project the handoff has not sorted yet.
