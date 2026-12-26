@@ -559,6 +559,55 @@ describe("relay flow", () => {
     expect(relay!.state.listEvents({ type: "error" }).some((e) => e.text.includes("нет заготовки проверяющего"))).toBe(true);
   });
 
+  it("PLG-49: decisions and trouble go to the director's inbox route, not notifyCommand; «Директор: да» accepts", async () => {
+    const { make } = board();
+    const work = make("Ready", "in_review");
+    const inbox = { command: ["inbox", "{taskKey}", "{message}"], batch: false };
+    await writeConfig({}, { notify: { decision: inbox, digest: inbox } });
+    start();
+    await relay!.reconcileNow();
+    const reviewer = fake.created.find((c) => c.prompt.includes("Ты проверяющий"))!;
+    await agentSays(reviewer.agentId, work.id, "Проверил.\nВердикт: приёмка владельца — видят пользователи");
+    await turnEnds(reviewer.agentId);
+    await relay!.reconcileNow();
+    expect(notices).toEqual([["inbox", work.key, expect.stringContaining("приёмка: решает директор")]]);
+    expect(notices.flat().join(" ")).not.toMatch(/вашей|Ответьте/);
+    await domain.createComment({ taskId: work.id, body: "Директор: да, принимаю", notify: false, kind: "agent", authorName: "agent (dir)", threadId: "dir" });
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(work.id)!.status).toBe("done");
+    expect(relay!.state.listEvents({ type: "notify" }).some((e) => e.text.startsWith("Решение — во входящие"))).toBe(true);
+  });
+
+  it("PLG-49: a «Вопрос:» wakes the product of its project; its «К директору:» goes to the director's inbox, not Telegram", async () => {
+    const { project, make } = board();
+    preset("Product", "claude");
+    const q = make("Question", "on_hold");
+    const label = store.tasks.createLabel({ projectId: project.id, name: "question", color: "gray" });
+    domain.updateTask({ taskId: q.id, labelIds: [label.id], authorName: "agent (exec)" });
+    await domain.createComment({ taskId: q.id, body: "Вопрос: экспорт в CSV или в XLSX?", notify: false, kind: "agent", authorName: "agent (exec)", threadId: "exec" });
+    const inbox = { command: ["inbox", "{taskKey}", "{message}"], batch: false };
+    await writeConfig({ product: { preset: "Product" } }, { notify: { decision: inbox, digest: inbox, urgent: ["telegram", "{taskKey}", "{message}"] }, skills: { executor: "relay-executor", reviewer: "relay-reviewer", handoff: "relay-handoff", lead: "ahq-product" } });
+    start();
+    await relay!.reconcileNow();
+    const product = fake.created.find((c) => c.prompt.includes("Ты — продакт PLG"))!;
+    expect(product.prompt).toContain("`ahq-product`");
+    expect(product.prompt).toContain("экспорт в CSV или в XLSX?");
+    expect(store.tasks.getTask(q.id)!.status).toBe("on_hold");
+    expect(relay!.state.listEvents({ type: "launch" }).some((e) => e.text.startsWith("Запущен продакт PLG «Product»") && e.taskKey === q.key)).toBe(true);
+    expect(notices).toHaveLength(0);
+    // Same facts again: one product per project.
+    await relay!.reconcileNow();
+    expect(fake.created.filter((c) => c.prompt.includes("Ты — продакт"))).toHaveLength(1);
+
+    await agentSays(product.agentId, q.id, "К директору: формат выгрузки задевает два направления, рекомендую CSV");
+    await turnEnds(product.agentId);
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(notices).toEqual([["inbox", q.key, expect.stringContaining("вопрос к директору от продакта: формат выгрузки задевает два направления")]]);
+    expect(fake.archivedAgents).toContain(product.agentId);
+    expect(fake.created.filter((c) => c.prompt.includes("Ты — продакт"))).toHaveLength(1);
+  });
+
   it("listens to events and stops cleanly", () => {
     board();
     start();
@@ -832,11 +881,11 @@ describe("relay flow", () => {
     const next = await flush();
     expect(sent).toHaveLength(1);
     expect(next).toBe(Date.parse("2026-12-26T10:15:00.000Z"));
-    expect(events.some((e) => e.includes("не ответил на прошлое сообщение по PLG-5"))).toBe(true);
+    expect(events.some((e) => e.includes("на прошлое сообщение по PLG-5 ещё не ответили"))).toBe(true);
     at = next!;
     await flush();
     expect(sent).toHaveLength(2);
-    expect(sent[1]![1]).toMatch(/^Нужны ваши решения \(2\):\n1\) «T» \(PLG-6\)/);
+    expect(sent[1]![1]).toMatch(/^Нужны решения \(2\):\n1\) «T» \(PLG-6\)/);
 
     // Digest: a permission counts only after 30 minutes and only while still emitted.
     putNotice(db, { key: "p1", chainId: "factory", taskKey: "PLG-8", channel: "digest", text: "ждёт разрешения", holdMinutes: 30 }, at);

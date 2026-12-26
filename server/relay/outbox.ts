@@ -1,7 +1,10 @@
-// Owner notifications (rule of 2026-12-26, design §19d). Decisions go to Telegram batched:
-// at most one message per 15 minutes (several become one numbered message) and at most one
-// per task until the owner answers. Automation trouble goes to one daily digest. Everything
-// else is only the feed. A notifyCommand exit code 3 means "queued, will be sent".
+// Notifications of the relay (design §19d; lists of questions, PLG-49). Each channel has its route
+// (relay.json `notify`, config.ts notifyRoute): decisions go to the next step of the ladder — the
+// director's inbox — and automation trouble too; Telegram only for "urgent". A batched route
+// (the old Telegram one) sends at most one message per 15 minutes (several become one numbered
+// message) and a daily digest of trouble; an unbatched route (an inbox file) sends each notice at
+// once. Either way at most one decision per task until someone up the ladder answers in it.
+// Everything else is only the feed. A command exit code 3 means "queued, will be sent".
 import type { PluginDatabase } from "../sqlite";
 
 export const NOTIFY_QUEUED = 3;
@@ -10,7 +13,7 @@ const DIGEST_EVERY_MS = 24 * 3600_000;
 // A held entry (a hanging permission) counts only while the decider still emits it.
 const SEEN_FRESH_MS = 20 * 60_000;
 
-export type Channel = "decision" | "digest";
+export type Channel = "decision" | "digest" | "urgent";
 
 interface Row {
   key: string;
@@ -56,8 +59,10 @@ export interface FlushDeps {
   db: PluginDatabase;
   chainId: string;
   now: number;
-  send: (taskKey: string, text: string) => Promise<"sent" | "queued">;
-  // Did the owner write in this task after `since`?
+  send: (taskKey: string, text: string, channel: Channel) => Promise<"sent" | "queued">;
+  // Is the channel's route batched (15-minute batches, daily digest)? Default: yes.
+  batched?: (channel: Channel) => boolean;
+  // Did the owner, the director or the product answer in this task after `since`?
   ownerAnsweredSince: (taskKey: string, since: string) => boolean;
   event: (text: string, taskKey: string | null, type: "notify" | "error") => void;
 }
@@ -89,24 +94,43 @@ export async function flushOutbox(deps: FlushDeps): Promise<number | null> {
       .get(row.task_key, row.key);
     if (prior?.at && !deps.ownerAnsweredSince(row.task_key, prior.at)) {
       mark([row.key], "held");
-      deps.event(`Владельцу не отправлено: он ещё не ответил на прошлое сообщение по ${row.task_key}.`, row.task_key, "notify");
+      deps.event(`Не отправлено: на прошлое сообщение по ${row.task_key} ещё не ответили.`, row.task_key, "notify");
       continue;
     }
     decisions.push(row);
   }
-  if (decisions.length > 0) {
+  const batched = (channel: Channel) => deps.batched?.(channel) ?? true;
+  // One notice at a time (unbatched route, urgent); false — stop, retry later.
+  const sendEach = async (rows: Row[], channel: Channel, what: string): Promise<boolean> => {
+    for (const row of rows) {
+      try {
+        const result = await deps.send(row.task_key, row.text, channel);
+        mark([row.key], "sent");
+        deps.event(`${what}${result === "queued" ? " (в очереди)" : ""}: ${row.text}`, row.task_key, "notify");
+      } catch (error) {
+        deps.event(`${what} не ушло, повтор на следующей сверке: ${(error as Error).message}`, row.task_key, "error");
+        later(now + 5 * 60_000);
+        return false;
+      }
+    }
+    return true;
+  };
+
+  if (decisions.length > 0 && !batched("decision")) {
+    await sendEach(decisions, "decision", "Решение — во входящие");
+  } else if (decisions.length > 0) {
     const last = lastSent("decision");
     if (last !== null && now - last < BATCH_MS) later(last + BATCH_MS);
     else {
       const text = decisions.length === 1
         ? decisions[0]!.text
-        : `Нужны ваши решения (${decisions.length}):\n${decisions.map((d, i) => `${i + 1}) ${d.text}`).join("\n")}\n\nОтвечайте, начиная с ключа задачи, например «${decisions[0]!.task_key}: да».`;
+        : `Нужны решения (${decisions.length}):\n${decisions.map((d, i) => `${i + 1}) ${d.text}`).join("\n")}\n\nОтвечайте, начиная с ключа задачи, например «${decisions[0]!.task_key}: да».`;
       try {
-        const result = await deps.send(decisions[0]!.task_key, text);
+        const result = await deps.send(decisions[0]!.task_key, text, "decision");
         mark(decisions.map((d) => d.key), "sent");
-        deps.event(`Владельцу${result === "queued" ? " (в очереди Telegram)" : ""}: ${decisions.length === 1 ? decisions[0]!.text : `${decisions.length} решения одним сообщением`}`, decisions.length === 1 ? decisions[0]!.task_key : null, "notify");
+        deps.event(`Решение отправлено${result === "queued" ? " (в очереди Telegram)" : ""}: ${decisions.length === 1 ? decisions[0]!.text : `${decisions.length} решения одним сообщением`}`, decisions.length === 1 ? decisions[0]!.task_key : null, "notify");
       } catch (error) {
-        deps.event(`Сообщение владельцу не ушло, повтор на следующей сверке: ${(error as Error).message}`, null, "error");
+        deps.event(`Сообщение о решении не ушло, повтор на следующей сверке: ${(error as Error).message}`, null, "error");
         later(now + 5 * 60_000);
       }
     }
@@ -129,7 +153,9 @@ export async function flushOutbox(deps: FlushDeps): Promise<number | null> {
     }
     due.push(row);
   }
-  if (due.length > 0) {
+  if (due.length > 0 && !batched("digest")) {
+    await sendEach(due, "digest", "Сбой — во входящие");
+  } else if (due.length > 0) {
     const last = lastSent("digest");
     const oldest = Date.parse(due[0]!.created_at);
     const at = Math.max(last === null ? 0 : last + DIGEST_EVERY_MS, oldest + BATCH_MS);
@@ -137,14 +163,17 @@ export async function flushOutbox(deps: FlushDeps): Promise<number | null> {
     else {
       const text = `Сводка сбоев автоматики (агенты продолжают сами, ответ не нужен):\n${due.map((d, i) => `${i + 1}) ${d.text}`).join("\n")}`;
       try {
-        await deps.send(due[0]!.task_key, text);
+        await deps.send(due[0]!.task_key, text, "digest");
         mark(due.map((d) => d.key), "sent");
-        deps.event(`Сводка сбоев владельцу: ${due.length}.`, null, "notify");
+        deps.event(`Сводка сбоев отправлена: ${due.length}.`, null, "notify");
       } catch (error) {
         deps.event(`Сводка сбоев не ушла, повтор позже: ${(error as Error).message}`, null, "error");
         later(now + 30 * 60_000);
       }
     }
   }
+
+  // ── Urgent: at once, one by one (Telegram) ──
+  await sendEach(pending("urgent"), "urgent", "Срочное");
   return next;
 }

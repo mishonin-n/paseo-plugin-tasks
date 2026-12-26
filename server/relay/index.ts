@@ -3,9 +3,10 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import type { TasksApiStore, TasksDomain } from "../domain";
 import { act, cleanReviewCopy, headOfRun, runFile } from "./act";
-import { isOwnerComment, ownerAnswers } from "./decide";
-import { flushOutbox, NOTIFY_QUEUED } from "./outbox";
-import { readRelayConfig, labelName, type RelayConfig } from "./config";
+import { isOwnerComment } from "./decide";
+import { upperAnswers } from "./ladder";
+import { flushOutbox, NOTIFY_QUEUED, type Channel } from "./outbox";
+import { notifyRoute, readRelayConfig, labelName, type RelayConfig } from "./config";
 import { resolveBoard } from "./board";
 import { registerActiveRelay, relayStatus, setRelayPaused, type PassSummary } from "./control";
 import { relaySetPausedRpc, relayStatusRpc } from "../../shared/relay-contract";
@@ -112,10 +113,12 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
   let followUps = 0;
   const summaries = new Map<string, PassSummary>();
 
-  // notifyCommand: "queued" for exit code 3 (paseo-telegram: no confirmation yet, goes out by itself).
-  const sendNotice = async (config: RelayConfig, taskKey: string, text: string): Promise<"sent" | "queued"> => {
-    if (!config.notifyCommand) throw new Error("нет notifyCommand");
-    const [command, ...args] = config.notifyCommand.map((part) => part.replaceAll("{taskKey}", taskKey).replaceAll("{message}", text));
+  // The channel's route (relay.json `notify`, else notifyCommand); "queued" for exit code 3
+  // (paseo-telegram: no confirmation yet, goes out by itself).
+  const sendNotice = async (config: RelayConfig, taskKey: string, text: string, channel: Channel): Promise<"sent" | "queued"> => {
+    const route = notifyRoute(config, channel);
+    if (!route) throw new Error(`нет маршрута уведомлений для ${channel} (notify.${channel} или notifyCommand)`);
+    const [command, ...args] = route.command.map((part) => part.replaceAll("{taskKey}", taskKey).replaceAll("{message}", text));
     try {
       if (deps.runCommand) await deps.runCommand(command!, args);
       else await runFile(command!, args);
@@ -180,13 +183,15 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
           db: deps.store.db,
           chainId: chain.id,
           now: now(),
-          send: (taskKey, text) => sendNotice(config, taskKey, text),
+          send: (taskKey, text, channel) => sendNotice(config, taskKey, text, channel),
+          batched: (channel) => notifyRoute(config, channel)?.batch ?? true,
           ownerAnsweredSince: (taskKey, since) => {
             const task = deps.store.tasks.getTaskByKey(taskKey);
             if (task && deps.store.tasks.listComments(task.id).some((c) => c.createdAt > since && isOwnerComment({ ...c, threadId: c.threadId ?? null }))) return true;
-            // A batched answer («KEY: да») lands in the task of the batch's first key.
+            // A batched answer («KEY: да») lands in the task of the batch's first key;
+            // the director's and the product's answers count too (PLG-49).
             const view = snapshot.tasks.find((t) => t.key.toUpperCase() === taskKey.toUpperCase());
-            return Boolean(view && ownerAnswers(snapshot.tasks, view, since).length > 0);
+            return Boolean(view && upperAnswers(config, snapshot.tasks, view, since, "answer").length > 0);
           },
           event: (text, taskKey, type) => {
             const task = taskKey ? deps.store.tasks.getTaskByKey(taskKey) : undefined;

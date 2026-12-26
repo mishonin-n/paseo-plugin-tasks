@@ -244,3 +244,60 @@ export const REPORT_REQUEST =
 
 export const VERDICT_REQUEST =
   "Эстафета: ход закончился без вердикта. Напиши комментарий в задачу, последней строкой — «Вердикт: принято», «Вердикт: вернуть» или «Вердикт: приёмка владельца — почему».";
+
+// ── Lists of questions (PLG-49) ──
+// A role up the ladder answers in the task: «Директор: …», «Директор 27.12: …», «Ответ директора: …»,
+// «Решение продакта: …» (bold allowed). «Директор: к владельцу …» or «к директору: …» passes the
+// question up and is no answer. Null — not an answer of these roles.
+export function ladderAnswer(body: string, roles: readonly string[]): { role: string; text: string } | null {
+  for (const role of roles) {
+    const word = role.trim().toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (!word) continue;
+    const pattern = new RegExp(
+      String.raw`^[\s*_]*(?:(?:ответ|решение)\s+)?${word}а?(?:\s+\d{1,2}\.\d{1,2}(?:\.\d{2,4})?)?[\s*_]*:[\s*_]*([\s\S]*)$`,
+      "i",
+    );
+    const match = body.match(pattern);
+    if (!match) continue;
+    const text = match[1]!.trim();
+    if (/^(?:к|несу|передаю|отдаю|вопрос)\s+(?:владельцу|директору|продакту)/i.test(text) || /^в\s+пачку/i.test(text)) return null;
+    return { role: role.trim().toLowerCase(), text };
+  }
+  return null;
+}
+
+// An epic plan item in the owner's zone (owner-zones): a line that mentions «зона владельца»,
+// except «Зона владельца: нет». The lead marks such items in the plan.
+export function planOwnerZone(description: string): string[] {
+  return description
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => /зон[аеуы]\s+владельца/i.test(line) && !/зон[аеуы]\s+владельца[\s*_]*:[\s*_]*(?:нет|—|-|не\s+затронута)[\s.*_]*$/i.test(line));
+}
+
+// «К директору: …» — the product passes a question up (ahq-product); the code notifies the director.
+export function toDirector(body: string): string | null {
+  const match = body.match(/^[\s*_]*(?:продакт(?:\s+\d{1,2}\.\d{1,2}(?:\.\d{2,4})?)?[\s*_]*:[\s*_]*)?к\s+директору[\s*_]*:[\s*_]*([\s\S]*)$/i);
+  return match ? match[1]!.trim() : null;
+}
+
+export interface ProductPromptInput {
+  chain: string;
+  skill: string;
+  prefix: string;
+  questions: readonly { key: string; title: string; status: string; question: string }[];
+}
+
+// The product of a direction woken by questions from below (PLG-49, owner 2026-12-27).
+export function productInstructions(input: ProductPromptInput): string {
+  return [
+    `Ты — продакт ${input.prefix}, разбери вопросы снизу. Работай по навыку \`${input.skill}\` (раздел «Вопросы снизу»). Эстафета «${input.chain}».`,
+    `Вопросы исполнителей и проверяющих проекта ${input.prefix}:\n${input.questions.map((q) => `### ${q.key} · ${q.status} · ${q.title}\n${q.question}`).join("\n\n")}`,
+    [
+      "По каждому вопросу — одно из двух:",
+      "- решаешь сам (продуктовое и обратимое): комментарий в той задаче, который начинается с «Продакт:», затем `paseo-tasks update KEY --status todo --remove-label question`;",
+      "- не твоё (между направлениями, приоритеты компании, зона владельца): комментарий в той задаче, который начинается с «К директору:» — что решить, варианты, твоя рекомендация; метку question оставь, статус не меняй. Код передаст вопрос директору.",
+      "Код задач не пиши, других агентов не запускай, к задачам не прикрепляйся: сессию уже привязала эстафета. Закончи ход, когда ответил на все вопросы.",
+    ].join("\n"),
+  ].join("\n\n");
+}

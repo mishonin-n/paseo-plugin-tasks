@@ -11,7 +11,8 @@ import { describeWorkspace } from "../fork/workspace";
 import type { Preset } from "../types";
 import { labelName, type ChainConfig, type LabelKey, type RelayConfig } from "./config";
 import type { Action, ChainSnapshot } from "./model";
-import { executorInstructions, handoffInstructions, reviewerInstructions } from "./prompts";
+import { executorInstructions, handoffInstructions, productInstructions, reviewerInstructions } from "./prompts";
+import { STATUS_LABELS } from "../../shared/constants";
 import { RELAY_ACTOR, type EventType, type RelayRun, type RelayState } from "./state";
 import { buildQueue, executorDayLimit } from "./decide";
 import { dayKey } from "./time";
@@ -109,10 +110,12 @@ function describe(action: Action, snapshot: ChainSnapshot): string {
       return `запустить проверяющего «${action.presetName}» на ${key(action.taskId)} (круг ${action.round})`;
     case "launchHandoff":
       return `запустить передающего «${action.presetName}»`;
+    case "launchProduct":
+      return `запустить продакта ${action.prefix} «${action.presetName}» на вопросы: ${action.taskIds.map(key).join(", ")}`;
     case "send":
       return `написать агенту ${action.agentId}: ${action.text.slice(0, 80)}`;
     case "notify":
-      return `уведомить владельца (${action.taskKey}): ${action.message}`;
+      return `уведомление ${action.channel ?? "decision"} (${action.taskKey}): ${action.message}`;
     case "comment":
       return `комментарий в ${key(action.taskId)}: ${action.body.slice(0, 80)}`;
     case "setStatus":
@@ -120,7 +123,7 @@ function describe(action: Action, snapshot: ChainSnapshot): string {
     case "putResume":
       return `${key(action.resume.taskId)}: продолжение (${action.resume.reason})`;
     case "ownerAcceptance":
-      return `${key(action.taskId)}: на приёмку владельцу (${action.reason})`;
+      return `${key(action.taskId)}: на приёмку — решает директор (${action.reason})`;
     case "archiveAgent":
       return `архивировать агента ${action.agentId}`;
     case "archiveCard":
@@ -171,6 +174,8 @@ function eventOf(action: Action, state: RelayState): { type: EventType; taskId: 
       return { type: "launch", taskId: action.taskId };
     case "launchHandoff":
       return { type: "launch", taskId: null };
+    case "launchProduct":
+      return { type: "launch", taskId: action.taskIds[0] ?? null };
     default:
       return null;
   }
@@ -179,7 +184,7 @@ function eventOf(action: Action, state: RelayState): { type: EventType; taskId: 
 function eventText(action: Action, snapshot: ChainSnapshot, state: RelayState): string {
   if (action.kind === "closeRun") {
     const run = state.getRun(action.runId);
-    const role = run?.role === "reviewer" ? "проверяющий" : run?.role === "handoff" ? "передающий" : "исполнитель";
+    const role = run?.role === "reviewer" ? "проверяющий" : run?.role === "handoff" ? "передающий" : run?.role === "product" ? "продакт" : "исполнитель";
     const key = run ? snapshot.tasks.find((t) => t.id === run.taskId)?.key ?? run.taskId : action.runId;
     return `${key}: ${role} — ${action.outcome}${action.detail ? ` (${action.detail})` : ""}${action.suggestion ? `, предлагает ${action.suggestion}` : ""}`;
   }
@@ -304,8 +309,8 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       const run = state.insertRun({ chainId: chain.id, role: "reviewer", taskId: current.id, reason: "owner" });
       state.closeRun(run.id, "owner", { detail: action.reason });
       await perform({ kind: "setStatus", taskId: current.id, addLabels: ["approve"] }, ctx, journal);
-      store.tasks.createComment({ taskId: current.id, kind: "system", authorName: RELAY_AUTHOR, presetName: null, threadId: null, body: `Эстафета: на приёмку владельцу — ${action.reason}. Ответьте «да» или снимите метку ${labelName(config, "approve")}, чтобы принять; другой комментарий вернёт задачу на доработку.` });
-      await perform({ kind: "notify", taskKey: current.key, message: `${chain.id}: ${current.key} ждёт вашей приёмки (${action.reason}).`, onceKey: `notify:owner:${run.id}` }, ctx, journal);
+      store.tasks.createComment({ taskId: current.id, kind: "system", authorName: RELAY_AUTHOR, presetName: null, threadId: null, body: `Эстафета: приёмка — решает директор (владелец, если в результате его зона): ${action.reason}. «Директор: да» или снятая метка ${labelName(config, "approve")} принимает; другой ответ вернёт задачу на доработку.` });
+      await perform({ kind: "notify", taskKey: current.key, message: `«${current.title}» (${current.key}): приёмка — решает директор (${action.reason}).`, onceKey: `notify:owner:${run.id}` }, ctx, journal);
       return;
     }
     case "launchExecutor": {
@@ -470,6 +475,43 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         `Запущен передающий «${used.name}» (${used.providerId})${reports.length > 0 ? `, отчёты: ${reports.map((r) => r.key).join(", ")}` : ""}${action.refill ? `, пополнить Todo: ${action.refill.todo} из ${action.refill.min}` : ""}${whyText(action.why, used, preset)}.`,
         undefined,
         { type: "launch", taskId: home.id },
+      );
+      return;
+    }
+    case "launchProduct": {
+      // The product answers questions from below (PLG-49): the run and the session sit on the first
+      // question task, which keeps its status; the other tasks are in the instructions.
+      const questions = action.taskIds.map((id) => snapshot.tasks.find((t) => t.id === id)).filter((t): t is NonNullable<typeof t> => Boolean(t));
+      const first = questions[0];
+      if (!first) return false;
+      const preset = presetByName(action.presetName);
+      if (!preset) throw new Error(`заготовка «${action.presetName}» не найдена`);
+      const run = state.insertRun({ chainId: chain.id, role: "product", taskId: first.id, presetName: preset.name, provider: preset.providerId, attempt: action.attempt, reason: `product:${action.prefix}` });
+      const asked = (t: (typeof questions)[number]) =>
+        t.comments.filter((c) => c.kind !== "system" && /^[\s*_]*Вопрос[\s*_]*:/i.test(c.body)).at(-1)?.body ?? "(комментарий «Вопрос:» не найден — прочитай задачу)";
+      const extra = productInstructions({
+        chain: chain.id,
+        skill: config.skills.lead,
+        prefix: action.prefix,
+        questions: questions.map((t) => ({ key: t.key, title: t.title, status: STATUS_LABELS[t.status], question: asked(t) })),
+      });
+      const firstStatus = store.tasks.getTask(first.id)?.status;
+      let started: { threadId: string; workspaceId: string | null };
+      try {
+        started = await domain.delegate({ taskId: first.id, presetId: preset.id, extraInstructions: extra }, paseo);
+      } catch (error) {
+        state.closeRun(run.id, "failed", { detail: `запуск не удался: ${(error as Error).message}` });
+        throw error;
+      } finally {
+        // delegate moves the task to In Progress; a question task keeps its status.
+        if (firstStatus && store.tasks.getTask(first.id)?.status !== firstStatus) store.tasks.updateTask(first.id, { status: firstStatus });
+      }
+      const used = startedPreset(store, first.id, started.threadId) ?? preset;
+      state.setRunAgent(run.id, { agentId: started.threadId, workspaceId: started.workspaceId, provider: used.providerId, presetName: used.name });
+      journal(
+        `Запущен продакт ${action.prefix} «${used.name}» (${used.providerId}) на вопросы снизу: ${questions.map((t) => t.key).join(", ")}${whyText(action.why, used, preset)}.`,
+        undefined,
+        { type: "launch", taskId: first.id },
       );
       return;
     }

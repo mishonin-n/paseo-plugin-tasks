@@ -4,7 +4,8 @@ import { randomUUID } from "node:crypto";
 import type { PluginDatabase } from "../sqlite";
 import { initOutbox } from "./outbox";
 
-export type RunRole = "executor" | "reviewer" | "handoff";
+// "product": the product of a direction answering questions from below (PLG-49).
+export type RunRole = "executor" | "reviewer" | "handoff" | "product";
 export type RunOutcome =
   | "reported"
   | "question"
