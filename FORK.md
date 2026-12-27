@@ -90,6 +90,27 @@ relay.json `paused` is only the default). It watches task changes by wrapping me
   (FORK.md)` on the import and the call. Upstream PR candidate. The relay starts every agent
   through `delegate`, so it has no copy of the agent-creation code.
 
+## Task base branch (PLG-89, branch `feat/task-base`)
+
+A standalone `База: integration/android` line in a task description overrides the executor
+preset's base. Omit it to keep preset behavior. The value may be backtick-quoted; fenced code,
+comments and parent epics are not configuration. One declaration only, short branch name without
+`origin/` or `refs/`. This requires a `new-worktree` executor preset.
+
+`server/fork/task-base.ts` validates branch names and resolves local heads first, then cached
+origin refs; uncached origin branches are checked and fetched by exact ref. Missing/invalid bases
+stop before any workspace, agent or run is created: a task comment and error feed event explain
+why, the task goes On Hold so it does not block the queue; fix the declaration/preset and return
+it to Todo. No provider retry is consumed. `act.ts` passes the explicit worktree source through
+`forkTaskWorkspace`'s existing merge point, leaving `server/domain.ts` untouched. Existing task
+workspaces are retained for retries and reworks. Executor and reviewer prompts name the base;
+the reviewer uses local head or origin ref with a three-dot diff. Without a declaration the
+reviewer gets the executor preset's base when that preset is known.
+
+Regression: `test/relay-task-base.test.ts` exercises relay actions, real SQLite task cards and
+`domain.delegate` with an SDK double that creates real git worktrees. It checks integration
+base, remote fetch, defaults, continuation, reviewer copy/diff, invalid bases and the error feed.
+
 ## Epics and subtasks on the board (PLG-25, branch `feat/epic-board`)
 
 Subtasks show on the board in their own status columns with their epic (key and title,

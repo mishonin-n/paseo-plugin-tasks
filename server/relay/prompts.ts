@@ -104,6 +104,7 @@ export function ownerAnswerFor(body: string, taskKey: string, onTask: boolean): 
 }
 
 export interface ExecutorPromptInput {
+  baseBranch?: string | null;
   chain: string;
   key: string;
   skill: string;
@@ -120,6 +121,7 @@ const RESUME_REASONS: Record<string, string> = {
 
 export function executorInstructions(input: ExecutorPromptInput): string {
   const out = [`Задача ${input.key}, эстафета «${input.chain}». Работай по навыку \`${input.skill}\`.`];
+  if (input.baseBranch) out.push(`Базовая ветка задачи: ${input.baseBranch}. Новую ветку начинай от неё; продолжение веди в существующей ветке задачи. В базовую ветку не вливай без отдельного разрешения задачи.`);
   if (input.retryError) {
     out.push(`Это повтор: прошлая попытка упала с ошибкой «${input.retryError}».`);
   }
@@ -138,6 +140,7 @@ export function executorInstructions(input: ExecutorPromptInput): string {
 }
 
 export interface ReviewerPromptInput {
+  baseBranch?: string | null;
   chain: string;
   key: string;
   skill: string;
@@ -181,6 +184,7 @@ function copyLines(repos: readonly CopiedRepo[]): string[] {
 export function reviewerInstructions(input: ReviewerPromptInput): string {
   return [
     `Задача ${input.key}, эстафета «${input.chain}». Ты проверяющий: работай по навыку \`${input.skill}\`.`,
+    ...(input.baseBranch ? [`Базовая ветка задачи: ${input.baseBranch}. Для diff найди refs/heads/${input.baseBranch}, иначе refs/remotes/origin/${input.baseBranch}; сравни изменения через git diff <найденный-ref>...HEAD и git log <найденный-ref>..HEAD. Если базы нет, сообщи об этом в вердикте: не подменяй её другой веткой.`] : []),
     `Круг проверки ${input.round} из ${input.maxRounds}.` +
       (input.reportCommentId ? ` Отчёт исполнителя — комментарий ${input.reportCommentId}.` : " Отчёт исполнителя — последний комментарий агента в задаче.") +
       (input.workspaceDirectory ? ` Рабочее место исполнителя: ${input.workspaceDirectory}.` : "") +

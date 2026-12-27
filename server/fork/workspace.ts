@@ -92,5 +92,12 @@ export async function forkTaskWorkspace(
     const created = await paseo.workspaces.create({ title, source: { kind: "directory", path: directory, projectId: project.projectId } });
     return { id: created.id, handle: created };
   }
-  return liveTaskWorkspace(paseo, threads);
+  const live = await liveTaskWorkspace(paseo, threads);
+  if (live) return live; // retries and reworks keep the task's branch
+  const source = (input as { forkWorktreeSource?: { kind: "worktree"; cwd: string; action: "branch-off"; baseBranch: string; worktreeSlug: string } }).forkWorktreeSource;
+  if (source) {
+    const created = await paseo.workspaces.create({ title, source: { ...source, projectId: project.projectId } });
+    return { id: created.id, handle: created };
+  }
+  return null;
 }

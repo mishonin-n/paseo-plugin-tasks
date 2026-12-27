@@ -6,7 +6,8 @@ import type { TasksApiStore, TasksDomain } from "../domain";
 import { join } from "node:path";
 import { copyHeads, createReviewCopy, findReviewTargets, removeReviewCopy, type ReviewCopy } from "../fork/review-copy";
 import { leadRunReason, productRunReason, URGENT_LINE, urgentRunReason } from "./ladder";
-import { reviewSource } from "./review-source";
+import { resolveTaskBase, taskBaseBranch } from "../fork/task-base";
+import { reviewSource, taskProjectRoot } from "./review-source";
 import { putNotice } from "./outbox";
 import { loadLiveAgents } from "./snapshot";
 import { describeWorkspace } from "../fork/workspace";
@@ -327,6 +328,25 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       const preset = presetByName(action.presetName);
       if (!current) return;
       if (!preset) throw new Error(`заготовка «${action.presetName}» не найдена`);
+      let baseBranch: string | null;
+      let forkWorktreeSource: { kind: "worktree"; cwd: string; action: "branch-off"; baseBranch: string; worktreeSlug: string } | undefined;
+      try {
+        baseBranch = taskBaseBranch(current.description);
+        if (baseBranch) {
+          if (preset.environmentKind !== "new-worktree") throw new Error("Для указанной базы нужна заготовка с окружением new-worktree");
+          const root = await taskProjectRoot(paseo, store, current.id);
+          if (!root) throw new Error("Не найден репозиторий проекта для базовой ветки");
+          const ref = await resolveTaskBase(root, baseBranch);
+          forkWorktreeSource = { kind: "worktree", cwd: root, action: "branch-off", baseBranch: ref, worktreeSlug: current.key.toLowerCase() };
+        }
+      } catch (error) {
+        const body = `${current.key}: исполнитель не запущен — ${(error as Error).message}. Исправьте строку «База:» или заготовку и верните задачу в Todo.`;
+        // A configuration error must not burn provider retries or block the queue.
+        store.tasks.createComment({ taskId: current.id, kind: "system", authorName: RELAY_AUTHOR, presetName: null, threadId: null, body });
+        await perform({ kind: "setStatus", taskId: current.id, status: "on_hold" }, ctx, journal);
+        journal(body, undefined, { type: "error", taskId: current.id });
+        return false;
+      }
       const run = state.insertRun({ chainId: chain.id, role: "executor", taskId: current.id, presetName: preset.name, provider: preset.providerId, attempt: action.attempt, reason: action.reason });
       const resume = action.resume ?? null;
       let started: { threadId: string; workspaceId: string | null };
@@ -336,11 +356,12 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         chain: chain.id,
         key: current.key,
         skill: config.skills.executor,
+        baseBranch: baseBranch ?? preset.baseBranch,
         retryError: action.retryError ?? null,
         resume: resume && resume.reason !== "retry" ? { reason: resume.reason, reportCommentId: resume.reportCommentId, note: resume.note, sameWorkspace } : null,
       });
       try {
-        started = await domain.delegate({ taskId: current.id, presetId: preset.id, extraInstructions: extra }, paseo);
+        started = await domain.delegate({ taskId: current.id, presetId: preset.id, extraInstructions: extra, ...(forkWorktreeSource ? { forkWorktreeSource } : {}) } as Parameters<TasksDomain["delegate"]>[0], paseo);
       } catch (error) {
         const message = (error as Error).message;
         state.closeRun(run.id, "failed", { detail: `запуск не удался: ${message}` });
@@ -369,6 +390,8 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       const preset = presetByName(action.presetName);
       if (!current) return;
       if (!preset) throw new Error(`заготовка «${action.presetName}» не найдена`);
+      const executorPreset = store.tasks.listPresets().find((p) => p.name === state.listRunsForTask(current.id).filter((r) => r.role === "executor").at(-1)?.presetName);
+      const baseBranch = taskBaseBranch(current.description) ?? executorPreset?.baseBranch ?? null;
       // The executor's folder, or the repository of its removed worktree (PLG-68).
       const place = await reviewSource(paseo, store, current.id, action.executorWorkspaceId ?? null);
       const headAt = place.dir ? await executorHeadRef(place.dir) : null;
@@ -403,6 +426,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         chain: chain.id,
         key: current.key,
         skill: config.skills.reviewer,
+        baseBranch,
         round: action.round,
         maxRounds: chain.limits.maxReworks + 1,
         reportCommentId: action.reportCommentId,
