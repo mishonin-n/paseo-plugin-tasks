@@ -5,6 +5,7 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { TasksApiStore, TasksDomain } from "../domain";
 import { join } from "node:path";
 import { copyHeads, createReviewCopy, findReviewTargets, removeReviewCopy, type ReviewCopy } from "../fork/review-copy";
+import { productRunReason } from "./ladder";
 import { putNotice } from "./outbox";
 import { loadLiveAgents } from "./snapshot";
 import { describeWorkspace } from "../fork/workspace";
@@ -486,7 +487,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       if (!first) return false;
       const preset = presetByName(action.presetName);
       if (!preset) throw new Error(`заготовка «${action.presetName}» не найдена`);
-      const run = state.insertRun({ chainId: chain.id, role: "product", taskId: first.id, presetName: preset.name, provider: preset.providerId, attempt: action.attempt, reason: `product:${action.prefix}` });
+      const run = state.insertRun({ chainId: chain.id, role: "product", taskId: first.id, presetName: preset.name, provider: preset.providerId, attempt: action.attempt, reason: productRunReason(action.prefix, questions.map((t) => t.id)) });
       const asked = (t: (typeof questions)[number]) =>
         t.comments.filter((c) => c.kind !== "system" && /^[\s*_]*Вопрос[\s*_]*:/i.test(c.body)).at(-1)?.body ?? "(комментарий «Вопрос:» не найден — прочитай задачу)";
       const extra = productInstructions({
