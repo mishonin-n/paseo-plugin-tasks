@@ -355,6 +355,40 @@ export function productInstructions(input: ProductPromptInput): string {
   ].join("\n\n");
 }
 
+export interface LeadPromptInput {
+  chain: string;
+  skill: string;
+  prefix: string;
+  key: string;
+  title: string;
+  phase: "plan" | "slice";
+}
+
+// The lead of an epic (PLG-85, design §16): the product of the epic's project, one turn per step.
+// "plan" — the plan for approval (from Todo, or again after remarks); "slice" — the approved plan
+// cut into sub-tasks. The epic's description is the lead's memory between turns.
+export function leadInstructions(input: LeadPromptInput): string {
+  const head = `Ты — ведущий эпика ${input.key} «${input.title}» (продакт ${input.prefix}). Работай по навыку \`${input.skill}\` (раздел «Режим „ведущий эпика“»). Эстафета «${input.chain}».`;
+  const step =
+    input.phase === "plan"
+      ? [
+          "Шаг: план. Прочитай эпик целиком (описание и комментарии: если там правки к плану — переделай план по ним).",
+          `В описание эпика (\`paseo-tasks update ${input.key} --description-file …\`, прежний текст сохрани) — разделы «План» (подзадачи, порядок, «Готово, когда» каждой, нужна ли финальная проверка) и «Журнал решений». Пункты зоны владельца (ahq-owner-zones) пометь словами «зона владельца»; нет таких — строка «Зона владельца: нет». Техническую сторону сверяй по навыку \`ahq-architect\`.`,
+          `Затем \`paseo-tasks update ${input.key} --status in_review\`: код поставит approve и передаст план директору (владельцу — через директора, если в плане его зона). Подзадачи до одобрения не заводи.`,
+          `Без решения выше план не написать — комментарий в эпике, который начинается с «Вопрос:», и \`paseo-tasks update ${input.key} --add-label question\`; статус не меняй.`,
+        ]
+      : [
+          "Шаг: нарезка. План одобрен (комментарий «Эстафета: план одобрен» в эпике).",
+          `Строка в журнал решений, затем подзадачи по плану: \`paseo-tasks create --parent ${input.key} --project ${input.prefix} --label task\` (или bug), в описании каждой — «## Готово, когда» из плана. Первые шаги — \`--status todo\`, ждущие другую подзадачу — Todo, метка waiting и комментарий «Ждёт KEY: причина».`,
+          "Раздел «План» не меняй: новый план — новое одобрение. Эпик оставь In Progress.",
+        ];
+  return [
+    head,
+    step.join("\n"),
+    "Код задач не пиши, других агентов не запускай, к задачам не прикрепляйся: сессию уже привязала эстафета. Закончи ход, когда шаг сделан.",
+  ].join("\n\n");
+}
+
 // What else woke the handoff besides reports and refill (PLG-66): a launch with no reason in the
 // feed can not be told from a wasted one. A retry says so in its preset reason.
 export function handoffWakeText(action: { planChanged?: boolean; inbox?: string[]; ownerReplies?: string[]}): string {
