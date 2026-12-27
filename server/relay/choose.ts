@@ -41,8 +41,7 @@ export interface ChooseContext {
   presets: readonly PresetView[];
   // Providers that refused with "usage limit" lately (PLG-36, provider-limit.ts).
   limits?: ReadonlyMap<string, ProviderLimit>;
-  // ZeroSub's free accounts per provider (PLG-80): a provider with room only on paid API accounts
-  // comes after the role's presets of providers with a subscription with room.
+  // ZeroSub's free accounts per provider (PLG-80): names the paid API account a launch will run on.
   room?: AccountRoom;
   timeZone?: string;
 }
@@ -53,41 +52,18 @@ export function choosePreset(request: PresetRequest, ctx: ChooseContext): Preset
   const choice = chooseByConfig(request, ctx);
   if (typeof choice === "string") return choice;
   const avoided = !ctx.limits || ctx.limits.size === 0 ? choice : avoidLimited(choice, request, ctx);
-  return avoided.hold ? avoided : subscriptionsFirst(avoided, request, ctx);
+  return avoided.hold ? avoided : onPaidApi(avoided, ctx);
 }
 
-// Every subscription of the provider is out and ZeroSub would start the agent on a paid API account
-// (paidApiFallback). A subscription comes first (PLG-80, design/adr/0001-subscriptions-before-paid-api.md):
-// the role's next preset whose provider has a subscription with room (or one ZeroSub does not manage,
-// which the refusal memory alone keeps) takes the launch. With none, the launch runs on the API, and
-// the feed says on which account.
-function subscriptionsFirst(choice: PresetChoice, request: PresetRequest, ctx: ChooseContext): PresetChoice {
-  const roomOf = (providerId: string | null | undefined) => (providerId ? ctx.room?.get(providerOf(providerId)) : undefined);
-  const free = roomOf(choice.providerId);
+// Every subscription of the provider is out and ZeroSub starts the agent on a paid API account
+// (paidApiFallback): the launch says so in the feed (PLG-80). It stays on the provider: the API keys
+// run on the credits Anthropic grants with the subscriptions, which the owner spends in full (PLG-81,
+// design/adr/0001-zerosub-picks-the-account.md); when they run out the key's refusal is a provider
+// limit (provider-limit.ts), and the role's next provider takes the launches.
+function onPaidApi(choice: PresetChoice, ctx: ChooseContext): PresetChoice {
+  const free = choice.providerId ? ctx.room?.get(providerOf(choice.providerId)) : undefined;
   if (!free || free.length === 0 || free.some((a) => !a.paid)) return choice;
-  const provider = providerOf(choice.providerId!);
-  const byName = (name: string) => ctx.presets.find((p) => p.name === name) ?? null;
-  const limitOf = (name: string) => {
-    const id = byName(name)?.providerId;
-    return id ? ctx.limits?.get(providerOf(id)) ?? null : null;
-  };
-  const pool = candidates(request, ctx).filter((name) => {
-    const preset = byName(name);
-    if (!preset || name === choice.presetName || providerOf(preset.providerId) === provider || limitOf(name)?.state === "out") return false;
-    const room = roomOf(preset.providerId);
-    return !room || room.some((a) => !a.paid);
-  });
-  // A reviewer still prefers a provider other than the executor's.
-  const avoid = request.role === "reviewer" && request.avoidProvider ? providerOf(request.avoidProvider) : null;
-  const other = pool.find((name) => !avoid || providerOf(byName(name)!.providerId) !== avoid) ?? pool[0];
-  if (!other) return { ...choice, why: `${choice.why}; подписки ${provider} в лимите, подписки с запасом нет ни у одной заготовки — ZeroSub запустит на ${roomNames(free)}` };
-  const next = limitOf(other);
-  return {
-    presetName: other,
-    providerId: byName(other)?.providerId ?? null,
-    why: `«${choice.presetName}» пропущена: подписки ${provider} в лимите, ZeroSub взял бы платный API (${roomNames(free)}) — сначала подписка другого провайдера`,
-    ...(next?.state === "probe" ? { probe: next.provider } : {}),
-  };
+  return { ...choice, why: `${choice.why}; подписки ${providerOf(choice.providerId!)} в лимите — ZeroSub запустит на ${roomNames(free)}` };
 }
 
 // The preset by relay.json alone, before the memory of provider refusals.

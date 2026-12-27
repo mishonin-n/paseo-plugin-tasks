@@ -88,8 +88,8 @@ describe("ZeroSub room for a new agent (PLG-80)", () => {
     const room = zerosubRoom(night, nightUsage, prefs(true), T)!;
     expect(room.get("claude")).toEqual([{ label: "mishonin.n api", paid: true }, { label: "mishonin.t api", paid: true }]);
     expect(room.get("codex")).toEqual([{ label: "mishonin.n", paid: false }]);
-    // The usage list for presets' quota fallbacks counts the API keys as room, billed per use.
-    expect(providerQuota(zerosubUsageEntries(night, nightUsage, prefs(true), T)!, "claude", "claude-opus-5-5", T)).toBe("paid");
+    // The usage list for presets' quota fallbacks counts the API keys as room too.
+    expect(providerQuota(zerosubUsageEntries(night, nightUsage, prefs(true), T)!, "claude", "claude-opus-5-5", T)).toBe("available");
   });
 
   it("paidApiFallback off → nowhere to go for Claude; a subscription with room comes before any API key", () => {
@@ -113,7 +113,7 @@ describe("ZeroSub room for a new agent (PLG-80)", () => {
         a.id === "claude-n-api" ? { ...a, identity: "api|https://api.anthropic.com|44a55a6fc2cfc7e4" } : a.id === "claude-t-api" ? { ...a, identity: "api|HTTPS://API.ANTHROPIC.COM/|59e9" } : a),
     };
     expect(zerosubRoom(legacy, nightUsage, prefs(true), T)!.get("claude")).toEqual([{ label: "mishonin.n api", paid: true }, { label: "mishonin.t api", paid: true }]);
-    expect(providerQuota(zerosubUsageEntries(legacy, nightUsage, prefs(true), T)!, "claude", "claude-opus-5-5", T)).toBe("paid");
+    expect(providerQuota(zerosubUsageEntries(legacy, nightUsage, prefs(true), T)!, "claude", "claude-opus-5-5", T)).toBe("available");
     const gateway = { ...night, accounts: night.accounts.filter((a) => a.id !== "claude-t-api").map((a) => (a.id === "claude-n-api" ? { ...a, identity: "api|https://gateway.example.com|1" } : a)) };
     expect(zerosubRoom(gateway, nightUsage, prefs(true), T)!.get("claude")).toEqual([]);
     expect(providerQuota(zerosubUsageEntries(gateway, nightUsage, prefs(true), T)!, "claude", "claude-opus-5-5", T)).toBe("exhausted");

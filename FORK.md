@@ -27,9 +27,8 @@ provider's preset meanwhile (`server/relay/provider-limit.ts`, PLG-36). A refusa
 the task (PLG-80): with no preset of another provider the launch waits (`hold`), and ZeroSub's free
 accounts (`zerosubRoom` in `server/zerosub-usage.ts`: the candidates of ZeroSub's own `chooseAccount`,
 paid API keys with its `paidApiFallback`) decide whether a refused provider is tried again at once or
-is out before any refusal; a provider with room only on paid API accounts comes after every preset
-of the role with a subscription with room, in the relay (`choosePreset`) and in `delegate`'s quota
-fallback (`choosePresetByQuota`, quota `paid`; design §19a, `design/adr/0001-subscriptions-before-paid-api.md`).
+is out before any refusal, in the relay and in `delegate`'s quota fallback (`choosePresetByQuota` with
+`readZerosubRoomOf`; design §19a, `design/adr/0001-zerosub-picks-the-account.md`).
 `test/zerosub-crosscheck.test.ts` compares `zerosubRoom` with the installed ZeroSub's routing (skipped without it).
 When the executor removed its worktree after the report (merged and `git worktree remove`), the
 reviewer's copy is cut from the repository the worktree belonged to, at the report's commits or the

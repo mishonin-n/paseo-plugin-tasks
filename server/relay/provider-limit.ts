@@ -31,6 +31,11 @@ const LIMIT_PATTERNS = [
   /quota/i,
   /too many requests/i,
   /out of credits|insufficient (?:credits|balance)/i,
+  // An API key whose credits ran out (Anthropic: «Your credit balance is too low to access the Anthropic
+  // API»), Claude Code's «You're out of usage credits / extra usage» (PLG-80, review round 1: the API keys
+  // run on the subscriptions' credits; when they end the relay goes to the next provider, not to sleep).
+  /credit balance is too low/i,
+  /out of (?:usage credits|extra usage)/i,
 ];
 
 export function isProviderLimitError(text: string | null | undefined): boolean {

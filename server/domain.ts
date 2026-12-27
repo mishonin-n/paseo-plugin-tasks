@@ -1719,8 +1719,7 @@ export function createDomainHandlers(
       if (!requested) throw new Error(`Preset not found: ${input.presetId}`);
       // A session that already exists keeps its provider; a new agent goes to
       // the first preset in the fallback chain whose provider has quota left
-      // (ZeroSub's accounts where it manages the provider; a subscription
-      // before a paid API account, PLG-80).
+      // (ZeroSub's own room where it manages the provider, PLG-80).
       const withFallbacks = !input.threadId && requested.fallbackPresetIds.length > 0;
       const quotaChoice = !withFallbacks
         ? { preset: requested, skipped: [] }
