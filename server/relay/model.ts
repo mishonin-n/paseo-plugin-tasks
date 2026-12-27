@@ -2,7 +2,7 @@
 import type { ZerosubRoomAccount } from "../zerosub-usage";
 import type { TaskPriority, TaskStatus } from "../../shared/constants";
 import type { ChainConfig, LabelKey, RelayConfig } from "./config";
-import type { ChainState, EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
+import type { ChainState, EventType, RelayRun, ResumeRow, RunOutcome, TurnOutcome } from "./state";
 
 export interface CommentView {
   id: string;
@@ -46,6 +46,12 @@ export interface LiveAgent {
   provider: string | null;
   workspaceId: string | null;
   updatedAt: string;
+  // ZeroSub carried another agent's session on in this one: that agent's id (its only link to the
+  // task — continuation.ts, PLG-94). null or absent: the agent's session is its own.
+  continuedFrom?: string | null;
+  createdAt?: string;
+  lastError?: string | null;
+  title?: string | null;
 }
 
 export interface PresetView {
@@ -126,6 +132,21 @@ export type Action =
   | { kind: "launchUrgent"; stage: "product" | "director"; taskId: string; prefix: string; presetName: string; why: string; attempt: number }
   // The lead of an epic (PLG-85): the product of the epic's project on the epic, for its plan or slicing.
   | { kind: "launchLead"; taskId: string; prefix: string; phase: "plan" | "slice"; presetName: string; why: string; attempt: number }
+  // ZeroSub carried a failed executor's session on in a new agent (PLG-94): that agent gets a run of
+  // its own (the failed one keeps its facts) and is attached to the task like an agent the relay
+  // started. `turn`: what the continuation's last turn did, read from the agent (no run kept it).
+  // `back`: the task was already returned to Todo with its retry — it goes back In Progress, the retry waits.
+  | {
+      kind: "adoptContinuation";
+      taskId: string;
+      agentId: string;
+      ofRunId: string;
+      attempt: number;
+      presetName: string | null;
+      workspaceId: string | null;
+      turn: { lastTurn: TurnOutcome; lastTurnAt: string | null; lastError: string | null } | null;
+      back?: boolean;
+    }
   | { kind: "send"; agentId: string; text: string; onceKey: string; nudgeTaskId?: string; nudgeRunId?: string; nudgeTurns?: number }
   // channel "decision": the owner must decide, sent batched; "digest": automation trouble, daily digest.
   // holdMinutes: counts only while re-emitted for that long (a permission still hanging).

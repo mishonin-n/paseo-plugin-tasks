@@ -5,6 +5,7 @@ import type { TasksApiStore } from "../domain";
 import type { Project, Task } from "../types";
 import { readZerosubRoom, type ZerosubRoomAccount } from "../zerosub-usage";
 import { labelName, type ChainConfig, type RelayConfig } from "./config";
+import { CONTINUED_FROM_LABEL } from "./continuation";
 import type { ChainSnapshot, LiveAgent, PresetView, TaskView } from "./model";
 import type { RelayRun, RelayState } from "./state";
 import { dayKey } from "./time";
@@ -17,11 +18,18 @@ type RawAgent = {
   provider?: string | null;
   workspaceId?: string | null;
   updatedAt: string;
+  createdAt?: string;
+  lastError?: string | null;
+  title?: string | null;
+  labels?: Record<string, unknown> | null;
   archivedAt?: string | null;
   pendingPermissions?: readonly { id?: string }[] | null;
 };
 
 function toLive(agent: RawAgent): LiveAgent {
+  // The label that says this agent carries another one's session on (PLG-94): without it the relay
+  // cannot tell a continuation from any other agent of the workspace.
+  const continuedFrom = agent.labels?.[CONTINUED_FROM_LABEL];
   return {
     id: agent.id,
     status: agent.status,
@@ -29,6 +37,10 @@ function toLive(agent: RawAgent): LiveAgent {
     provider: agent.provider ?? null,
     workspaceId: agent.workspaceId ?? null,
     updatedAt: agent.updatedAt,
+    continuedFrom: typeof continuedFrom === "string" && continuedFrom ? continuedFrom : null,
+    createdAt: agent.createdAt,
+    lastError: agent.lastError ?? null,
+    title: agent.title ?? null,
   };
 }
 

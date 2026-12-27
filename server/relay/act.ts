@@ -5,6 +5,7 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { TasksApiStore, TasksDomain } from "../domain";
 import { join } from "node:path";
 import { copyHeads, createReviewCopy, findReviewTargets, removeReviewCopy, type ReviewCopy } from "../fork/review-copy";
+import { agentLabel } from "./continuation";
 import { leadRunReason, productRunReason, URGENT_LINE, urgentRunReason } from "./ladder";
 import { reviewSource } from "./review-source";
 import { putNotice } from "./outbox";
@@ -118,6 +119,8 @@ function describe(action: Action, snapshot: ChainSnapshot): string {
       return `запустить ведущего эпика ${key(action.taskId)} (продакт ${action.prefix} «${action.presetName}», ${action.phase === "plan" ? "план" : "нарезка"})`;
     case "launchUrgent":
       return `срочно: запустить ${action.stage === "director" ? "директора" : `продакта ${action.prefix}`} «${action.presetName}» на ${key(action.taskId)} (${action.why})`;
+    case "adoptContinuation":
+      return `${key(action.taskId)}: продолжение сбойной сессии — агент ${action.agentId.slice(0, 8)} получает свой запуск и привязывается к задаче`;
     case "send":
       return `написать агенту ${action.agentId}: ${action.text.slice(0, 80)}`;
     case "notify":
@@ -462,7 +465,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         skill: config.skills.handoff,
         planFile: chain.planFile,
         projects: chain.projects,
-        limits: `Запусков сегодня: ${snapshot.runsToday.length + 1} из ${chain.limits.launchesPerDay}; исполнителей одновременно: ${chain.concurrency}; на доске не больше ${config.maxAgents}.`,
+        limits: `Запусков сегодня: ${snapshot.runsToday.length + 1} из ${chain.limits.launchesPerDay}; исполнителей одновременно: ${chain.concurrency}; на доске не больше ${config.maxAgents}${projectLimitsText(chain)}.`,
         board: snapshot.tasks
           .filter((t) => t.id !== home.id && t.status !== "done" && t.status !== "canceled")
           .map((t) => `${t.key} · ${t.status} · ${t.priority} · ${t.labels.join(",") || "—"} · ${t.title}`),
@@ -610,6 +613,8 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       );
       return;
     }
+    case "adoptContinuation":
+      return adoptContinuation(action, ctx, journal);
     case "archiveCard":
       return archiveCard(action, ctx, journal);
     case "archiveAgent": {
@@ -636,6 +641,54 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       return;
     }
   }
+}
+
+// «; в проекте одновременно: DST — 1»: the limits of relay.json projectLimits (PLG-94), so the
+// handoff knows why a task of that project waits.
+function projectLimitsText(chain: ChainConfig): string {
+  const entries = Object.entries(chain.projectLimits ?? {});
+  return entries.length === 0 ? "" : `; в проекте одновременно: ${entries.map(([prefix, limit]) => `${prefix.toUpperCase()} — ${limit.executors}`).join(", ")}`;
+}
+
+// ZeroSub carried a failed executor's session on in a new agent (PLG-94, continuation.ts): the
+// continuation gets a run of its own and becomes a session of the card, like an agent the relay
+// started — seen on the card, nudged by Tasks when it falls silent, gone with the card. The failed
+// run keeps its facts; the task does not go back to Todo with a retry into the same folder.
+async function adoptContinuation(action: Extract<Action, { kind: "adoptContinuation" }>, ctx: ActContext, journal: Journal): Promise<boolean | void> {
+  const { store, domain, paseo, state, chain, snapshot } = ctx;
+  const current = store.tasks.getTask(action.taskId);
+  const agent = snapshot.live.get(action.agentId);
+  // Gone before the pass got to it: the next pass looks again.
+  if (!current || !agent) return false;
+  const run = state.insertRun({
+    chainId: chain.id,
+    role: "executor",
+    taskId: current.id,
+    agentId: agent.id,
+    workspaceId: action.workspaceId,
+    presetName: action.presetName,
+    provider: agent.provider ?? null,
+    attempt: action.attempt,
+    reason: `continuation:${action.ofRunId}`,
+    // The work began when ZeroSub started the agent, before the relay knew of it: what it wrote
+    // in the task since then is its report's to take.
+    ...(agent.createdAt ? { startedAt: agent.createdAt } : {}),
+  });
+  if (action.turn) state.setRunTurn(run.id, action.turn);
+  try {
+    await domain.taskThreadsAttach({ taskId: current.id, threadId: agent.id }, paseo);
+  } catch (error) {
+    journal(`${current.key}: продолжение (${agentLabel(agent)}) не привязалось к задаче — ${(error as Error).message}`, undefined, { type: "error", taskId: current.id });
+  }
+  // The task was back in Todo with its retry when the continuation showed: the retry has nothing left to do.
+  if (action.back) state.takeResume(current.id);
+  const from = state.getRun(action.ofRunId)?.agentId?.slice(0, 8) ?? "?";
+  journal(
+    `${current.key}: продолжение сбойной сессии — ${agentLabel(agent)} продолжает исполнителя ${from} в том же рабочем месте; задача ${action.back ? "снова в работе" : "не возвращается в Todo"}, повтор не запускается.`,
+    undefined,
+    { type: "launch", taskId: current.id },
+  );
+  return;
 }
 
 // The executor's reports on the task, oldest first, the one the reviewer is pointed at last:
