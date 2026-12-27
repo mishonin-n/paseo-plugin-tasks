@@ -200,8 +200,8 @@ function defaultAccount(state: State, family: string): Account | undefined {
 // One entry per usable ZeroSub account, keyed by its family (claude, codex).
 // An account without a usage reading is "unavailable": it does not count. A paid API account has no
 // windows (billed per use): with `paidApiFallback` on it counts as room unless ZeroSub marked it
-// limited, and says it is paid, so a preset is not skipped for quota while ZeroSub would run it on
-// the API (PLG-80). The delegate's fallback reads zerosubRoom first; these entries are its fallback.
+// limited, so a preset is not skipped for quota while ZeroSub would run it on the API (PLG-80).
+// The delegate's fallback reads zerosubRoom first; these entries are for what ZeroSub does not manage.
 export function zerosubUsageEntries(stateJson: unknown, usageJson: unknown, prefsJson: unknown = null, now = Date.now()): ProviderUsageEntry[] | null {
   const state = stateSchema.safeParse(stateJson);
   const usage = usageSchema.safeParse(usageJson);
@@ -211,7 +211,7 @@ export function zerosubUsageEntries(stateJson: unknown, usageJson: unknown, pref
     .filter((account) => account.signedIn !== false && account.disabled !== true)
     .map((account) => {
       if (paidFallback && isPaidStandIn(account, paidFallback)) {
-        return { providerId: account.family, status: isLimited(account, now) ? "unavailable" : "available", windows: [], paid: true };
+        return { providerId: account.family, status: isLimited(account, now) ? "unavailable" : "available", windows: [] };
       }
       const reading = usage.data[account.id];
       const windows = reading?.windows ?? [];

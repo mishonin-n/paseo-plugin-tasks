@@ -1562,6 +1562,9 @@ describe("relay: a weekly limit is a provider's limit, not the task's failure (P
       "You've reached your Fable 5.2 limit",
       "Claude AI usage limit reached|1767000000",
       "weekly limit reached",
+      'API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}',
+      "Credit balance is too low",
+      "You’re out of usage credits · resets Jan 1",
     ]) {
       expect(isProviderLimitError(text), text).toBe(true);
     }
@@ -1626,20 +1629,15 @@ describe("relay: a weekly limit is a provider's limit, not the task's failure (P
     // Only Claude presets: it waits instead of launching into the limit.
     const solo = decide(snapSolo({ tasks: [t], accountRoom: new Map([["claude", []]]) }));
     expect(of(solo, "launchExecutor")).toHaveLength(0);
-    // paidApiFallback on, Codex with room: a subscription before the paid API (design/adr/0001).
+    // paidApiFallback on: Claude on the API key even with Codex free — its credits are spent in full
+    // (owner, PLG-81; design/adr/0001) — and the feed says so.
     const paid = decide(snap({ tasks: [t], accountRoom: new Map([["claude", API], ["codex", [{ label: "mishonin.n", paid: false }]]]) }));
-    expect(of(paid, "launchExecutor")[0]).toMatchObject({
-      presetName: "Dev B",
-      why: "«Dev» пропущена: подписки claude в лимите, ZeroSub взял бы платный API («mishonin.n api» (платный API)) — сначала подписка другого провайдера",
-    });
-    // Codex out too: Claude on the API key, and the feed says so.
-    const onApi = decide(snap({ tasks: [t], accountRoom: new Map([["claude", API], ["codex", []]]) }));
-    expect(of(onApi, "launchExecutor")[0]).toMatchObject({
-      presetName: "Dev",
-      why: "заготовка проекта PLG; подписки claude в лимите, подписки с запасом нет ни у одной заготовки — ZeroSub запустит на «mishonin.n api» (платный API)",
-    });
-    // Only Claude presets: the API key.
-    expect(of(decide(snapSolo({ tasks: [t], accountRoom: new Map([["claude", API]]) })), "launchExecutor")[0]).toMatchObject({ presetName: "Solo", why: expect.stringContaining("ZeroSub запустит на «mishonin.n api»") });
+    expect(of(paid, "launchExecutor")[0]).toMatchObject({ presetName: "Dev", why: "заготовка проекта PLG; подписки claude в лимите — ZeroSub запустит на «mishonin.n api» (платный API)" });
+    // The key's credits ran out: ZeroSub does not mark it, the relay's refusals do — after three in the
+    // window the launches go to Codex, not to sleep.
+    const broke = (key: string, ago: number) => ({ ...refusedExec(key, ago), lastError: "Credit balance is too low" });
+    const spent = decide(snap({ tasks: [t], taskRuns: history(broke("PLG-5", 9 * MIN), broke("PLG-8", 7 * MIN), broke("PLG-9", 5 * MIN)), accountRoom: new Map([["claude", API]]) }));
+    expect(of(spent, "launchExecutor")[0]).toMatchObject({ presetName: "Dev B", why: expect.stringContaining("«Dev» пропущена: у claude лимит провайдера") });
     // A subscription with room: nothing said.
     const sub = decide(snap({ tasks: [t], accountRoom: new Map([["claude", [{ label: "mishonin.t", paid: false }]]]) }));
     expect(of(sub, "launchExecutor")[0]).toMatchObject({ presetName: "Dev", why: "заготовка проекта PLG" });

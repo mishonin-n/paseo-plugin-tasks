@@ -77,23 +77,17 @@ describe("choosePresetByQuota", () => {
     expect(allOut.preset.id).toBe("a");
     expect(allOut.skipped).toEqual([]);
   });
-  // PLG-80, design/adr/0001: a provider with room only on accounts billed per use comes after
-  // every preset with room on a subscription, and runs when no other has room.
-  it("a subscription before a paid API account, the paid one before nothing", () => {
+  // PLG-80: ZeroSub's room decides for the providers it manages, a paid API account it would use is room.
+  it("reads ZeroSub's room where it manages the provider, the usage list elsewhere", () => {
     const claudeFirst = preset("dev-claude", "claude", "claude-opus-5-5", ["dev-codex", "dev-glm"]);
     const chain = new Map([claudeFirst, preset("dev-codex", "codex", "gpt"), glm].map((p) => [p.id, p]));
     const lookup = (id: string) => chain.get(id);
-    const api = { providerId: "claude", status: "available", windows: [], paid: true };
-    expect(providerQuota([account("claude", [full]), api], "claude", "opus", NOW)).toBe("paid");
-    const toCodex = choosePresetByQuota(claudeFirst, lookup, [account("claude", [full]), api, account("codex", [room])], NOW);
-    expect(toCodex.preset.id).toBe("dev-codex");
-    expect(describeQuotaChoice(toCodex)).toBe(" · dev-claude (claude) only on a paid API account, used fallback");
-    // ZeroSub's room decides where it manages the provider; GLM (no room, no usage) is unknown, so room.
-    const roomOf = (provider: string) => (provider === "claude" ? [{ paid: true }] : provider === "codex" ? [] : undefined);
-    expect(choosePresetByQuota(claudeFirst, lookup, null, NOW, roomOf).preset.id).toBe("dev-glm");
-    const noGlm = preset("dev-claude", "claude", "claude-opus-5-5", ["dev-codex"]);
-    const paidOnly = choosePresetByQuota(noGlm, lookup, null, NOW, roomOf);
-    expect(paidOnly.preset.id).toBe("dev-claude");
-    expect(paidOnly.skipped).toEqual([]);
+    const onApi = (provider: string) => (provider === "claude" ? [{ label: "mishonin.n api", paid: true }] : provider === "codex" ? [] : undefined);
+    expect(choosePresetByQuota(claudeFirst, lookup, null, NOW, onApi).preset.id).toBe("dev-claude");
+    // Claude has nowhere to go, Codex neither: GLM, which ZeroSub does not manage, by its usage (unknown → room).
+    const nowhere = (provider: string) => (provider === "claude" || provider === "codex" ? [] : undefined);
+    const choice = choosePresetByQuota(claudeFirst, lookup, [account("codex", [room])], NOW, nowhere);
+    expect(choice.preset.id).toBe("dev-glm");
+    expect(describeQuotaChoice(choice)).toBe(" · dev-claude (claude), dev-codex (codex) out of quota, used fallback");
   });
 });
