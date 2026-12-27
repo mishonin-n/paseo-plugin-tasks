@@ -168,7 +168,8 @@ function accountText(a: ZerosubAccountView, now: number, tz: string): string {
     const credit = a.spend?.credit;
     if (credit && credit.remainingUsd !== null) {
       const ceiling = credit.ceilingUsd !== null ? `, потолок ${usd(credit.ceilingUsd)}` : "";
-      return `${a.label}: кредит ≈${usd(credit.remainingUsd)} из ${usd(credit.usd)}${ceiling}`;
+      const next = credit.nextGrantAt && Date.parse(credit.nextGrantAt) > now ? `, новый ${dayClock(credit.nextGrantAt, now, tz)}` : "";
+      return `${a.label}: остаток кредита ≈${usd(credit.remainingUsd)}${ceiling}${next}`;
     }
     if (a.spend?.monthUsd != null) return `${a.label}: за месяц ≈${usd(a.spend.monthUsd)}, кредит не задан`;
     return `${a.label}: платный API, оценки трат ещё нет`;

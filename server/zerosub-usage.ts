@@ -253,6 +253,8 @@ export interface ZerosubCredit {
   spentUsd: number | null;
   remainingUsd: number | null;
   ceilingUsd: number | null;
+  /** When the next credit comes (ZeroSub reads it from the Claude Console: this one's expiry); null when unknown. */
+  nextGrantAt: string | null;
 }
 
 /** One key account's spend as ZeroSub's fork writes it (api-spend.json). */
@@ -270,6 +272,7 @@ const creditSchema = z
     spentUsd: z.number().nullable(),
     remainingUsd: z.number().nullable(),
     ceilingUsd: z.number().nullable().default(null),
+    nextGrantAt: z.string().nullish(),
   })
   .passthrough();
 
@@ -297,7 +300,7 @@ export function parseZerosubSpend(spendJson: unknown): Map<string, ZerosubSpend>
   if (!parsed.success) return out;
   for (const [id, entry] of Object.entries(parsed.data.accounts)) {
     const credit = entry.credit
-      ? { usd: entry.credit.usd, since: entry.credit.since, spentUsd: entry.credit.spentUsd, remainingUsd: entry.credit.remainingUsd, ceilingUsd: entry.credit.ceilingUsd }
+      ? { usd: entry.credit.usd, since: entry.credit.since, spentUsd: entry.credit.spentUsd, remainingUsd: entry.credit.remainingUsd, ceilingUsd: entry.credit.ceilingUsd, nextGrantAt: entry.credit.nextGrantAt ?? null }
       : null;
     out.set(id, { label: entry.label, monthUsd: entry.monthUsd, credit, countedAt: entry.countedAt ?? null });
   }

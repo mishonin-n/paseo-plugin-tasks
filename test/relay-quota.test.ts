@@ -41,7 +41,7 @@ const spend = {
       monthComplete: true,
       uncounted: 0,
       countedAt: "2026-12-27T08:29:00.000Z",
-      credit: { usd: 200, since: "2026-12-25T14:19:00Z", spentUsd: 78.13, remainingUsd: 121.87, ceilingUsd: null, complete: true, note: null },
+      credit: { usd: 200, since: "2026-12-25T14:19:00Z", spentUsd: 78.13, remainingUsd: 121.87, ceilingUsd: null, complete: true, nextGrantAt: "2027-01-25T14:19:13.000Z", note: null },
     },
     "claude-t-api": { label: "mishonin.t api", month: "2026-12", monthUsd: 3.5, monthComplete: true, uncounted: 0, countedAt: null, credit: null },
   },
@@ -80,7 +80,7 @@ describe("credit in the feed", () => {
   it("names what is left of a paid key's credit where the launch goes", () => {
     const room = zerosubRoom(state, usage, prefs, NOW, null, spend)!;
     expect(room.get("claude")!.map((a) => a.label)).toEqual(["mishonin.n api", "mishonin.t api"]);
-    expect(roomNames(room.get("claude")!)).toBe("«mishonin.n api» (платный API, кредит ≈$121.87 из $200), «mishonin.t api» (платный API)");
+    expect(roomNames(room.get("claude")!)).toBe("«mishonin.n api» (платный API, остаток кредита ≈$121.87), «mishonin.t api» (платный API)");
     // Without the spend file, as before PLG-81.
     expect(roomNames(zerosubRoom(state, usage, prefs, NOW)!.get("claude")!)).toBe("«mishonin.n api» (платный API), «mishonin.t api» (платный API)");
   });
@@ -92,7 +92,7 @@ describe("credit in the feed", () => {
       { role: "executor", prefix: "PLG", attempt: 1 },
       { chain, presets, room: zerosubRoom(state, usage, prefs, NOW, null, spend) } as unknown as Parameters<typeof choosePreset>[1],
     );
-    expect(typeof choice === "string" ? choice : choice.why).toContain("подписки claude в лимите — ZeroSub запустит на «mishonin.n api» (платный API, кредит ≈$121.87 из $200)");
+    expect(typeof choice === "string" ? choice : choice.why).toContain("подписки claude в лимите — ZeroSub запустит на «mishonin.n api» (платный API, остаток кредита ≈$121.87)");
   });
 
   it("reads api-spend.json next to ZeroSub's state", async () => {
@@ -130,7 +130,7 @@ describe("quota snapshot", () => {
   it("is one line for reports, in the board's time zone", () => {
     expect(quotaLine(snapshot, "Asia/Almaty")).toBe(
       "Квоты 13:30 Almaty: Claude — mishonin.n: лимит до 28.12 00:00; mishonin.t: лимит до 28.12 08:00; " +
-        "mishonin.n api: кредит ≈$121.87 из $200; mishonin.t api: за месяц ≈$3.50, кредит не задан → новый агент: «mishonin.n api» / «mishonin.t api» | " +
+        "mishonin.n api: остаток кредита ≈$121.87, новый 25.01 19:19; mishonin.t api: за месяц ≈$3.50, кредит не задан → новый агент: «mishonin.n api» / «mishonin.t api» | " +
         "Codex — mishonin.n: 5ч 32%, нед 21% → новый агент: «mishonin.n» | GLM — 5ч 28%, нед 11%",
     );
   });
