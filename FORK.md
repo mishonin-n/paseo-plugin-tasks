@@ -8,7 +8,7 @@ Paseo plugin tracks that branch.
 
 - `server/provider-quota.ts`, `server/zerosub-usage.ts`: quota rules and ZeroSub account usage.
 - Fork tests live in their own files (`test/quota-fallback.test.ts`, `test/provider-quota.test.ts`,
-  `test/zerosub-usage.test.ts`, `test/fork-schema.test.ts`); upstream test files stay untouched.
+  `test/zerosub-usage.test.ts`, `test/zerosub-crosscheck.test.ts`, `test/fork-schema.test.ts`); upstream test files stay untouched.
 - Preset fields `fallbackPresetIds`, `quotaSourceId` (store, contract, CLI `--fallback`,
   `--quota-source`, Manage → Presets).
 - Permission modes for custom providers come from the provider's own mode list.
@@ -25,8 +25,12 @@ one place to change when presets become per role with provider by quota (design 
 remembers a provider's "usage limit" refusal for 30 minutes and sends fresh launches to another
 provider's preset meanwhile (`server/relay/provider-limit.ts`, PLG-36). A refusal is no failure of
 the task (PLG-80): with no preset of another provider the launch waits (`hold`), and ZeroSub's free
-accounts (`zerosubRoom` in `server/zerosub-usage.ts`, paid API keys with its `paidApiFallback`) decide
-whether a refused provider is tried again at once or is out before any refusal (design §19a).
+accounts (`zerosubRoom` in `server/zerosub-usage.ts`: the candidates of ZeroSub's own `chooseAccount`,
+paid API keys with its `paidApiFallback`) decide whether a refused provider is tried again at once or
+is out before any refusal; a provider with room only on paid API accounts comes after every preset
+of the role with a subscription with room, in the relay (`choosePreset`) and in `delegate`'s quota
+fallback (`choosePresetByQuota`, quota `paid`; design §19a, `design/adr/0001-subscriptions-before-paid-api.md`).
+`test/zerosub-crosscheck.test.ts` compares `zerosubRoom` with the installed ZeroSub's routing (skipped without it).
 When the executor removed its worktree after the report (merged and `git worktree remove`), the
 reviewer's copy is cut from the repository the worktree belonged to, at the report's commits or the
 worktree's branch (`server/relay/review-source.ts`, PLG-68); a workspace whose folder is not on disk
