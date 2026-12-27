@@ -58,9 +58,21 @@ export function inReviewSince(task: TaskView): string {
   return lastStatusChange(task, "in_review")?.at ?? task.createdAt;
 }
 
+// A comment written without the agent's id: the CLI/MCP marks it `kind: "user"`, author "cli".
+// Codex starts the `tasks` MCP server with a cleaned environment (no PASEO_AGENT_ID), so a Codex
+// agent's MCP `tasks_comment` lands here unless it passes threadId itself (PLG-67). The Telegram
+// bridge's owner replies are also "cli" and are never the agent's.
+function isUnsignedComment(c: CommentView): boolean {
+  return c.kind === "user" && c.threadId === null && c.authorName === "cli" && !isOwnerComment(c);
+}
+
+// The run agent's comments in the task since the run started: its own, and unsigned ones written
+// during the run (nobody else writes to the task while its agent is at work).
 function ownComments(task: TaskView | null | undefined, run: RelayRun): CommentView[] {
   if (!task || !run.agentId) return [];
-  return task.comments.filter((c) => c.kind === "agent" && c.threadId === run.agentId && c.createdAt >= run.startedAt);
+  return task.comments.filter(
+    (c) => c.createdAt >= run.startedAt && ((c.kind === "agent" && c.threadId === run.agentId) || isUnsignedComment(c)),
+  );
 }
 
 const priorityRank = (priority: string) => {

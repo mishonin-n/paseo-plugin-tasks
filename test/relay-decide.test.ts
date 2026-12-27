@@ -568,6 +568,36 @@ describe("relay: review in In Review (§14)", () => {
     expect(of(after, "notify").map((n) => n.channel)).toEqual(["digest"]);
   });
 
+  it("PLG-67: the reviewer's verdict written as author «cli» during its turn → taken at once, no reminder", () => {
+    // Codex's MCP tasks_comment has no PASEO_AGENT_ID: the comment is kind user, author cli, no thread.
+    const r = reviewerRun({ lastTurn: "completed", turns: 1, lastMessage: "Вернул задачу исполнителю, замечания в задаче." });
+    const live = new Map([[r.agentId!, agent(r.agentId!, "idle")]]);
+    const cli = (body: string, createdAt = iso(MIN)) => comment({ kind: "user", authorName: "cli", threadId: null, body, createdAt });
+    const verdict = cli("- нет трёх кнопок\n\nВердикт: вернуть");
+    const actions = decide(snap({ tasks: [inReview([verdict])], openRuns: [r], live }));
+    expect(of(actions, "send")).toHaveLength(0);
+    expect(of(actions, "closeRun")[0]).toMatchObject({ runId: r.id, outcome: "returned", reportCommentId: verdict.id });
+    expect(of(actions, "setStatus")[0]).toMatchObject({ status: "todo", addLabels: ["rework"] });
+    const accepted = decide(snap({ tasks: [inReview([cli("Вердикт: принято")])], openRuns: [r], live }));
+    expect(of(accepted, "closeRun")[0]).toMatchObject({ outcome: "accepted" });
+    expect(of(accepted, "setStatus")[0]).toMatchObject({ status: "done" });
+
+    // Not the reviewer's: a «cli» comment from before the run, the owner's Telegram reply, another agent's comment.
+    const before = cli("Вердикт: принято", iso(30 * MIN));
+    const telegram = cli("**Владелец ответил в Telegram** (бот компании)\n> 26.12 10:00: да\nВердикт: принято");
+    const other = comment({ kind: "agent", authorName: "agent (x)", threadId: "a-other", body: "Вердикт: принято" });
+    const none = decide(snap({ tasks: [inReview([before, telegram, other])], openRuns: [r], live }));
+    expect(of(none, "closeRun")).toHaveLength(0);
+    expect(of(none, "send")[0]).toMatchObject({ text: VERDICT_REQUEST });
+  });
+
+  it("PLG-67: the executor's report written as author «cli» is its report: comment id and suggestion", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-5" });
+    const report = comment({ kind: "user", authorName: "cli", threadId: null, body: "Сделано.\nПредлагаю следующим: PLG-6 — дальше по плану" });
+    const actions = decide(snap({ tasks: [task("PLG-5", { status: "in_review", comments: [report] }), task("PLG-6")], openRuns: [r] }));
+    expect(of(actions, "closeRun")[0]).toMatchObject({ outcome: "reported", reportCommentId: report.id, suggestion: "PLG-6 — дальше по плану" });
+  });
+
   it("28c: reminded, but no new turn ever comes → the reviewer fails after handoffTimeoutMinutes (review blocker 4)", () => {
     const r = reviewerRun({ lastTurn: "completed", turns: 1, nudgeTurns: 1, lastTurnAt: iso(2 * 60 * MIN) });
     const live = new Map([[r.agentId!, agent(r.agentId!, "idle")]]);
