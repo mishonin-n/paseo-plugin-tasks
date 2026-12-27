@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { copyHeads, createReviewCopy, findReviewTargets, removeReviewCopy, type ReviewCopy } from "../fork/review-copy";
 import { agentLabel } from "./continuation";
 import { leadRunReason, productRunReason, URGENT_LINE, urgentRunReason } from "./ladder";
-import { resolveTaskBase, taskBaseBranch } from "../fork/task-base";
+import { resolveTaskBase, reviewBase, taskBaseBranch } from "../fork/task-base";
 import { reviewSource, taskProjectRoot } from "./review-source";
 import { putNotice } from "./outbox";
 import { loadLiveAgents } from "./snapshot";
@@ -332,6 +332,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       if (!current) return;
       if (!preset) throw new Error(`заготовка «${action.presetName}» не найдена`);
       let baseBranch: string | null;
+      let baseRef: string | null = null;
       let forkWorktreeSource: { kind: "worktree"; cwd: string; action: "branch-off"; baseBranch: string; worktreeSlug: string } | undefined;
       try {
         baseBranch = taskBaseBranch(current.description);
@@ -339,8 +340,8 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
           if (preset.environmentKind !== "new-worktree") throw new Error("Для указанной базы нужна заготовка с окружением new-worktree");
           const root = await taskProjectRoot(paseo, store, current.id);
           if (!root) throw new Error("Не найден репозиторий проекта для базовой ветки");
-          const ref = await resolveTaskBase(root, baseBranch);
-          forkWorktreeSource = { kind: "worktree", cwd: root, action: "branch-off", baseBranch: ref, worktreeSlug: current.key.toLowerCase() };
+          baseRef = await resolveTaskBase(root, baseBranch);
+          forkWorktreeSource = { kind: "worktree", cwd: root, action: "branch-off", baseBranch: baseRef, worktreeSlug: current.key.toLowerCase() };
         }
       } catch (error) {
         const body = `${current.key}: исполнитель не запущен — ${(error as Error).message}. Исправьте строку «База:» или заготовку и верните задачу в Todo.`;
@@ -360,6 +361,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         key: current.key,
         skill: config.skills.executor,
         baseBranch: baseBranch ?? preset.baseBranch,
+        baseRef,
         retryError: action.retryError ?? null,
         resume: resume && resume.reason !== "retry" ? { reason: resume.reason, reportCommentId: resume.reportCommentId, note: resume.note, sameWorkspace } : null,
       });
@@ -394,9 +396,10 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       if (!current) return;
       if (!preset) throw new Error(`заготовка «${action.presetName}» не найдена`);
       const executorPreset = store.tasks.listPresets().find((p) => p.name === state.listRunsForTask(current.id).filter((r) => r.role === "executor").at(-1)?.presetName);
-      const baseBranch = taskBaseBranch(current.description) ?? executorPreset?.baseBranch ?? null;
       // The executor's folder, or the repository of its removed worktree (PLG-68).
       const place = await reviewSource(paseo, store, current.id, action.executorWorkspaceId ?? null);
+      const base = await reviewBase(current.description, executorPreset?.baseBranch ?? null, () => taskProjectRoot(paseo, store, current.id), place.dir);
+      const baseBranch = base.branch;
       const headAt = place.dir ? await executorHeadRef(place.dir) : null;
       const run = state.insertRun({ chainId: chain.id, role: "reviewer", taskId: current.id, presetName: preset.name, provider: preset.providerId, attempt: action.attempt, headBefore: headAt?.head ?? null, headRef: headAt?.ref ?? null });
       // The reviewer gets its own temporary copy of the executor's work (§14.1), cut at the
@@ -430,6 +433,8 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         key: current.key,
         skill: config.skills.reviewer,
         baseBranch,
+        baseRef: base.ref,
+        baseError: base.error,
         round: action.round,
         maxRounds: chain.limits.maxReworks + 1,
         reportCommentId: action.reportCommentId,
