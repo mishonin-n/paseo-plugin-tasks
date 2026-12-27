@@ -1626,9 +1626,20 @@ describe("relay: a weekly limit is a provider's limit, not the task's failure (P
     // Only Claude presets: it waits instead of launching into the limit.
     const solo = decide(snapSolo({ tasks: [t], accountRoom: new Map([["claude", []]]) }));
     expect(of(solo, "launchExecutor")).toHaveLength(0);
-    // paidApiFallback on: Claude as usual, the feed says it runs on the API key.
-    const paid = decide(snap({ tasks: [t], accountRoom: new Map([["claude", API]]) }));
-    expect(of(paid, "launchExecutor")[0]).toMatchObject({ presetName: "Dev", why: "заготовка проекта PLG; подписки claude в лимите — ZeroSub запустит на «mishonin.n api» (платный API)" });
+    // paidApiFallback on, Codex with room: a subscription before the paid API (design/adr/0001).
+    const paid = decide(snap({ tasks: [t], accountRoom: new Map([["claude", API], ["codex", [{ label: "mishonin.n", paid: false }]]]) }));
+    expect(of(paid, "launchExecutor")[0]).toMatchObject({
+      presetName: "Dev B",
+      why: "«Dev» пропущена: подписки claude в лимите, ZeroSub взял бы платный API («mishonin.n api» (платный API)) — сначала подписка другого провайдера",
+    });
+    // Codex out too: Claude on the API key, and the feed says so.
+    const onApi = decide(snap({ tasks: [t], accountRoom: new Map([["claude", API], ["codex", []]]) }));
+    expect(of(onApi, "launchExecutor")[0]).toMatchObject({
+      presetName: "Dev",
+      why: "заготовка проекта PLG; подписки claude в лимите, подписки с запасом нет ни у одной заготовки — ZeroSub запустит на «mishonin.n api» (платный API)",
+    });
+    // Only Claude presets: the API key.
+    expect(of(decide(snapSolo({ tasks: [t], accountRoom: new Map([["claude", API]]) })), "launchExecutor")[0]).toMatchObject({ presetName: "Solo", why: expect.stringContaining("ZeroSub запустит на «mishonin.n api»") });
     // A subscription with room: nothing said.
     const sub = decide(snap({ tasks: [t], accountRoom: new Map([["claude", [{ label: "mishonin.t", paid: false }]]]) }));
     expect(of(sub, "launchExecutor")[0]).toMatchObject({ presetName: "Dev", why: "заготовка проекта PLG" });

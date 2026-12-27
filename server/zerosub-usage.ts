@@ -27,30 +27,61 @@ const accountSchema = z
     auth: z.string().nullish(),
     provider: z.string().nullish(),
     identity: z.string().nullish(),
+    plan: z.string().nullish(),
+    kind: z.string().nullish(),
     signedIn: z.boolean().optional(),
     disabled: z.boolean().optional(),
     limitedUntil: z.string().nullish(),
+    limitKind: z.string().nullish(),
+    quotaCeilings: z.record(z.string(), z.number()).nullish(),
+    modelLimits: z.record(z.string(), z.object({ until: z.string() }).passthrough()).nullish(),
   })
   .passthrough();
 
 type Account = z.infer<typeof accountSchema>;
 
-const prefsSchema = z.object({ values: z.object({ paidApiFallback: z.boolean().optional() }).passthrough() }).passthrough();
+const prefsSchema = z
+  .object({
+    values: z
+      .object({
+        autoSwitch: z.boolean().optional(),
+        balanceNewAgents: z.boolean().optional(),
+        paidApiFallback: z.boolean().optional(),
+        autoRedeem: z.boolean().optional(),
+      })
+      .passthrough(),
+  })
+  .passthrough();
 
-const stateSchema = z.object({ accounts: z.array(accountSchema) }).passthrough();
+const stateSchema = z
+  .object({
+    accounts: z.array(accountSchema),
+    defaults: z.record(z.string(), z.string().nullish()).nullish(),
+    nextAgent: z.record(z.string(), z.object({ accountId: z.string(), until: z.string() }).passthrough().nullish()).nullish(),
+  })
+  .passthrough();
+
+type State = z.infer<typeof stateSchema>;
 
 const usageWindowSchema = z
   .object({
     id: z.string(),
+    label: z.string().nullish(),
     usedPercent: z.number().nullish(),
     resetsAt: z.string().nullish(),
   })
   .passthrough();
 
-const usageSchema = z.record(
-  z.string(),
-  z.object({ windows: z.array(usageWindowSchema).nullish() }).passthrough(),
-);
+const readingSchema = z
+  .object({
+    windows: z.array(usageWindowSchema).nullish(),
+    resets: z.object({ available: z.number().nullish(), usableNow: z.boolean().nullish() }).passthrough().nullish(),
+  })
+  .passthrough();
+
+type Reading = z.infer<typeof readingSchema>;
+
+const usageSchema = z.record(z.string(), readingSchema);
 
 function zerosubDir(): string {
   const configured = process.env.PASEO_HOME?.trim();
@@ -72,45 +103,115 @@ function toWindow(window: z.infer<typeof usageWindowSchema>): ProviderUsageWindo
   };
 }
 
-// A paid API account ZeroSub puts agents on by itself once every subscription of the family is
-// out, when its preference «Use paid API accounts when every subscription is out» (paidApiFallback)
-// is on: a Claude key to Anthropic's own API, an AWS Bedrock or Azure OpenAI account (PLG-80).
-// ZeroSub's own rule is routing.ts isPaidStandIn; a key to another endpoint is never a stand-in.
-function isPaidStandIn(account: Account): boolean {
-  if (account.provider === "bedrock" || account.provider === "azure") return true;
-  const [kind, where] = (account.identity ?? "").split("|");
-  return account.family === "claude" && account.auth === "api" && kind === "api" && where === "anthropic";
-}
+// ── ZeroSub's own routing rules (@kapybara/zerosub 1.41.0, server/routing.ts, shared/model.ts) ──
+// Copied by name, so a reader can hold them side by side; when ZeroSub changes them, these follow.
 
-const isSubscription = (account: Account) => account.auth !== "api" && !isPaidStandIn(account);
+const CODEX_API_KEY_PLAN = "API key";
+const ANTHROPIC_API = "https://api.anthropic.com";
 
-function limitedNow(account: Account, now: number): boolean {
+const signedIn = (account: Account) => account.signedIn === true;
+
+/** routing.ts isLimited: ZeroSub marked the account at a limit that has not lifted yet. */
+function isLimited(account: Account, now: number): boolean {
   const until = account.limitedUntil ? Date.parse(account.limitedUntil) : NaN;
   return Number.isFinite(until) && until > now;
 }
 
-// A summary window (5-hour, weekly) full and not reset yet.
-function windowFull(window: z.infer<typeof usageWindowSchema>, now: number): boolean {
-  if (!SUMMARY_WINDOW_IDS.has(window.id) || typeof window.usedPercent !== "number") return false;
-  const resets = window.resetsAt ? Date.parse(window.resetsAt) : NaN;
-  if (Number.isFinite(resets) && resets <= now) return false;
-  return window.usedPercent >= 100;
+const tokens = (text: string) => text.toLowerCase().split(/[^a-z0-9]+/).filter((token) => token.length > 0);
+
+/** routing.ts scopeCoversModel: every word of a model limit's scope ("fable") is a word of the model. */
+function scopeCoversModel(scope: string, model: string | null): boolean {
+  if (!model || model.toLowerCase() === "default") return false;
+  const wanted = tokens(scope);
+  const have = new Set(tokens(model));
+  return wanted.length > 0 && wanted.every((token) => have.has(token));
+}
+
+/** format.ts windowScope: "fable" for "Weekly · Fable", else the window's id. */
+function windowScope(window: z.infer<typeof usageWindowSchema>): string {
+  const named = (window.label ?? "").match(/^Weekly\s*·\s*(.+)$/i)?.[1]?.trim();
+  return (named || window.id).toLowerCase();
+}
+
+/** routing.ts quotaCeilingHit with a model (or null: account-wide windows only): the user's own maximum reached. */
+function quotaCeilingHit(account: Account, reading: Reading | undefined, now: number, model: string | null): boolean {
+  const ceilings = account.quotaCeilings;
+  if (!ceilings) return false;
+  return (reading?.windows ?? []).some((window) => {
+    const ceiling = ceilings[window.id];
+    return (SUMMARY_WINDOW_IDS.has(window.id) || scopeCoversModel(windowScope(window), model)) &&
+      typeof ceiling === "number" && typeof window.usedPercent === "number" && window.usedPercent >= ceiling &&
+      (!window.resetsAt || Date.parse(window.resetsAt) > now);
+  });
+}
+
+/** routing.ts isLimitedFor: marked limited, at a quota maximum, or at a limit of the model's own window. */
+function isLimitedFor(account: Account, now: number, model: string | null, reading: Reading | undefined): boolean {
+  if (isLimited(account, now) || quotaCeilingHit(account, reading, now, model)) return true;
+  return Object.entries(account.modelLimits ?? {}).some(([scope, limit]) => Date.parse(limit.until) > now && scopeCoversModel(scope, model));
+}
+
+/** routing.ts isUsable. A full 5-hour or weekly window alone does not make an account unusable: it ranks last. */
+const isUsable = (account: Account, now: number, model: string | null, reading: Reading | undefined) =>
+  signedIn(account) && account.disabled !== true && !isLimitedFor(account, now, model, reading);
+
+/** model.ts onCodexApiKey: a ChatGPT login signed in with an OpenAI API key. */
+const onCodexApiKey = (account: Account) => account.family === "codex" && account.plan === CODEX_API_KEY_PLAN;
+
+/** routing.ts isLastResort: an AWS Bedrock (Claude) or Azure OpenAI (Codex) account. */
+const isLastResort = (account: Account) =>
+  (account.family === "claude" && account.provider === "bedrock") || (account.family === "codex" && account.provider === "azure");
+
+/** model.ts onAnthropicApi: no base URL, or Anthropic's own typed out. */
+function onAnthropicApi(baseUrl: string): boolean {
+  const url = baseUrl.trim().replace(/\/+$/, "").toLowerCase();
+  return !url || url === ANTHROPIC_API;
+}
+
+/**
+ * routing.ts keyOnAnthropicApi: the identity `api|<where>|<hash>` names Anthropic's own API, as
+ * `anthropic` or (as earlier ZeroSub versions saved it) Anthropic's URL. Review round 1 of PLG-80:
+ * the URL form was missed, and such a key was not seen as room.
+ */
+function keyOnAnthropicApi(account: Account): boolean {
+  const [kind, where] = account.identity?.split("|") ?? [];
+  return kind === "api" && where !== undefined && (where === "anthropic" || onAnthropicApi(where));
+}
+
+/** routing.ts isPaidStandIn: an account paidApiFallback lets ZeroSub move work onto by itself. */
+const isPaidStandIn = (account: Account, paidApi: boolean) =>
+  isLastResort(account) || (paidApi && account.family === "claude" && account.auth === "api" && keyOnAnthropicApi(account));
+
+/** routing.ts canStandIn: usable and not billed per use. */
+const canStandIn = (account: Account, now: number, model: string | null, reading: Reading | undefined) =>
+  account.family !== "pi" && account.auth !== "api" && !onCodexApiKey(account) && isUsable(account, now, model, reading);
+
+/** Billed per use: an API account, a ChatGPT login on an API key, Bedrock or Azure. */
+const isPaid = (account: Account) => account.auth === "api" || onCodexApiKey(account) || isLastResort(account);
+
+/** state.ts defaultAccount (not antigravity's own rule): the explicit default, else the CLI's login, else the first. */
+function defaultAccount(state: State, family: string): Account | undefined {
+  const chosen = state.accounts.find((a) => a.id === state.defaults?.[family]);
+  if (chosen && chosen.family === family) return chosen;
+  const accounts = state.accounts.filter((a) => a.family === family);
+  return accounts.find((a) => a.kind === "main") ?? accounts[0];
 }
 
 // One entry per usable ZeroSub account, keyed by its family (claude, codex).
 // An account without a usage reading is "unavailable": it does not count. A paid API account has no
 // windows (billed per use): with `paidApiFallback` on it counts as room unless ZeroSub marked it
-// limited, so a preset is not skipped for quota while ZeroSub would run it on the API (PLG-80).
+// limited, and says it is paid, so a preset is not skipped for quota while ZeroSub would run it on
+// the API (PLG-80). The delegate's fallback reads zerosubRoom first; these entries are its fallback.
 export function zerosubUsageEntries(stateJson: unknown, usageJson: unknown, prefsJson: unknown = null, now = Date.now()): ProviderUsageEntry[] | null {
   const state = stateSchema.safeParse(stateJson);
   const usage = usageSchema.safeParse(usageJson);
   if (!state.success || !usage.success) return null;
-  const paidFallback = paidApiFallbackOn(prefsJson);
+  const paidFallback = readPrefs(prefsJson).paidApiFallback;
   return state.data.accounts
     .filter((account) => account.signedIn !== false && account.disabled !== true)
     .map((account) => {
-      if (paidFallback && isPaidStandIn(account)) {
-        return { providerId: account.family, status: limitedNow(account, now) ? "unavailable" : "available", windows: [] };
+      if (paidFallback && isPaidStandIn(account, paidFallback)) {
+        return { providerId: account.family, status: isLimited(account, now) ? "unavailable" : "available", windows: [], paid: true };
       }
       const reading = usage.data[account.id];
       const windows = reading?.windows ?? [];
@@ -122,9 +223,16 @@ export function zerosubUsageEntries(stateJson: unknown, usageJson: unknown, pref
     });
 }
 
-function paidApiFallbackOn(prefsJson: unknown): boolean {
+/** ZeroSub's preferences with its defaults (shared/preferences.ts). */
+function readPrefs(prefsJson: unknown) {
   const prefs = prefsSchema.safeParse(prefsJson);
-  return prefs.success && prefs.data.values.paidApiFallback === true;
+  const values = prefs.success ? prefs.data.values : {};
+  return {
+    autoSwitch: values.autoSwitch ?? true,
+    balanceNewAgents: values.balanceNewAgents ?? false,
+    paidApiFallback: values.paidApiFallback ?? false,
+    autoRedeem: values.autoRedeem ?? false,
+  };
 }
 
 /** An account ZeroSub can start a new agent on now: its name, and whether it is billed per use. */
@@ -134,27 +242,84 @@ export interface ZerosubRoomAccount {
 }
 
 /**
- * Per family (claude, codex): the accounts ZeroSub would start a new agent on now (PLG-80). Its own
- * rule (routing.ts mostAvailable): the subscription accounts that are signed in, enabled, not marked
- * limited and without a full 5-hour or weekly window; only when there is none, and paidApiFallback is
- * on, the paid API accounts that are not marked limited. An empty list: ZeroSub has nowhere to go.
- * A family ZeroSub does not manage is absent.
+ * Per family (claude, codex): the accounts ZeroSub may start a new agent on now (PLG-80), by its own
+ * routing.ts chooseAccount for a new agent that names no account: the one-time "next new agent" pick
+ * if it can take the agent; else, with balanceNewAgents, mostAvailable's candidates; else the default
+ * account, and when it is limited, signed out or disabled (and autoSwitch lets it move),
+ * mostAvailable's candidates without it. mostAvailable's candidates: the subscription accounts that
+ * can stand in (signed in, enabled, not marked limited, under their quota maximums; a full window
+ * alone only ranks an account last), and only when there is none, with paidApiFallback, the usable
+ * paid stand-ins (a Claude key to Anthropic's API, Bedrock, Azure). With autoRedeem, a limited
+ * subscription with a banked reset comes before a paid stand-in.
+ *
+ * Which one of the list ZeroSub takes depends on its ranking (room, pace, order); the list is exact,
+ * the pick is not: an all-paid list means the agent runs on a paid account, an empty one that it runs
+ * into a limit. `model` (the preset's model) adds the limits of that model's own window; null: only
+ * account-wide ones. Not followed: an entry folder's own sign-ins (noneSignedIn) and Claude's Auto
+ * mode on Bedrock. A family ZeroSub does not manage is absent.
  */
-export function zerosubRoom(stateJson: unknown, usageJson: unknown, prefsJson: unknown, now: number): Map<string, ZerosubRoomAccount[]> | null {
-  const state = stateSchema.safeParse(stateJson);
-  if (!state.success) return null;
+export function zerosubRoom(stateJson: unknown, usageJson: unknown, prefsJson: unknown, now: number, model: string | null = null): Map<string, ZerosubRoomAccount[]> | null {
+  const parsed = stateSchema.safeParse(stateJson);
+  if (!parsed.success) return null;
+  const state = parsed.data;
   const usage = usageSchema.safeParse(usageJson);
-  const readings = usage.success ? usage.data : {};
-  const paidFallback = paidApiFallbackOn(prefsJson);
+  const readings: Record<string, Reading> = usage.success ? usage.data : {};
+  const prefs = readPrefs(prefsJson);
   const room = new Map<string, ZerosubRoomAccount[]>();
-  const families = new Set(state.data.accounts.map((a) => a.family));
-  for (const family of families) {
-    const usable = state.data.accounts.filter((a) => a.family === family && a.signedIn !== false && a.disabled !== true && !limitedNow(a, now));
-    const subscriptions = usable.filter((a) => isSubscription(a) && !(readings[a.id]?.windows ?? []).some((w) => windowFull(w, now)));
-    const chosen = subscriptions.length > 0 ? subscriptions : paidFallback ? usable.filter(isPaidStandIn) : [];
-    room.set(family, chosen.map((a) => ({ label: a.label ?? a.id, paid: !isSubscription(a) })));
+  for (const family of new Set(state.accounts.map((a) => a.family))) {
+    const chosen = newAgentAccounts(state, family, readings, prefs, now, model);
+    room.set(family, chosen.map((a) => ({ label: a.label ?? a.id, paid: isPaid(a) })));
   }
   return room;
+}
+
+function newAgentAccounts(state: State, family: string, readings: Record<string, Reading>, prefs: ReturnType<typeof readPrefs>, now: number, model: string | null): Account[] {
+  const accounts = state.accounts.filter((a) => a.family === family);
+  const usable = (a: Account) => isUsable(a, now, model, readings[a.id]);
+  const standIn = (a: Account) => isPaidStandIn(a, prefs.paidApiFallback);
+  // routing.ts mostAvailable's candidates (the ranking aside).
+  const candidates = (exclude?: string): Account[] => {
+    const open = accounts.filter((a) => a.id !== exclude);
+    const subscriptions = open.filter((a) => canStandIn(a, now, model, readings[a.id]));
+    if (subscriptions.length > 0 || !prefs.paidApiFallback) return subscriptions;
+    return open.filter((a) => standIn(a) && usable(a));
+  };
+  // routing.ts withBankedReset: with autoRedeem, a limited subscription whose banked reset it can spend now.
+  const banked = (): Account | undefined =>
+    !prefs.autoRedeem
+      ? undefined
+      : accounts.find((a) => {
+          const reading = readings[a.id];
+          return a.family !== "pi" && a.auth !== "api" && !onCodexApiKey(a) && !isLastResort(a) && signedIn(a) && a.disabled !== true &&
+            a.limitKind === "window" && isLimited(a, now) && !quotaCeilingHit(a, reading, now, null) &&
+            (reading?.resets?.available ?? 0) > 0 && reading?.resets?.usableNow === true;
+        });
+  const redeem = (list: Account[]): Account[] => (list.length > 0 && list.every(standIn) && banked() ? [banked()!] : list);
+
+  // The one-time pick for the next new agent: taken when the account can take it.
+  const pick = state.nextAgent?.[family];
+  const picked = pick && Date.parse(pick.until) > now ? accounts.find((a) => a.id === pick.accountId) : undefined;
+  if (picked && signedIn(picked) && picked.disabled !== true) {
+    if (usable(picked)) return [picked];
+    // Limited without autoSwitch: the agent opens on it all the same and meets the limit.
+    if (!prefs.autoSwitch) return [];
+  }
+  if (prefs.balanceNewAgents && accounts.length > 1) {
+    const ranked = redeem(candidates());
+    if (ranked.length > 0) return ranked;
+  }
+  const preferred = defaultAccount(state, family);
+  if (!preferred) return [];
+  if (usable(preferred)) return [preferred];
+  const limitedOnly = signedIn(preferred) && preferred.disabled !== true;
+  if (limitedOnly && !prefs.autoSwitch) return [];
+  const others = candidates(preferred.id);
+  if (others.length > 0 && others.every(standIn)) {
+    const reset = banked();
+    // The default itself has the banked reset: the agent stays there and spends it.
+    if (reset) return [reset];
+  }
+  return others;
 }
 
 async function readJson(path: string): Promise<unknown> {
@@ -180,6 +345,16 @@ export async function readZerosubRoom(now: number, dir = zerosubDir()): Promise<
   const [state, usage, prefs] = await Promise.all([readJson(join(dir, STATE_FILE)), readJson(join(dir, USAGE_FILE)), readJson(prefsPath(dir))]);
   if (state === null) return null;
   return zerosubRoom(state, usage, prefs, now);
+}
+
+/** ZeroSub's room for one provider and model (zerosubRoom); undefined: a provider ZeroSub does not manage. */
+export type ZerosubRoomOf = (providerId: string, modelId: string | null) => ZerosubRoomAccount[] | undefined;
+
+/** zerosubRoom per model from one reading of ZeroSub's files, for the delegate's quota fallback; null without ZeroSub. */
+export async function readZerosubRoomOf(now: number, dir = zerosubDir()): Promise<ZerosubRoomOf | null> {
+  const [state, usage, prefs] = await Promise.all([readJson(join(dir, STATE_FILE)), readJson(join(dir, USAGE_FILE)), readJson(prefsPath(dir))]);
+  if (state === null || zerosubRoom(state, usage, prefs, now) === null) return null;
+  return (providerId, modelId) => zerosubRoom(state, usage, prefs, now, modelId)!.get(providerId);
 }
 
 // ZeroSub's accounts replace Paseo's entries for the providers it manages.

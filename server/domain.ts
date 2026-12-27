@@ -31,7 +31,7 @@ import {
   describeQuotaChoice,
   type ProviderUsageEntry,
 } from "./provider-quota";
-import { mergeUsage, readZerosubUsage } from "./zerosub-usage";
+import { mergeUsage, readZerosubRoomOf, readZerosubUsage } from "./zerosub-usage";
 import { forkTaskWorkspace } from "./fork/workspace"; // fork: one workspace per card (FORK.md)
 import {
   AttachmentReferencedError,
@@ -1718,14 +1718,18 @@ export function createDomainHandlers(
       const requested = store.tasks.getPreset(input.presetId);
       if (!requested) throw new Error(`Preset not found: ${input.presetId}`);
       // A session that already exists keeps its provider; a new agent goes to
-      // the first preset in the fallback chain whose provider has quota left.
-      const quotaChoice = input.threadId
+      // the first preset in the fallback chain whose provider has quota left
+      // (ZeroSub's accounts where it manages the provider; a subscription
+      // before a paid API account, PLG-80).
+      const withFallbacks = !input.threadId && requested.fallbackPresetIds.length > 0;
+      const quotaChoice = !withFallbacks
         ? { preset: requested, skipped: [] }
         : choosePresetByQuota(
             requested,
             (id) => store.tasks.getPreset(id),
-            requested.fallbackPresetIds.length > 0 ? await readProviderUsage(paseo) : null,
+            await readProviderUsage(paseo),
             Date.now(),
+            await readZerosubRoomOf(Date.now()).catch(() => null),
           );
       const preset = quotaChoice.preset;
       const modeId = await mapPermissionModeToModeId(paseo, preset.providerId, preset.permissionMode);
