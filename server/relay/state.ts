@@ -53,6 +53,9 @@ export interface RelayRun {
   // a commit by another agent in the shared project folder does not count (PLG-28). Without a
   // copy: the executor's folder and branch {"dir", "branch"}, headBefore its tip (§14.1).
   headRef: string | null;
+  // Executor of a task with its own base (PLG-89): that branch and the commit the worktree started at.
+  baseBranch: string | null;
+  baseCommit: string | null;
 }
 
 export interface ChainState {
@@ -142,6 +145,8 @@ type RunRow = {
   handed_off_to: string | null;
   review_copy?: string | null;
   head_ref?: string | null;
+  base_branch?: string | null;
+  base_commit?: string | null;
 };
 
 const fromRow = (row: RunRow): RelayRun => ({
@@ -171,6 +176,8 @@ const fromRow = (row: RunRow): RelayRun => ({
   handedOffTo: row.handed_off_to,
   reviewCopy: row.review_copy ?? null,
   headRef: row.head_ref ?? null,
+  baseBranch: row.base_branch ?? null,
+  baseCommit: row.base_commit ?? null,
 });
 
 export function initRelaySchema(db: PluginDatabase): void {
@@ -248,6 +255,8 @@ export function initRelaySchema(db: PluginDatabase): void {
   const runColumns = db.prepare<[], { name: string }>("PRAGMA table_info(relay_runs)").all().map((c) => c.name);
   if (!runColumns.includes("review_copy")) db.exec("ALTER TABLE relay_runs ADD COLUMN review_copy TEXT");
   if (!runColumns.includes("head_ref")) db.exec("ALTER TABLE relay_runs ADD COLUMN head_ref TEXT");
+  if (!runColumns.includes("base_branch")) db.exec("ALTER TABLE relay_runs ADD COLUMN base_branch TEXT");
+  if (!runColumns.includes("base_commit")) db.exec("ALTER TABLE relay_runs ADD COLUMN base_commit TEXT");
 }
 
 export type NewRun = Pick<RelayRun, "chainId" | "role" | "taskId"> &
@@ -407,6 +416,10 @@ export function createRelayState(db: PluginDatabase) {
     }
   }
 
+  function setRunBase(runId: string, branch: string, commit: string): void {
+    db.prepare("UPDATE relay_runs SET base_branch = ?, base_commit = ? WHERE id = ?").run(branch, commit, runId);
+  }
+
   function setReviewCopy(runId: string, copy: string | null): void {
     db.prepare("UPDATE relay_runs SET review_copy = ? WHERE id = ?").run(copy, runId);
   }
@@ -505,6 +518,7 @@ export function createRelayState(db: PluginDatabase) {
   return {
     insertRun,
     setReviewCopy,
+    setRunBase,
     setRunHead,
     listLeftoverReviewCopies,
     getRun,

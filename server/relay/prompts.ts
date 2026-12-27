@@ -143,9 +143,10 @@ export function executorInstructions(input: ExecutorPromptInput): string {
 
 export interface ReviewerPromptInput {
   baseBranch?: string | null;
-  // A task's own base (PLG-89): the ref resolved the way the executor's worktree was branched,
-  // or why it could not be resolved. Without either the base is the executor preset's.
+  // A task's own base (PLG-89): the commit (or, without a recorded start, the ref) to diff from and
+  // the executor's recorded start, or why there is none. Without them the base is the executor preset's.
   baseRef?: string | null;
+  baseStart?: string | null;
   baseError?: string | null;
   chain: string;
   key: string;
@@ -187,10 +188,14 @@ function copyLines(repos: readonly CopiedRepo[]): string[] {
   ];
 }
 
-// The reviewer diffs from the same ref the relay branched the executor from: a local base that only
-// lags origin would otherwise put the base's own commits into the task's diff (PLG-89 review round 2).
-function baseLine(branch: string, ref: string | null, error: string | null): string {
-  if (ref) return `Базовая ветка задачи: ${branch}. Эстафета сверила её как ${ref} — тем же правилом, по которому создаёт ветку исполнителя (локальная ветка, если она не отстаёт от origin, иначе origin). Сравни изменения через git diff ${ref}...HEAD и git log ${ref}..HEAD; другой ref базы не подставляй.`;
+// The reviewer diffs from the commit the executor's branch stands on: a base ref that lags or moved
+// on would put the base's own commits into the task's diff (PLG-89 review rounds 2 and 3).
+function baseLine(branch: string, ref: string | null, start: string | null, error: string | null): string {
+  if (ref && start) {
+    const from = ref === start ? "это коммит, от которого эстафета создала ветку исполнителя" : `ветка исполнителя начата от ${start}, потом в неё взяли более новую базу`;
+    return `Базовая ветка задачи: ${branch}. Точка сравнения — ${ref}: ${from}. Сравни изменения через git diff ${ref}...HEAD и git log ${ref}..HEAD; саму ветку базы вместо него не подставляй — она могла уйти вперёд.`;
+  }
+  if (ref) return `Базовая ветка задачи: ${branch}. Коммит старта исполнителя не записан, эстафета берёт базу как ${ref}. Сравни изменения через git diff ${ref}...HEAD и git log ${ref}..HEAD; другой ref базы не подставляй.`;
   if (error) return `Базовая ветка задачи: ${branch} — эстафета её не нашла (${error}). Сообщи об этом в вердикте: не подменяй её другой веткой.`;
   return `Базовая ветка задачи: ${branch}. Для diff найди refs/heads/${branch}, иначе refs/remotes/origin/${branch}; сравни изменения через git diff <найденный-ref>...HEAD и git log <найденный-ref>..HEAD. Если базы нет, сообщи об этом в вердикте: не подменяй её другой веткой.`;
 }
@@ -198,7 +203,7 @@ function baseLine(branch: string, ref: string | null, error: string | null): str
 export function reviewerInstructions(input: ReviewerPromptInput): string {
   return [
     `Задача ${input.key}, эстафета «${input.chain}». Ты проверяющий: работай по навыку \`${input.skill}\`.`,
-    ...(input.baseBranch ? [baseLine(input.baseBranch, input.baseRef ?? null, input.baseError ?? null)] : []),
+    ...(input.baseBranch ? [baseLine(input.baseBranch, input.baseRef ?? null, input.baseStart ?? null, input.baseError ?? null)] : []),
     `Круг проверки ${input.round} из ${input.maxRounds}.` +
       (input.reportCommentId ? ` Отчёт исполнителя — комментарий ${input.reportCommentId}.` : " Отчёт исполнителя — последний комментарий агента в задаче.") +
       (input.workspaceDirectory ? ` Рабочее место исполнителя: ${input.workspaceDirectory}.` : "") +
