@@ -13,7 +13,7 @@ import { describeWorkspace } from "../fork/workspace";
 import type { Preset } from "../types";
 import { labelName, type ChainConfig, type LabelKey, type RelayConfig } from "./config";
 import type { Action, ChainSnapshot } from "./model";
-import { executorInstructions, handoffInstructions, productInstructions, reviewerInstructions } from "./prompts";
+import { executorInstructions, handoffInstructions, handoffWakeText, productInstructions, reviewerInstructions } from "./prompts";
 import { STATUS_LABELS } from "../../shared/constants";
 import { RELAY_ACTOR, type EventType, type RelayRun, type RelayState } from "./state";
 import { buildQueue, executorDayLimit } from "./decide";
@@ -482,7 +482,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       const used = startedPreset(store, home.id, started.threadId) ?? preset;
       state.setRunAgent(run.id, { agentId: started.threadId, workspaceId: started.workspaceId, provider: used.providerId, presetName: used.name });
       journal(
-        `Запущен передающий «${used.name}» (${used.providerId})${reports.length > 0 ? `, отчёты: ${reports.map((r) => r.key).join(", ")}` : ""}${action.refill ? `, пополнить Todo: ${action.refill.todo} из ${action.refill.min}` : ""}${whyText(action.why, used, preset)}.`,
+        `Запущен передающий «${used.name}» (${used.providerId})${reports.length > 0 ? `, отчёты: ${reports.map((r) => r.key).join(", ")}` : ""}${action.refill ? `, пополнить Todo: ${action.refill.todo} из ${action.refill.min}` : ""}${handoffWakeText(action)}${whyText(action.why, used, preset)}.`,
         undefined,
         { type: "launch", taskId: home.id },
       );

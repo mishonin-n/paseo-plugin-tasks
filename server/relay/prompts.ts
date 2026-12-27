@@ -306,3 +306,14 @@ export function productInstructions(input: ProductPromptInput): string {
     ].join("\n"),
   ].join("\n\n");
 }
+
+// What else woke the handoff besides reports and refill (PLG-66): a launch with no reason in the
+// feed can not be told from a wasted one. A retry says so in its preset reason.
+export function handoffWakeText(action: { planChanged?: boolean; inbox?: string[]; ownerReplies?: string[]}): string {
+  const parts = [
+    action.planChanged ? "план изменился" : null,
+    action.inbox && action.inbox.length > 0 ? `входящие: ${action.inbox.length}` : null,
+    action.ownerReplies && action.ownerReplies.length > 0 ? `ответ владельца: ${action.ownerReplies.length}` : null,
+  ].filter(Boolean);
+  return parts.length > 0 ? `, ${parts.join(", ")}` : "";
+}
