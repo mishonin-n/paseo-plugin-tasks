@@ -4,7 +4,7 @@ import { STATUS_LABELS, TASK_PRIORITIES, type TaskStatus } from "../../shared/co
 import { choosePreset, type PresetRequest } from "./choose";
 import { labelName, type LabelKey } from "./config";
 import type { Action, ChainSnapshot, CommentView, TaskView } from "./model";
-import { isOwnerComment, ownerAnswers, planDecision, questionRemoved, questionSince, upperAnswers } from "./ladder";
+import { isOwnerComment, ownerAnswers, planDecision, productRunOf, QUESTION_LINE, questionRemoved, questionSince, upperAnswers } from "./ladder";
 import { isOwnerYes, toDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
 import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
 
@@ -15,7 +15,6 @@ import { dayKey, inWorkHours } from "./time";
 
 const WORKING = new Set(["running", "initializing"]);
 // A question from below starts with «Вопрос:» (owner-zones).
-const QUESTION_LINE = /^[\s*_]*Вопрос[\s*_]*:[\s*_]*/i;
 const MINUTE = 60_000;
 
 export interface QueueItem {
@@ -494,7 +493,7 @@ export function decide(s: ChainSnapshot): Action[] {
   // The product of a direction answers questions from below and ends its turn; one per project.
   const productOpen = new Set<string>();
   const onProduct = (run: RelayRun) => {
-    const prefix = (run.reason ?? "").replace(/^product:/, "").toUpperCase();
+    const prefix = productRunOf(run)?.prefix ?? "";
     const task = byId.get(run.taskId);
     const agent = run.agentId ? s.live.get(run.agentId) : undefined;
     const turnDone = !agent || (!WORKING.has(agent.status) && agent.pendingPermissionIds.length === 0);
@@ -568,7 +567,7 @@ export function decide(s: ChainSnapshot): Action[] {
       setStatus(task, { status: "todo", remove: ["question"] });
       journal(`${task.key}: ответ (${answer.who}) на вопрос — задача в Todo, question снята.`, `ladder-answer:${answer.comment.id}`, "status", task.id);
     } else if (task.status === "on_hold" && !has(task, "approve")) {
-      const removed = questionRemoved(task, questionLabel);
+      const removed = questionRemoved(task, questionLabel, recentRuns.some((r) => r.role === "product" && productRunOf(r)?.taskIds.includes(task.id)));
       if (!removed) continue;
       setStatus(task, { status: "todo" });
       journal(`${task.key}: question снята (${removed.author}) — задача в Todo.`, `ladder-removed:${task.id}:${removed.at}`, "status", task.id);
@@ -582,6 +581,10 @@ export function decide(s: ChainSnapshot): Action[] {
   // either, failed twice, or is not configured: the question goes to the director too. An epic's
   // question is its lead's (the product itself) and goes to the director at once.
   const productRuns = recentRuns.filter((r) => r.role === "product");
+  const givenTo = (r: RelayRun, prefix: string, taskId: string) => {
+    const of = productRunOf(r);
+    return of !== null && of.prefix === prefix && of.taskIds.includes(taskId);
+  };
   const productQuestions = new Map<string, TaskView[]>();
   const askedOf = new Map<string, CommentView>();
   const short = (text: string) => {
@@ -607,7 +610,9 @@ export function decide(s: ChainSnapshot): Action[] {
     }
     if (s.openRuns.some((r) => r.taskId === task.id && r.role !== "product")) continue;
     const prefix = task.prefix.toUpperCase();
-    const tried = productRuns.filter((r) => r.reason === `product:${prefix}` && r.startedAt >= asked.createdAt);
+    // Only the runs that were given this question (PLG-49 check): a run on another task of the
+    // project is not an attempt at this one.
+    const tried = productRuns.filter((r) => givenTo(r, prefix, task.id) && r.startedAt >= asked.createdAt);
     // At work, or finished in this pass (its answers are read on the next one).
     if (tried.some((r) => r.endedAt === null)) continue;
     if (tried.some((r) => r.outcome !== "failed")) {
@@ -789,7 +794,7 @@ export function decide(s: ChainSnapshot): Action[] {
   // ── Product launches (PLG-49): not an executor's slot, counted in launchesPerDay and maxAgents ──
   for (const [prefix, list] of productQuestions) {
     if (productOpen.has(prefix)) continue;
-    const failedBefore = productRuns.filter((r) => r.reason === `product:${prefix}` && r.outcome === "failed" && list.some((t) => r.startedAt >= askedOf.get(t.id)!.createdAt));
+    const failedBefore = productRuns.filter((r) => r.outcome === "failed" && list.some((t) => givenTo(r, prefix, t.id) && r.startedAt >= askedOf.get(t.id)!.createdAt));
     const attempt = failedBefore.length > 0 ? 2 : 1;
     const choice = choosePreset({ role: "product", prefix, attempt, previous: failedBefore.at(-1)?.presetName ?? null }, chooseCtx);
     if (typeof choice === "string") {

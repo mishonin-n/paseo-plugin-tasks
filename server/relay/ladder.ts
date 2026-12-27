@@ -9,6 +9,22 @@ import { ladderAnswer, ownerAnswerFor, planOwnerZone } from "./prompts";
 
 export const RELAY_AUTHOR_NAME = "Эстафета";
 
+// A question from below: a comment that starts with «Вопрос:» (relay-executor).
+export const QUESTION_LINE = /^[\s*_]*Вопрос[\s*_]*:[\s*_]*/i;
+
+// A product run (role "product") is "product:PREFIX:id1,id2" — the question tasks given to that run,
+// so a run counts only for the questions it got. Runs from before the list: their own task only.
+export function productRunReason(prefix: string, taskIds: readonly string[]): string {
+  return `product:${prefix}:${taskIds.join(",")}`;
+}
+
+export function productRunOf(run: { reason: string | null; taskId: string }): { prefix: string; taskIds: string[] } | null {
+  const match = /^product:([^:]+)(?::(.*))?$/.exec(run.reason ?? "");
+  if (!match) return null;
+  const listed = (match[2] ?? "").split(",").map((id) => id.trim()).filter(Boolean);
+  return { prefix: match[1]!.toUpperCase(), taskIds: listed.length > 0 ? listed : [run.taskId] };
+}
+
 export interface UpperAnswer {
   comment: CommentView;
   text: string;
@@ -79,6 +95,11 @@ function lastOnHold(task: TaskView): string | null {
   return at;
 }
 
+// Created straight in On Hold: no status change in the comments at all (createTask writes none).
+function onHoldSinceCreation(task: TaskView): boolean {
+  return task.status === "on_hold" && !task.comments.some((c) => c.kind === "system" && /^Status changed to /.test(c.body));
+}
+
 // When the open question was asked: the newer of the last On Hold and the last time the label was
 // added; the task's creation if neither is in the comments.
 export function questionSince(task: TaskView, questionLabel: string): string {
@@ -95,11 +116,17 @@ export function questionSince(task: TaskView, questionLabel: string): string {
 
 // The question label taken off an On Hold task by someone other than the relay, later than it was put
 // On Hold: the question is answered. Returns who took it off and when, or null.
-export function questionRemoved(task: TaskView, questionLabel: string): { author: string; at: string } | null {
+// A task created straight in On Hold with question has neither record (createTask writes no status or
+// label line): it is held since its creation, and it had the question when it was asked there — a
+// «Вопрос:» line in a comment or the description, or `seen` (a product run was given it). Created
+// On Hold without either: a deliberate hold, a later label change does not resume it.
+export function questionRemoved(task: TaskView, questionLabel: string, seen = false): { author: string; at: string } | null {
   if (task.labels.includes(questionLabel)) return null;
-  const held = lastOnHold(task);
+  const fromCreation = onHoldSinceCreation(task);
+  const held = lastOnHold(task) ?? (fromCreation ? task.createdAt : null);
   if (!held) return null;
-  let had = false;
+  const asked = task.comments.some((c) => c.kind !== "system" && QUESTION_LINE.test(c.body)) || (task.description ?? "").split(/\r?\n/).some((l) => QUESTION_LINE.test(l));
+  let had = fromCreation && (seen || asked);
   let removed: { author: string; at: string } | null = null;
   for (const change of labelChanges(task)) {
     const has = change.labels.includes(questionLabel);

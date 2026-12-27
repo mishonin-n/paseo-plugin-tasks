@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 import { notifyRoute, parseRelayConfig, type ChainConfig, type RelayConfig } from "../server/relay/config";
 import { decide } from "../server/relay/decide";
-import { questionRemoved, questionSince } from "../server/relay/ladder";
+import { productRunOf, productRunReason, questionRemoved, questionSince } from "../server/relay/ladder";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "../server/relay/model";
 import { flushOutbox, initOutbox, putNotice } from "../server/relay/outbox";
 import { ladderAnswer, planOwnerZone } from "../server/relay/prompts";
@@ -189,6 +189,13 @@ describe("ladder: reading the answers", () => {
     expect(questionSince({ ...t, labels: ["task", "question"] }, "question")).toBe(iso(49 * MIN));
     expect(questionRemoved(t, "question")).toEqual({ author: "agent (dir)", at: iso(5 * MIN) });
     expect(questionRemoved({ ...t, comments: [...t.comments.slice(0, 2), sys("Labels changed to task by Эстафета", iso(5 * MIN))] }, "question")).toBeNull();
+    // Created straight in On Hold with question (no status or label line): its question asked, the label cleared later → answered.
+    const created = task("PLG-8", { status: "on_hold", labels: [], createdAt: iso(50 * MIN), comments: [comment({ body: "Вопрос: A или Б?", createdAt: iso(49 * MIN) }), sys("Labels cleared by agent (product)", iso(5 * MIN))] });
+    expect(questionRemoved(created, "question")).toEqual({ author: "agent (product)", at: iso(5 * MIN) });
+    expect(questionRemoved({ ...created, comments: created.comments.slice(1) }, "question", true)).toEqual({ author: "agent (product)", at: iso(5 * MIN) });
+    // …without any sign of a question: a deliberate hold; by the relay itself: not an answer.
+    expect(questionRemoved({ ...created, comments: created.comments.slice(1) }, "question")).toBeNull();
+    expect(questionRemoved({ ...created, comments: [created.comments[0]!, sys("Labels cleared by Эстафета", iso(5 * MIN))] }, "question")).toBeNull();
     // On Hold and question taken off in one update (DST-34): a deliberate hold, not an answer.
     expect(questionRemoved({ ...t, comments: [sys("Labels changed to task, question by agent (x)", iso(50 * MIN)), sys("Status changed to On Hold by agent (d)", iso(5 * MIN)), sys("Labels changed to task by agent (d)", iso(5 * MIN))] }, "question")).toBeNull();
   });
@@ -314,6 +321,43 @@ describe("ladder: questions and acceptance go to the director", () => {
     expect(of(actions, "setStatus")).toHaveLength(0);
     // The director answers → Todo.
     expect(of(decide(snap({ cfg: withProduct(), tasks: [held([up, director("Директор: A")])] })), "setStatus")[0]).toMatchObject({ status: "todo", removeLabels: ["question"] });
+  });
+
+  it("PLG-49 check 2: a product run counts only for the questions it was given", () => {
+    const six = () => ({ ...held([]), id: "t-PLG-6", key: "PLG-6" });
+    // PLG-6's executor is still ending its turn: the product gets PLG-5 only.
+    const e = run({ role: "executor", taskId: "t-PLG-6" });
+    const first = decide(snap({ cfg: withProduct(), tasks: [held([]), six()], openRuns: [e], live: new Map([[e.agentId!, agent(e.agentId!)]]) }));
+    expect(of(first, "launchProduct")).toEqual([expect.objectContaining({ taskIds: ["t-PLG-5"] })]);
+    // The product answered PLG-5 and ended; PLG-6's executor ended too → the product on PLG-6, not the director.
+    const ended = productRun({ reason: productRunReason("PLG", ["t-PLG-5"]), endedAt: iso(MIN), outcome: "reported" });
+    const answered = held([director("Продакт: вариант A")]);
+    const next = decide(snap({ cfg: withProduct(), tasks: [answered, six()], taskRuns: new Map([["t-PLG-5", [ended]]]) }));
+    expect(of(next, "launchProduct")).toEqual([expect.objectContaining({ taskIds: ["t-PLG-6"], attempt: 1 })]);
+    expect(notices(next)).not.toContain("PLG-6");
+    expect(of(next, "notify")).toHaveLength(0);
+    // Runs from before the list (reason "product:PLG") count for their own task only.
+    const old = { ...ended, reason: "product:PLG" };
+    expect(of(decide(snap({ cfg: withProduct(), tasks: [answered, six()], taskRuns: new Map([["t-PLG-5", [old]]]) })), "launchProduct")).toEqual([expect.objectContaining({ taskIds: ["t-PLG-6"] })]);
+    // Two failed runs on another question are not two attempts at PLG-6.
+    const failed = [1, 2].map((n) => productRun({ reason: productRunReason("PLG", ["t-PLG-5"]), startedAt: iso((10 + n) * MIN), endedAt: iso(MIN), outcome: "failed" }));
+    const afterFails = decide(snap({ cfg: withProduct(), tasks: [answered, six()], taskRuns: new Map([["t-PLG-5", failed]]) }));
+    expect(of(afterFails, "launchProduct")).toEqual([expect.objectContaining({ taskIds: ["t-PLG-6"], attempt: 1 })]);
+    expect(of(afterFails, "notify")).toHaveLength(0);
+    // A question really given to the product and left unanswered still goes up.
+    const given = productRun({ taskId: "t-PLG-5", reason: productRunReason("PLG", ["t-PLG-5", "t-PLG-6"]), endedAt: iso(MIN), outcome: "reported" });
+    const up = decide(snap({ cfg: withProduct(), tasks: [answered, six()], taskRuns: new Map([["t-PLG-5", [given]]]) }));
+    expect(of(up, "launchProduct")).toHaveLength(0);
+    expect(of(up, "notify")).toEqual([expect.objectContaining({ taskKey: "PLG-6", message: expect.stringContaining("продакт PLG не ответил на вопрос — решает директор") })]);
+    const twice = [1, 2].map((n) => productRun({ reason: productRunReason("PLG", ["t-PLG-6"]), startedAt: iso((10 + n) * MIN), endedAt: iso(MIN), outcome: "failed" }));
+    expect(of(decide(snap({ cfg: withProduct(), tasks: [answered, six()], taskRuns: new Map([["t-PLG-6", twice]]) })), "notify")[0]!.message).toContain("продакт PLG дважды не справился");
+  });
+
+  it("product run reasons carry their question tasks", () => {
+    expect(productRunReason("PLG", ["a", "b"])).toBe("product:PLG:a,b");
+    expect(productRunOf({ reason: "product:PLG:a,b", taskId: "a" })).toEqual({ prefix: "PLG", taskIds: ["a", "b"] });
+    expect(productRunOf({ reason: "product:plg", taskId: "x" })).toEqual({ prefix: "PLG", taskIds: ["x"] });
+    expect(productRunOf({ reason: "queue", taskId: "x" })).toBeNull();
   });
 
   it("no product preset, or the epic lead's question → the director at once", () => {

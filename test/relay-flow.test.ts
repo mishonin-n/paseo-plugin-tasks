@@ -608,6 +608,35 @@ describe("relay flow", () => {
     expect(fake.created.filter((c) => c.prompt.includes("Ты — продакт"))).toHaveLength(1);
   });
 
+  it("PLG-49 check 1: a task created straight in On Hold with question → answer, question taken off separately → Todo after reconcile", async () => {
+    const { project } = board();
+    const question = store.tasks.createLabel({ projectId: project.id, name: "question", color: "gray" });
+    const other = store.tasks.createLabel({ projectId: project.id, name: "later", color: "gray" });
+    const create = (title: string, labelIds: string[], description = "") => {
+      const created = domain.createTask({ projectId: project.id, title, status: "on_hold", labelIds, description });
+      if (!created.ok) throw new Error("task");
+      return created.task;
+    };
+    // Asked in a comment / in the description, answered, the label cleared in a separate update; no status change by hand.
+    const asked = create("Asked", [question.id]);
+    await domain.createComment({ taskId: asked.id, body: "Вопрос: экспорт в CSV или XLSX?", notify: false, kind: "agent", authorName: "agent (exec)", threadId: "exec" });
+    const inDescription = create("In description", [question.id], "Контекст.\nВопрос: какой домен?");
+    // Created On Hold without a question: a deliberate hold, a later label change does not resume it.
+    const deliberate = create("Waiting for people", [other.id]);
+    await writeConfig();
+    for (const t of [asked, inDescription]) {
+      await domain.createComment({ taskId: t.id, body: "CSV, XLSX потом.", notify: false, kind: "agent", authorName: "agent (product)", threadId: "product" });
+      domain.updateTask({ taskId: t.id, labelIds: [], authorName: "agent (product)" });
+    }
+    domain.updateTask({ taskId: deliberate.id, labelIds: [], authorName: "agent (x)" });
+    start();
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(asked.id)!.status).toBe("todo");
+    expect(store.tasks.getTask(inDescription.id)!.status).toBe("todo");
+    expect(store.tasks.getTask(deliberate.id)!.status).toBe("on_hold");
+    expect(relay!.state.listEvents({ type: "status" }).filter((e) => e.text.includes("question снята (agent (product))")).map((e) => e.taskKey).sort()).toEqual([asked.key, inDescription.key].sort());
+  });
+
   it("listens to events and stops cleanly", () => {
     board();
     start();
