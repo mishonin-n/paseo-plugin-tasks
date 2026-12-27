@@ -61,9 +61,21 @@ export function inReviewSince(task: TaskView): string {
   return lastStatusChange(task, "in_review")?.at ?? task.createdAt;
 }
 
+// A comment written without the agent's id: the CLI/MCP marks it `kind: "user"`, author "cli".
+// Codex starts the `tasks` MCP server with a cleaned environment (no PASEO_AGENT_ID), so a Codex
+// agent's MCP `tasks_comment` lands here unless it passes threadId itself (PLG-67). The Telegram
+// bridge's owner replies are also "cli" and are never the agent's.
+function isUnsignedComment(c: CommentView): boolean {
+  return c.kind === "user" && c.threadId === null && c.authorName === "cli" && !isOwnerComment(c);
+}
+
+// The run agent's comments in the task since the run started: its own, and unsigned ones written
+// during the run (nobody else writes to the task while its agent is at work).
 function ownComments(task: TaskView | null | undefined, run: RelayRun): CommentView[] {
   if (!task || !run.agentId) return [];
-  return task.comments.filter((c) => c.kind === "agent" && c.threadId === run.agentId && c.createdAt >= run.startedAt);
+  return task.comments.filter(
+    (c) => c.createdAt >= run.startedAt && ((c.kind === "agent" && c.threadId === run.agentId) || isUnsignedComment(c)),
+  );
 }
 
 const priorityRank = (priority: string) => {
@@ -105,6 +117,9 @@ export function decide(s: ChainSnapshot): Action[] {
   const busy = new Set<string>();
   let chainWorking = 0;
   let handoffOpen = false;
+  // The handoff's choice as of now: a handoff that answers in this pass changes it before the
+  // queue and the next handoff are decided (PLG-66: s.state is the value before this pass).
+  let firstTaskId = s.state.firstTaskId;
   let launchesLeft = chain.limits.launchesPerDay - s.runsToday.length;
   const allRuns = (taskId: string) => {
     const known = s.taskRuns.get(taskId) ?? [];
@@ -380,10 +395,14 @@ export function decide(s: ChainSnapshot): Action[] {
     const choice = parseFirstChoice(run.lastMessage ?? "") ?? (lastOwn ? parseFirstChoice(lastOwn.body) : null);
     const turnDone = !agent || (!WORKING.has(agent.status) && agent.pendingPermissionIds.length === 0);
     if (choice && turnDone && run.lastTurn !== "failed") {
-      handoffDone(run, lastOwn);
+      const setFirst = (id: string | null) => {
+        firstTaskId = id;
+        actions.push({ kind: "chainState", patch: { firstTaskId: id } });
+      };
       if (choice.key === null) {
+        handoffDone(run, lastOwn, true);
         journal(`Передающий: первой нет${choice.why ? ` — ${choice.why}` : ""}.`, undefined, "choice", undefined, run.agentId ?? undefined);
-        actions.push({ kind: "chainState", patch: { firstTaskId: null } });
+        setFirst(null);
       } else {
         const task = byKey.get(choice.key);
         const problem = !task
@@ -401,12 +420,14 @@ export function decide(s: ChainSnapshot): Action[] {
                   : executorDayLimit(s, task.id)
                     ? `сегодня её не запустить: ${executorDayLimit(s, task.id)}`
                     : null;
+        // A choice that does not fit is no work found either: the handoff named nothing the queue can run.
+        handoffDone(run, lastOwn, problem !== null);
         if (problem) {
           journal(`Передающий выбрал ${choice.key}, выбор не подходит: ${problem}. Очередь идёт по коду.`, undefined, "choice", task?.id, run.agentId ?? undefined);
-          actions.push({ kind: "chainState", patch: { firstTaskId: null } });
+          setFirst(null);
         } else {
           journal(`Передающий: первой ${choice.key}${choice.why ? ` — ${choice.why}` : ""}.`, undefined, "choice", task!.id, run.agentId ?? undefined);
-          actions.push({ kind: "chainState", patch: { firstTaskId: task!.id } });
+          setFirst(task!.id);
         }
       }
       close(run, "choice", { suggestion: choice.key ?? "нет", reportCommentId: lastOwn?.id ?? null });
@@ -422,7 +443,7 @@ export function decide(s: ChainSnapshot): Action[] {
         handoffRetryOf = run;
         return;
       }
-      handoffDone(run, null);
+      handoffDone(run, null, false);
       journal(`Передающий не справился: ${why}. Очередь идёт по коду.`, undefined, "error");
       digest(home.key, `передающий упал дважды (${why}), очередь шла по коду.`, `notify:handoff-failed:${run.id}`);
     };
@@ -433,7 +454,7 @@ export function decide(s: ChainSnapshot): Action[] {
       return fail(`молчит дольше ${chain.handoffTimeoutMinutes} мин`);
     }
     if (turnDone && run.lastTurn === "completed") {
-      handoffDone(run, lastOwn);
+      handoffDone(run, lastOwn, false);
       close(run, "none");
       journal("Передающий закончил без строки «Первой:». Очередь идёт по коду.");
       if (chain.archiveHandoffAgents) archive(run, true);
@@ -463,18 +484,31 @@ export function decide(s: ChainSnapshot): Action[] {
   const readyTodo = tasks.filter((t) => inChain(t) && isReadyTodo(t)).length;
   const backlog = tasks.filter((t) => inChain(t) && t.status === "backlog" && !has(t, "later"));
   const refillWanted = chain.todoMin > 0 && readyTodo < chain.todoMin && backlog.length > 0;
-  const refillFingerprint = `${chain.todoMin}|${readyTodo}|${backlog.map((t) => t.id).sort().join(",")}`;
+  // Before PLG-66 the baseline was this fingerprint; a stored one is still honoured once.
+  const legacyFingerprint = `${chain.todoMin}|${readyTodo}|${backlog.map((t) => t.id).sort().join(",")}`;
+  // What a handoff can take or name: Backlog and Todo of the chain, each task with its labels.
+  // A task that leaves them (started, done) gives it nothing new; one that comes in or changes labels does.
+  const onBoard = tasks.filter((t) => inChain(t) && (t.status === "backlog" || t.status === "todo"));
+  const boardEntry = (t: TaskView) => `${t.status === "backlog" ? "B" : "T"}:${t.id}:${[...t.labels].sort().join("+")}`;
+  const boardNow = onBoard.map(boardEntry).sort();
+  // Only a task no person holds back is new work: one that comes in with question is not.
+  const holdKeys: LabelKey[] = ["question", "owner", "approve", "waiting", "rethink", "later"];
+  const openNow = onBoard.filter((t) => !holdKeys.some((k) => has(t, k))).map(boardEntry);
   let refillSeen = s.state.refillSeen;
   const refillAsk = () => (refillWanted ? { todo: readyTodo, min: chain.todoMin } : null);
-  // A handoff ended: what it saw is now the refill baseline; its Backlog picks go to the feed.
-  function handoffDone(run: RelayRun, lastOwn: CommentView | undefined | null) {
+  const triagedNow = new Set<string>();
+  // A handoff ended: what it saw is now the baseline (PLG-66): the board, whether Todo stayed below
+  // todoMin after its turn (it refilled what it could), whether it found no work; Backlog picks go to the feed.
+  function handoffDone(run: RelayRun, lastOwn: CommentView | undefined | null, noWork: boolean) {
     // Inbox cards it was shown are sorted: moved away, or left to be done in the inbox.
     for (const card of untriagedInbox(s).filter((t) => t.createdAt <= run.startedAt)) {
+      triagedNow.add(card.id);
       journal(`Входящие: ${card.key} разобрана, остаётся в ${card.prefix}.`, `inbox:${card.id}`, "note", card.id, run.agentId ?? undefined);
     }
-    if (refillSeen !== refillFingerprint) {
-      refillSeen = refillFingerprint;
-      actions.push({ kind: "chainState", patch: { refillSeen: refillFingerprint } });
+    const baseline = writeBaseline({ min: chain.todoMin, short: readyTodo < chain.todoMin, noWork, board: boardNow });
+    if (refillSeen !== baseline) {
+      refillSeen = baseline;
+      actions.push({ kind: "chainState", patch: { refillSeen: baseline } });
     }
     const picks = [...parseBacklogPicks(run.lastMessage ?? ""), ...(lastOwn ? parseBacklogPicks(lastOwn.body) : [])];
     const seenKeys = new Set<string>();
@@ -852,8 +886,13 @@ export function decide(s: ChainSnapshot): Action[] {
   // ── Handoff ──────────────────────────────────────────────────────────
   const hours = inWorkHours(now, chain.workHours);
   const planChanged = chain.planFile !== null && s.planMtime !== null && s.planMtime !== s.state.planMtimeSeen;
-  const refillNeeded = refillWanted && refillSeen !== refillFingerprint;
-  const inbox = untriagedInbox(s);
+  // Refill only when the handoff can see something new since it last refilled what it could (PLG-66):
+  // its own choice leaving Todo, or any task leaving Backlog and Todo, is not new.
+  const seen = readBaseline(refillSeen);
+  const seenBoard = new Set(seen?.board ?? []);
+  const boardNew = seen === null || seen.min !== chain.todoMin || openNow.some((e) => !seenBoard.has(e));
+  const refillNeeded = refillWanted && (seen === null ? refillSeen !== legacyFingerprint : boardNew || !seen.short);
+  const inbox = untriagedInbox(s).filter((t) => !triagedNow.has(t.id));
   // Owner replies (§10.3): a new owner comment on a task that waits on the owner, or in the home task.
   const replies = ownerReplies(s, has);
   if (s.state.ownerSeen === null) actions.push({ kind: "chainState", patch: { ownerSeen: new Date(now).toISOString() } });
@@ -865,7 +904,7 @@ export function decide(s: ChainSnapshot): Action[] {
   // it holds back neither reports nor refill.
   const launchable = (task: TaskView) => inChain(task) && isReadyTodo(task) && !busy.has(task.id) && executorDayLimit(s, task.id) === null;
   const pendingFirst = (() => {
-    const first = s.state.firstTaskId ? byId.get(s.state.firstTaskId) : undefined;
+    const first = firstTaskId ? byId.get(firstTaskId) : undefined;
     return first && launchable(first) && !touched.has(first.id) ? first : null;
   })();
   const suggestsOther = (report: RelayRun) => {
@@ -873,8 +912,19 @@ export function decide(s: ChainSnapshot): Action[] {
     const suggested = key ? byKey.get(key) : undefined;
     return Boolean(suggested && suggested.id !== pendingFirst?.id && launchable(suggested));
   };
-  const reportsNeed = s.unhandedReports.length > 0 && (!pendingFirst || s.unhandedReports.some(suggestsOther));
-  if (s.unhandedReports.length > 0 && !reportsNeed) {
+  // The last handoff found no work and Backlog and Todo have not changed since (PLG-66): a report
+  // alone would get «Первой: нет» again, unless it suggests a ready task.
+  const noWorkHeld = s.unhandedReports.length > 0 && !pendingFirst && seen?.noWork === true && !boardNew && !s.unhandedReports.some(suggestsOther);
+  const reportsNeed = s.unhandedReports.length > 0 && (!pendingFirst || s.unhandedReports.some(suggestsOther)) && !noWorkHeld;
+  if (noWorkHeld) {
+    const keys = s.unhandedReports.map((r) => byId.get(r.taskId)?.key ?? r.taskId);
+    journal(
+      `Передающий не нужен: в прошлый раз работы не нашёл, Backlog и Todo с тех пор не менялись. Отчёты ${keys.join(", ")} прочитает следующий.`,
+      `handoff-nowork:${s.unhandedReports.map((r) => r.id).join(",")}`,
+      "note",
+      home.id,
+    );
+  } else if (s.unhandedReports.length > 0 && !reportsNeed) {
     const keys = s.unhandedReports.map((r) => byId.get(r.taskId)?.key ?? r.taskId);
     journal(
       `Передающий не нужен: его выбор ${pendingFirst!.key} ещё ждёт запуска. Отчёты ${keys.join(", ")} прочитает следующий.`,
@@ -913,6 +963,7 @@ export function decide(s: ChainSnapshot): Action[] {
         reportRunIds: s.unhandedReports.map((r) => r.id),
         planMtime: s.planMtime,
         refill: refillAsk(),
+        ...(planChanged ? { planChanged: true } : {}),
         ...(inbox.length > 0 ? { inbox: inbox.map((t) => t.id) } : {}),
         ...(replies.length > 0 ? { ownerReplies: replies.map((r) => r.comment.id), ownerSeen: replies.map((r) => r.comment.createdAt).sort().at(-1)! } : {}),
         ...(retry ? { retryOfRunId: retry.id } : {}),
@@ -988,7 +1039,7 @@ export function decide(s: ChainSnapshot): Action[] {
     const attempt = item.kind === "reviewer" ? failed.length + 1 : retry ? 2 : 1;
     const choice = choosePreset(
       item.kind === "reviewer"
-        ? { role: "reviewer", prefix: item.task.prefix, attempt, previous: failed.at(-1)?.presetName ?? null, avoidProvider: executorProviderFor(item.task) }
+        ? { role: "reviewer", prefix: item.task.prefix, attempt, previous: failed.at(-1)?.presetName ?? null, previousError: failed.at(-1)?.detail ?? null, avoidProvider: executorProviderFor(item.task) }
         : { role: "executor", prefix: item.task.prefix, attempt },
       chooseCtx,
     );
@@ -1025,7 +1076,7 @@ export function decide(s: ChainSnapshot): Action[] {
         resume: item.resume,
         urgent,
       });
-      if (item.task.id === s.state.firstTaskId) firstConsumed = true;
+      if (item.task.id === firstTaskId) firstConsumed = true;
     }
     launchedOn(choice);
     launchesLeft -= 1;
@@ -1221,4 +1272,29 @@ export function buildQueue(
     if (a.task.position !== b.task.position) return a.task.position - b.task.position;
     return a.task.createdAt.localeCompare(b.task.createdAt);
   });
+}
+
+// What the last handoff saw (PLG-66), kept in chain state refill_seen as JSON.
+interface RefillBaseline {
+  min: number;
+  // Todo stayed below todoMin after its turn: it took from Backlog what it could.
+  short: boolean;
+  // It answered «Первой: нет» or named a task that does not fit.
+  noWork: boolean;
+  board: string[];
+}
+
+function writeBaseline(b: RefillBaseline): string {
+  return JSON.stringify({ v: 2, ...b });
+}
+
+function readBaseline(raw: string | null): RefillBaseline | null {
+  if (!raw || !raw.startsWith("{")) return null;
+  try {
+    const v = JSON.parse(raw) as Partial<RefillBaseline> & { v?: number };
+    if (v.v !== 2 || typeof v.min !== "number" || !Array.isArray(v.board)) return null;
+    return { min: v.min, short: v.short === true, noWork: v.noWork === true, board: v.board.filter((e): e is string => typeof e === "string") };
+  } catch {
+    return null;
+  }
 }

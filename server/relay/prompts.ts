@@ -145,6 +145,8 @@ export interface ReviewerPromptInput {
   maxRounds: number;
   reportCommentId: string | null;
   workspaceDirectory: string | null;
+  // The executor's folder that is no longer on disk ("?" — its workspace is gone too), PLG-68.
+  executorPlaceGone?: string | null;
   // The reviewer's own temporary copy and the HEAD it was cut at (§14.1).
   copyDirectory?: string | null;
   copyHead?: string | null;
@@ -181,7 +183,10 @@ export function reviewerInstructions(input: ReviewerPromptInput): string {
     `Задача ${input.key}, эстафета «${input.chain}». Ты проверяющий: работай по навыку \`${input.skill}\`.`,
     `Круг проверки ${input.round} из ${input.maxRounds}.` +
       (input.reportCommentId ? ` Отчёт исполнителя — комментарий ${input.reportCommentId}.` : " Отчёт исполнителя — последний комментарий агента в задаче.") +
-      (input.workspaceDirectory ? ` Рабочее место исполнителя: ${input.workspaceDirectory}.` : ""),
+      (input.workspaceDirectory ? ` Рабочее место исполнителя: ${input.workspaceDirectory}.` : "") +
+      (input.executorPlaceGone
+        ? ` Рабочего места исполнителя${input.executorPlaceGone === "?" ? "" : ` ${input.executorPlaceGone}`} больше нет (исполнитель убрал его после отчёта): работу ищи по коммитам и ветке из отчёта${input.copyDirectory ? ", копия сделана из репозитория проекта" : ""}.`
+        : ""),
     input.copyDirectory
       ? input.copyRepos?.length
         ? `Ты работаешь в своей временной копии ${input.copyDirectory} — git worktree на коммите ${input.copyHead?.slice(0, 12) ?? ""}. Проверки и тесты запускай здесь. Рабочее место исполнителя только читай: ничего там не правь, не коммить и не переключай ветки. В копии переключать коммит можно (\`git checkout --detach <коммит>\`), коммитить нельзя: коммит в копии отменяет вердикт. Незакоммиченного исполнителя в копии нет. Копия удаляется после проверки.\n${copyLines(input.copyRepos).join("\n")}`
@@ -348,4 +353,15 @@ export function productInstructions(input: ProductPromptInput): string {
       "Код задач не пиши, других агентов не запускай, к задачам не прикрепляйся: сессию уже привязала эстафета. Закончи ход, когда ответил на все вопросы.",
     ].join("\n"),
   ].join("\n\n");
+}
+
+// What else woke the handoff besides reports and refill (PLG-66): a launch with no reason in the
+// feed can not be told from a wasted one. A retry says so in its preset reason.
+export function handoffWakeText(action: { planChanged?: boolean; inbox?: string[]; ownerReplies?: string[]}): string {
+  const parts = [
+    action.planChanged ? "план изменился" : null,
+    action.inbox && action.inbox.length > 0 ? `входящие: ${action.inbox.length}` : null,
+    action.ownerReplies && action.ownerReplies.length > 0 ? `ответ владельца: ${action.ownerReplies.length}` : null,
+  ].filter(Boolean);
+  return parts.length > 0 ? `, ${parts.join(", ")}` : "";
 }

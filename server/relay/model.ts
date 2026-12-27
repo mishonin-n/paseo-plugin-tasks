@@ -114,6 +114,8 @@ export type Action =
       // Owner comments to read (comment ids) and the newest one's time, the next cursor (§10.3).
       ownerReplies?: string[];
       ownerSeen?: string;
+      // The plan file changed since the last handoff (PLG-66: every launch says why in the feed).
+      planChanged?: boolean;
     }
   // The product of a direction answers questions from below (PLG-49); the run sits on the first task.
   | { kind: "launchProduct"; prefix: string; presetName: string; why?: string; attempt: number; taskIds: string[] }

@@ -24,6 +24,11 @@ there. Every relay launch takes its preset from `server/relay/choose.ts` (`choos
 one place to change when presets become per role with provider by quota (design §19a). It also
 remembers a provider's "usage limit" refusal for 30 minutes and sends fresh launches to another
 provider's preset meanwhile (`server/relay/provider-limit.ts`, PLG-36).
+When the executor removed its worktree after the report (merged and `git worktree remove`), the
+reviewer's copy is cut from the repository the worktree belonged to, at the report's commits or the
+worktree's branch (`server/relay/review-source.ts`, PLG-68); a workspace whose folder is not on disk
+is not taken as the card's live workspace, and a launch that failed for a missing folder retries the
+same reviewer preset, not the next provider.
 relay.json `version: 2` is one board for every project (`server/relay/config.ts` reads it into one chain,
 `server/relay/board.ts` resolves the projects on each pass); `version: 1` chains are still read.
 Lists of questions (PLG-49, design §19e): `server/relay/ladder.ts` reads the answers of the

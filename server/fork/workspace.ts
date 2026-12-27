@@ -1,6 +1,7 @@
 // Fork (FORK.md): one workspace per task card. Every agent of a task —
 // executor, retry, continuation, reviewer, a manual delegate — starts in the
 // task's live workspace; a new one is created only when none is left.
+import { existsSync, statSync } from "node:fs";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { TaskThread } from "../types";
 
@@ -23,29 +24,52 @@ export function taskWorkspaceIds(threads: readonly Pick<TaskThread, "workspaceId
   return ids;
 }
 
-export async function describeWorkspace(paseo: PaseoApi, workspaceId: string): Promise<{ directory: string | null; kind: string | null; archived: boolean } | null> {
+export interface WorkspaceInfo {
+  directory: string | null;
+  kind: string | null;
+  archived: boolean;
+  // The repository the workspace belongs to (a worktree's main checkout), and a worktree's branch
+  // as Paseo named it — where the executor's work is found after its worktree is gone (PLG-68).
+  projectRoot?: string | null;
+  branch?: string | null;
+}
+
+export async function describeWorkspace(paseo: PaseoApi, workspaceId: string): Promise<WorkspaceInfo | null> {
   try {
     const ws = (await paseo.workspaces.ref(workspaceId).refresh()) as
-      | { workspaceDirectory?: string; projectRootPath?: string; workspaceKind?: string; archivingAt?: string | null; archivedAt?: string | null; status?: string }
+      | { workspaceDirectory?: string; projectRootPath?: string; workspaceKind?: string; name?: string; worktreeSlug?: string | null; archivingAt?: string | null; archivedAt?: string | null; status?: string }
       | null;
     if (!ws) return null;
     return {
       directory: ws.workspaceDirectory ?? ws.projectRootPath ?? null,
       kind: ws.workspaceKind ?? null,
       archived: Boolean(ws.archivingAt) || Boolean(ws.archivedAt) || ws.status === "archived",
+      projectRoot: ws.projectRootPath ?? null,
+      branch: ws.workspaceKind === "worktree" ? ws.name || ws.worktreeSlug || null : null,
     };
   } catch {
     return null;
   }
 }
 
-// The newest workspace of the task that still exists and is not archived.
+// The folder is on disk. A worktree the executor removed after merging stays a live workspace in
+// Paseo until its reconciliation archives it; an agent started there fails (PLG-68).
+export function directoryExists(directory: string | null): boolean {
+  if (!directory) return true; // unknown: Paseo decides
+  try {
+    return existsSync(directory) && statSync(directory).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+// The newest workspace of the task that still exists, is not archived and has its folder on disk.
 export async function liveTaskWorkspace(paseo: PaseoApi, threads: readonly Pick<TaskThread, "workspaceId" | "attachedAt">[], prefer: string | null = null): Promise<LiveWorkspace | null> {
   const ids = taskWorkspaceIds(threads);
   const order = prefer ? [prefer, ...ids.filter((id) => id !== prefer)] : ids;
   for (const id of order) {
     const ws = await describeWorkspace(paseo, id);
-    if (ws && !ws.archived) return { id, directory: ws.directory, kind: ws.kind, handle: paseo.workspaces.ref(id) };
+    if (ws && !ws.archived && directoryExists(ws.directory)) return { id, directory: ws.directory, kind: ws.kind, handle: paseo.workspaces.ref(id) };
   }
   return null;
 }
