@@ -1,0 +1,158 @@
+// PLG-89: real task store + delegate + relay actions; the SDK double creates real git worktrees.
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createApiStore, createDomainHandlers } from "../server/domain";
+import { openTasksDatabase } from "../server/sqlite";
+import { act, type ActContext } from "../server/relay/act";
+import { parseRelayConfig } from "../server/relay/config";
+import { createRelayState } from "../server/relay/state";
+import { buildSnapshot } from "../server/relay/snapshot";
+import { resolveTaskBase, taskBaseBranch } from "../server/fork/task-base";
+
+const git = (root: string, ...args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+
+describe("task base syntax", () => {
+  it("reads only a standalone description line, preserving underscores", () => {
+    expect(taskBaseBranch("Контекст: `База: ignored`\nБаза: `integration/android_v2`\r\n## Готово, когда")).toBe("integration/android_v2");
+    expect(taskBaseBranch("```md\nБаза: example\n```\nЧто нужно: База: other")).toBeNull();
+    expect(taskBaseBranch(null)).toBeNull();
+  });
+  it.each(["База:", "База: one two", "База: one\nБаза: two", "База: `broken"])("rejects malformed declaration %s", (text) => {
+    expect(() => taskBaseBranch(text)).toThrow();
+  });
+});
+
+describe("relay task base integration", () => {
+  let temp: string;
+  let root: string;
+  let store: ReturnType<typeof createApiStore>;
+  let domain: ReturnType<typeof createDomainHandlers>;
+  let state: ReturnType<typeof createRelayState>;
+  let ctx: ActContext;
+  let projectId: string;
+  let baseHead: string;
+  let sources: { kind: string; baseBranch?: string }[];
+  let starts: { prompt: string; workspaceId: string }[];
+  let number: number;
+  const workspaces = new Map<string, { dir: string; kind: string }>();
+
+  beforeEach(async () => {
+    temp = mkdtempSync(join(tmpdir(), "relay-task-base-"));
+    root = join(temp, "repo"); mkdirSync(root);
+    git(root, "init", "-b", "master");
+    git(root, "config", "user.name", "Test"); git(root, "config", "user.email", "test@example.com");
+    writeFileSync(join(root, "common"), "master\n"); git(root, "add", "."); git(root, "commit", "-m", "master");
+    git(root, "checkout", "-b", "integration/android");
+    writeFileSync(join(root, "migration"), "base only\n"); git(root, "add", "."); git(root, "commit", "-m", "integration migration");
+    baseHead = git(root, "rev-parse", "HEAD"); git(root, "tag", "tag-only"); git(root, "checkout", "master");
+    store = createApiStore(openTasksDatabase(join(temp, "tasks.db")), temp);
+    domain = createDomainHandlers(store, () => null); state = createRelayState(store.db);
+    projectId = domain.createProject({ name: "Test", prefix: "TST", color: "blue", linkedBbProjectId: "prj_test" }).project.id;
+    domain.createPreset({ name: "Dev", providerId: "codex", modelId: "gpt-6", reasoningLevel: "high", permissionMode: "auto", environmentKind: "new-worktree", baseBranch: "master" });
+    domain.createPreset({ name: "Review", providerId: "claude", modelId: "test", reasoningLevel: "high", permissionMode: "auto", environmentKind: "project-default" });
+    sources = []; starts = []; number = 0; workspaces.clear();
+    const handle = (id: string) => ({
+      id,
+      refresh: async () => { const w = workspaces.get(id)!; return { workspaceDirectory: w.dir, projectRootPath: root, workspaceKind: w.kind, status: "active" }; },
+      agents: { create: async (options: { prompt: string }) => {
+        starts.push({ prompt: options.prompt, workspaceId: id });
+        return { id: `agent-${++number}`, timeline: { append: async () => ({}) } };
+      } },
+    });
+    const paseo = {
+      projects: { list: async () => ({ projects: [{ projectId: "prj_test", projectDisplayName: "Test", projectRootPath: root, projectKind: "git" }] }) },
+      workspaces: { ref: handle, create: async (options: { source: { kind: string; path?: string; baseBranch?: string; worktreeSlug?: string } }) => {
+        const source = options.source; sources.push(source);
+        const id = `ws-${++number}`;
+        const dir = source.kind === "worktree" ? join(temp, id) : source.path!;
+        if (source.kind === "worktree") git(root, "worktree", "add", "-b", source.worktreeSlug!, dir, source.baseBranch ?? "HEAD");
+        workspaces.set(id, { dir, kind: source.kind }); return handle(id);
+      } },
+      providers: {},
+    };
+    const parsed = parseRelayConfig(JSON.stringify({ version: 1, chains: [{ id: "test", mode: "live", projects: ["TST"], homeTask: "TST-999", handoff: { preset: "Dev" }, executors: { TST: { preset: "Dev", reviewPresets: ["Review"] } } }] }));
+    if (parsed.status !== "ok") throw new Error(JSON.stringify(parsed));
+    const config = parsed.config; const chain = config.chains[0]!; const now = Date.now();
+    const snapshot = await buildSnapshot({ store, state, config, chain, now, live: new Map(), gitHead: async () => null, accountRoom: async () => null });
+    ctx = { store, domain, state, config, chain, now, snapshot, paseo: paseo as never, log: () => {} };
+  });
+  afterEach(() => { store?.db.close(); rmSync(temp, { recursive: true, force: true }); });
+  function task(description = "") {
+    const result = domain.createTask({ projectId, title: "Test task", description, status: "todo" });
+    if (!result.ok) throw new Error("task failed");
+    return result.task;
+  }
+  const launch = (id: string) => act([{ kind: "launchExecutor", taskId: id, presetName: "Dev", attempt: 1, reason: "queue", urgent: false }], ctx);
+
+  it("starts from integration/android, reuses task branch, and reviews only its diff", async () => {
+    const t = task("База: integration/android"); await launch(t.id);
+    expect(starts).toHaveLength(1); expect(sources[0]?.baseBranch).toBe("refs/heads/integration/android");
+    const workspaceId = starts[0]!.workspaceId; const dir = workspaces.get(workspaceId)!.dir;
+    expect(git(dir, "rev-parse", "HEAD")).toBe(baseHead);
+    writeFileSync(join(dir, "feature"), "task change\n"); git(dir, "add", "."); git(dir, "commit", "-m", "task change");
+    const taskHead = git(dir, "rev-parse", "HEAD");
+    await launch(t.id); expect(sources).toHaveLength(1); expect(starts[1]!.workspaceId).toBe(workspaceId);
+    expect(git(dir, "rev-parse", "HEAD")).toBe(taskHead);
+    const report = store.tasks.createComment({ taskId: t.id, kind: "agent", authorName: "dev", presetName: "Dev", threadId: null, body: `Репозиторий ${root}, коммит ${taskHead}` });
+    await act([{ kind: "launchReviewer", taskId: t.id, presetName: "Review", attempt: 1, round: 1, executorWorkspaceId: workspaceId, reportCommentId: report.id }], ctx);
+    const review = starts.at(-1)!;
+    expect(review.prompt).toContain("Базовая ветка задачи: integration/android");
+    expect(review.prompt).toContain("git diff <найденный-ref>...HEAD");
+    const copy = workspaces.get(review.workspaceId)!.dir;
+    expect(git(copy, "diff", "--name-only", "refs/heads/integration/android...HEAD")).toBe("feature");
+    expect(git(copy, "diff", "--name-only", "master...HEAD")).toBe("feature\nmigration");
+  });
+  it("keeps preset master without a declaration", async () => {
+    const t = task(); await launch(t.id); expect(sources[0]?.baseBranch).toBe("master");
+    const workspaceId = starts[0]!.workspaceId;
+    expect(git(workspaces.get(workspaceId)!.dir, "rev-parse", "HEAD")).toBe(git(root, "rev-parse", "master"));
+    await act([{ kind: "launchReviewer", taskId: t.id, presetName: "Review", attempt: 1, round: 1, executorWorkspaceId: workspaceId, reportCommentId: null }], ctx);
+    expect(starts.at(-1)!.prompt).toContain("Базовая ветка задачи: master");
+  });
+  it("fetches an origin-only branch and uses the remote ref", async () => {
+    const remote = join(temp, "origin.git"); git(root, "clone", "--bare", root, remote);
+    git(root, "remote", "add", "origin", remote); git(root, "branch", "-D", "integration/android");
+    await launch(task("База: integration/android").id);
+    expect(sources[0]?.baseBranch).toBe("refs/remotes/origin/integration/android");
+    expect(git(workspaces.get(starts[0]!.workspaceId)!.dir, "rev-parse", "HEAD")).toBe(baseHead);
+  });
+  it("uses a cached origin ref when local branch is absent", async () => {
+    git(root, "update-ref", "refs/remotes/origin/integration/android", baseHead); git(root, "branch", "-D", "integration/android");
+    expect(await resolveTaskBase(root, "integration/android")).toBe("refs/remotes/origin/integration/android");
+  });
+  it("prefers the cached origin ref when the local branch only lags it, else the local head", async () => {
+    git(root, "checkout", "integration/android");
+    writeFileSync(join(root, "remote-only"), "x\n"); git(root, "add", "."); git(root, "commit", "-m", "pushed by someone");
+    git(root, "update-ref", "refs/remotes/origin/integration/android", "HEAD"); git(root, "reset", "--hard", baseHead); git(root, "checkout", "master");
+    expect(await resolveTaskBase(root, "integration/android")).toBe("refs/remotes/origin/integration/android");
+    git(root, "update-ref", "refs/remotes/origin/integration/android", baseHead);
+    expect(await resolveTaskBase(root, "integration/android")).toBe("refs/heads/integration/android");
+    git(root, "checkout", "integration/android");
+    writeFileSync(join(root, "local-only"), "x\n"); git(root, "add", "."); git(root, "commit", "-m", "merged locally"); git(root, "checkout", "master");
+    expect(await resolveTaskBase(root, "integration/android")).toBe("refs/heads/integration/android");
+  });
+  it.each(["База: missing", "База:", "База: integration/android\nБаза: master", "База: master~1", "База: --help", "База: HEAD", "База: tag-only"])("blocks before any agent/workspace/run for %s and records comment and event", async (description) => {
+    const t = task(description); await launch(t.id);
+    expect(starts).toHaveLength(0); expect(sources).toHaveLength(0); expect(state.listRunsForTask(t.id)).toHaveLength(0);
+    expect(store.tasks.getTask(t.id)?.status).toBe("on_hold");
+    expect(store.tasks.listComments(t.id).some((c) => c.body.includes("исполнитель не запущен"))).toBe(true);
+    expect(state.listEvents({ type: "error" }).some((e) => e.taskId === t.id && e.text.includes("исполнитель не запущен"))).toBe(true);
+  });
+  it("does not change local environment presets without a declaration", async () => {
+    const preset = store.tasks.listPresets().find((p) => p.name === "Dev")!;
+    domain.updatePreset({ presetId: preset.id, environmentKind: "project-default" });
+    await launch(task().id); expect(sources[0]?.kind).toBe("directory");
+  });
+  it("blocks an explicit base when the preset cannot create worktrees", async () => {
+    const preset = store.tasks.listPresets().find((p) => p.name === "Dev")!;
+    domain.updatePreset({ presetId: preset.id, environmentKind: "project-default" });
+    await launch(task("База: integration/android").id); expect(starts).toHaveLength(0);
+  });
+  it("preserves dry-run without git or workspace side effects", async () => {
+    ctx.snapshot.dryRun = true; const t = task("База: missing"); await launch(t.id);
+    expect(sources).toHaveLength(0); expect(store.tasks.getTask(t.id)?.status).toBe("todo");
+  });
+});
