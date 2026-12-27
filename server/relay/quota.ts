@@ -160,21 +160,42 @@ function windowsText(windows: readonly QuotaWindow[], now: number, tz: string): 
   return parts.length ? parts.join(", ") : "нет данных";
 }
 
+// A Console reading older than this is named as old in the line.
+const CONSOLE_STALE_MS = 2 * 60 * 60_000;
+
 function accountText(a: ZerosubAccountView, now: number, tz: string): string {
   if (a.disabled) return `${a.label}: выключен`;
   if (!a.signedIn) return `${a.label}: не вошёл`;
-  if (a.limitedUntil) return `${a.label}: лимит до ${dayClock(a.limitedUntil, now, tz)}`;
+  const limit = a.limitedUntil ? `лимит до ${dayClock(a.limitedUntil, now, tz)}` : null;
   if (a.paid) {
-    const credit = a.spend?.credit;
-    if (credit && credit.remainingUsd !== null) {
-      const ceiling = credit.ceilingUsd !== null ? `, потолок ${usd(credit.ceilingUsd)}` : "";
-      const next = credit.nextGrantAt && Date.parse(credit.nextGrantAt) > now ? `, новый ${dayClock(credit.nextGrantAt, now, tz)}` : "";
-      return `${a.label}: остаток кредита ≈${usd(credit.remainingUsd)}${ceiling}${next}`;
-    }
-    if (a.spend?.monthUsd != null) return `${a.label}: за месяц ≈${usd(a.spend.monthUsd)}, кредит не задан`;
-    return `${a.label}: платный API, оценки трат ещё нет`;
+    const text = creditText(a, now, tz);
+    return `${a.label}: ${[text, limit].filter(Boolean).join(", ")}`;
   }
+  if (limit) return `${a.label}: ${limit}`;
   return `${a.label}: ${windowsText(a.windows.map(toWindow), now, tz)}`;
+}
+
+// A paid key's credit as ZeroSub's fork tells it: confirmed or not, from when, and what went wrong reading it.
+function creditText(a: ZerosubAccountView, now: number, tz: string): string | null {
+  const credit = a.spend?.credit;
+  if (!credit) {
+    if (a.limitedUntil) return null;
+    if (a.spend?.monthUsd != null) return `за месяц ≈${usd(a.spend.monthUsd)}, кредит не задан`;
+    return "платный API, оценки трат ещё нет";
+  }
+  const read = credit.readAt
+    ? `Console ${dayClock(credit.readAt, now, tz)}${now - Date.parse(credit.readAt) > CONSOLE_STALE_MS ? ", давно" : ""}`
+    : credit.source === "written" ? `записан ${dayClock(credit.since, now, tz)}` : null;
+  const error = credit.consoleError ? `не прочитан: ${credit.consoleError}` : null;
+  const how = [read, error].filter(Boolean).join("; ");
+  const note = how ? ` (${how})` : "";
+  const next = credit.nextGrantAt && Date.parse(credit.nextGrantAt) > now ? `, новый ожидается ${dayClock(credit.nextGrantAt, now, tz)}` : "";
+  const ceiling = credit.ceilingUsd !== null ? `, потолок ${usd(credit.ceilingUsd)}` : "";
+  if (credit.source === "expected") return `кредит истёк ${dayClock(credit.since, now, tz)}, новый не подтверждён${note}`;
+  if (credit.state === "empty") return `кредита нет: ${usd(credit.usd)}${note}${next}`;
+  if (credit.remainingUsd === null) return `остаток не подтверждён${note}`;
+  const unconfirmed = credit.state === "unknown" ? ", не подтверждён" : "";
+  return `остаток кредита ≈${usd(credit.remainingUsd)}${unconfirmed}${note}${ceiling}${next}`;
 }
 
 // «19:00», or «28.12 03:00» when it is not today in the time zone.

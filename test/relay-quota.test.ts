@@ -5,7 +5,8 @@ import { describe, expect, it } from "vitest";
 import { choosePreset } from "../server/relay/choose";
 import { roomNames } from "../server/relay/provider-limit";
 import { buildQuotaSnapshot, quotaLine, quotaText, readQuotaFile, writeQuotaFile } from "../server/relay/quota";
-import { readZerosubFiles, readZerosubRoom, zerosubAccounts, zerosubRoom } from "../server/zerosub-usage";
+import { choosePresetByQuota } from "../server/provider-quota";
+import { parseZerosubSpend, readZerosubFiles, readZerosubRoom, readZerosubRoomOf, zerosubAccounts, zerosubRoom } from "../server/zerosub-usage";
 
 // PLG-81: one snapshot of every provider's quota; ZeroSub's API-key spend and credit in it and in the feed.
 
@@ -41,7 +42,11 @@ const spend = {
       monthComplete: true,
       uncounted: 0,
       countedAt: "2026-12-27T08:29:00.000Z",
-      credit: { usd: 200, since: "2026-12-25T14:19:00Z", spentUsd: 78.13, remainingUsd: 121.87, ceilingUsd: null, complete: true, nextGrantAt: "2027-01-25T14:19:13.000Z", note: null },
+      credit: {
+        usd: 200, since: "2026-12-27T08:15:00.000Z", source: "console", state: "available", spentUsd: 78.13, remainingUsd: 121.87, ceilingUsd: null, complete: true,
+        grantUsd: 200, grantedAt: "2026-12-25T15:43:10.094Z", nextGrantAt: "2027-01-25T14:19:13.000Z", expiresAt: "2027-01-25T14:19:13.000Z",
+        readAt: "2026-12-27T08:15:00.000Z", consoleError: null, note: null,
+      },
     },
     "claude-t-api": { label: "mishonin.t api", month: "2026-12", monthUsd: 3.5, monthComplete: true, uncounted: 0, countedAt: null, credit: null },
   },
@@ -130,7 +135,7 @@ describe("quota snapshot", () => {
   it("is one line for reports, in the board's time zone", () => {
     expect(quotaLine(snapshot, "Asia/Almaty")).toBe(
       "Квоты 13:30 Almaty: Claude — mishonin.n: лимит до 28.12 00:00; mishonin.t: лимит до 28.12 08:00; " +
-        "mishonin.n api: остаток кредита ≈$121.87, новый 25.01 19:19; mishonin.t api: за месяц ≈$3.50, кредит не задан → новый агент: «mishonin.n api» / «mishonin.t api» | " +
+        "mishonin.n api: остаток кредита ≈$121.87 (Console 13:15), новый ожидается 25.01 19:19; mishonin.t api: за месяц ≈$3.50, кредит не задан → новый агент: «mishonin.n api» / «mishonin.t api» | " +
         "Codex — mishonin.n: 5ч 32%, нед 21% → новый агент: «mishonin.n» | GLM — 5ч 28%, нед 11%",
     );
   });
@@ -155,5 +160,98 @@ describe("quota snapshot", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+// PLG-81 review round 1: a key the Console confirmed empty is no place for a new agent; an estimate is not
+// a confirmation; an expired credit isn't a new one until a source shows it; what wasn't read is said.
+describe("a key with no credit left", () => {
+  const credit = (over: Record<string, unknown>) => ({
+    usd: 0, since: "2026-12-27T08:58:00.000Z", source: "console", state: "empty", spentUsd: 0, remainingUsd: 0, ceilingUsd: null, complete: true,
+    grantUsd: null, grantedAt: null, nextGrantAt: null, expiresAt: null, readAt: "2026-12-27T08:58:00.000Z", consoleError: null, note: null, ...over,
+  });
+  const withT = (tCredit: Record<string, unknown> | null, nCredit?: Record<string, unknown>) => ({
+    ...spend,
+    accounts: {
+      "claude-n-api": nCredit ? { ...spend.accounts["claude-n-api"], credit: { ...spend.accounts["claude-n-api"].credit, ...nCredit } } : spend.accounts["claude-n-api"],
+      "claude-t-api": { ...spend.accounts["claude-t-api"], credit: tCredit },
+    },
+  });
+
+  it("leaves the empty key out of ZeroSub's room and keeps the one with credit", () => {
+    const room = zerosubRoom(state, usage, prefs, NOW, null, withT(credit({})))!;
+    expect(room.get("claude")!.map((a) => a.label)).toEqual(["mishonin.n api"]);
+  });
+
+  it("keeps a key whose estimate alone reached 0: only the Console confirms an empty credit", () => {
+    const room = zerosubRoom(state, usage, prefs, NOW, null, withT(credit({ usd: 40, spentUsd: 41, remainingUsd: 0, state: "available" })))!;
+    expect(room.get("claude")!.map((a) => a.label)).toEqual(["mishonin.n api", "mishonin.t api"]);
+    // Nor a key whose balance is unknown (read failed, credit expired): the API decides then.
+    const unknown = zerosubRoom(state, usage, prefs, NOW, null, withT(credit({ state: "unknown", remainingUsd: null, source: "expected" })))!;
+    expect(unknown.get("claude")!.map((a) => a.label)).toEqual(["mishonin.n api", "mishonin.t api"]);
+  });
+
+  it("moves the launch to Codex, then GLM, when every key is empty and the subscriptions are out", () => {
+    const both = withT(credit({}), { state: "empty", remainingUsd: 0, usd: 0 });
+    expect(zerosubRoom(state, usage, prefs, NOW, null, both)!.get("claude")).toEqual([]);
+    const presets = new Map([
+      ["claude", { id: "claude", name: "Фабрика · Разработчик", providerId: "claude", modelId: "claude-opus-5-5", fallbackPresetIds: ["codex", "glm"] }],
+      ["codex", { id: "codex", name: "Фабрика · Разработчик (Codex)", providerId: "codex", modelId: "gpt-5.5", fallbackPresetIds: [] }],
+      ["glm", { id: "glm", name: "Фабрика · Разработчик (GLM)", providerId: "zai", quotaSourceId: "glm", modelId: "glm-5", fallbackPresetIds: [] }],
+    ]);
+    type Preset = Parameters<typeof choosePresetByQuota>[0];
+    // Codex out too: ZeroSub marks the account at its limit.
+    const roomOf = (codexOut: boolean) => (providerId: string, modelId: string | null) => {
+      const st = codexOut
+        ? { ...state, accounts: state.accounts.map((a) => (a.id === "codex-main" ? { ...a, limitedUntil: EVENING, limitKind: "window" } : a)) }
+        : state;
+      return zerosubRoom(st, usage, prefs, NOW, modelId, both)!.get(providerId);
+    };
+    const get = (id: string) => presets.get(id) as unknown as Preset | undefined;
+    const toCodex = choosePresetByQuota(get("claude")!, get, glm as never, NOW, roomOf(false));
+    expect(toCodex.preset.id).toBe("codex");
+    const toGlm = choosePresetByQuota(get("claude")!, get, glm as never, NOW, roomOf(true));
+    expect(toGlm.preset.id).toBe("glm");
+    expect(toGlm.skipped.map((p) => p.id)).toEqual(["claude", "codex"]);
+  });
+
+  it("reads the empty state through the delegate's room too (api-spend.json beside state.json)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "zerosub-empty-"));
+    try {
+      await mkdir(join(dir, "plugin-settings", "zerosub"), { recursive: true });
+      await mkdir(join(dir, "zerosub"));
+      await writeFile(join(dir, "zerosub", "state.json"), JSON.stringify(state));
+      await writeFile(join(dir, "zerosub", "usage.json"), JSON.stringify(usage));
+      await writeFile(join(dir, "zerosub", "api-spend.json"), JSON.stringify(withT(credit({}))));
+      await writeFile(join(dir, "plugin-settings", "zerosub", "preferences.json"), JSON.stringify(prefs));
+      const roomOf = await readZerosubRoomOf(NOW, join(dir, "zerosub"));
+      expect(roomOf!("claude", "claude-opus-5-5")!.map((a) => a.label)).toEqual(["mishonin.n api"]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("says in the line what is confirmed, from when, and what wasn't read", () => {
+    const line = (t: Record<string, unknown> | null, n?: Record<string, unknown>, limitT = false) => {
+      const st = limitT
+        ? { ...state, accounts: state.accounts.map((a) => (a.id === "claude-t-api" ? { ...a, limitedUntil: "2026-12-27T10:08:00.000Z", limitKind: "budget" } : a)) }
+        : state;
+      return quotaLine(buildQuotaSnapshot({ now: NOW, zerosub: { ...files, state: st, spend: withT(t, n) }, others: glm }), "UTC");
+    };
+    expect(line(credit({}), undefined, true)).toContain("mishonin.t api: кредита нет: $0 (Console 08:58), лимит до 10:08");
+    expect(line(credit({ source: "expected", state: "unknown", remainingUsd: null, spentUsd: null, usd: 100, since: "2026-12-27T04:00:00.000Z", nextGrantAt: "2026-12-27T04:00:00.000Z", readAt: "2026-12-26T20:00:00.000Z", consoleError: "not signed in to the Claude Console in that Chrome" })))
+      .toContain("mishonin.t api: кредит истёк 04:00, новый не подтверждён (Console 26.12 20:00, давно; не прочитан: not signed in to the Claude Console in that Chrome)");
+    expect(line(null, { readAt: "2026-12-27T05:00:00.000Z", consoleError: "Chrome's DevTools at http://127.0.0.1:9222 didn't answer" }))
+      .toContain("mishonin.n api: остаток кредита ≈$121.87 (Console 05:00, давно; не прочитан: Chrome's DevTools at http://127.0.0.1:9222 didn't answer)");
+  });
+
+  it("reads a spend file from before the state field: a balance is available, none unknown", () => {
+    const old = parseZerosubSpend({ accounts: { k: { label: "k", monthUsd: 1, credit: { usd: 5, since: "x", spentUsd: 1, remainingUsd: 4 } } } });
+    expect(old.get("k")!.credit).toMatchObject({ state: "available", source: "written", readAt: null, consoleError: null });
+  });
+
+  it("names an unconfirmed credit in the feed as unconfirmed", () => {
+    const room = zerosubRoom(state, usage, prefs, NOW, null, withT(credit({ source: "expected", state: "unknown", remainingUsd: null })))!;
+    expect(roomNames(room.get("claude")!)).toBe("«mishonin.n api» (платный API, остаток кредита ≈$121.87), «mishonin.t api» (платный API, кредит истёк, новый не подтверждён)");
   });
 });

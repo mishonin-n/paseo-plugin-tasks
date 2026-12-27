@@ -253,8 +253,21 @@ export interface ZerosubCredit {
   spentUsd: number | null;
   remainingUsd: number | null;
   ceilingUsd: number | null;
-  /** When the next credit comes (ZeroSub reads it from the Claude Console: this one's expiry); null when unknown. */
+  /** When the next credit is expected (ZeroSub reads this one's expiry from the Claude Console); null when unknown. */
   nextGrantAt: string | null;
+  /**
+   * Where the balance comes from: the Console, written by hand, or `expected` — the last credit expired
+   * and no source has shown the next yet (nothing counts as left). Files before the field: "written".
+   */
+  source: "console" | "written" | "expected";
+  /**
+   * available: there's a balance (an estimate spent to 0 included); empty: the Console confirmed none is
+   * left (the key is no place for a new agent); unknown: nothing confirms either.
+   */
+  state: "available" | "empty" | "unknown";
+  /** When the Console was last read, and why the last attempt failed. */
+  readAt: string | null;
+  consoleError: string | null;
 }
 
 /** One key account's spend as ZeroSub's fork writes it (api-spend.json). */
@@ -273,8 +286,15 @@ const creditSchema = z
     remainingUsd: z.number().nullable(),
     ceilingUsd: z.number().nullable().default(null),
     nextGrantAt: z.string().nullish(),
+    source: z.string().nullish(),
+    state: z.string().nullish(),
+    readAt: z.string().nullish(),
+    consoleError: z.string().nullish(),
   })
   .passthrough();
+
+const SOURCES = new Set(["console", "written", "expected"]);
+const STATES = new Set(["available", "empty", "unknown"]);
 
 const spendSchema = z
   .object({
@@ -299,8 +319,17 @@ export function parseZerosubSpend(spendJson: unknown): Map<string, ZerosubSpend>
   const out = new Map<string, ZerosubSpend>();
   if (!parsed.success) return out;
   for (const [id, entry] of Object.entries(parsed.data.accounts)) {
-    const credit = entry.credit
-      ? { usd: entry.credit.usd, since: entry.credit.since, spentUsd: entry.credit.spentUsd, remainingUsd: entry.credit.remainingUsd, ceilingUsd: entry.credit.ceilingUsd, nextGrantAt: entry.credit.nextGrantAt ?? null }
+    const c = entry.credit;
+    // A file from before `state`: a balance is available, none is unknown. An unknown value: unknown.
+    const state = c?.state == null ? (c?.remainingUsd != null ? "available" : "unknown") : STATES.has(c.state) ? c.state : "unknown";
+    const credit: ZerosubCredit | null = c
+      ? {
+          usd: c.usd, since: c.since, spentUsd: c.spentUsd, remainingUsd: c.remainingUsd, ceilingUsd: c.ceilingUsd, nextGrantAt: c.nextGrantAt ?? null,
+          source: (c.source && SOURCES.has(c.source) ? c.source : "written") as ZerosubCredit["source"],
+          state: state as ZerosubCredit["state"],
+          readAt: c.readAt ?? null,
+          consoleError: c.consoleError ?? null,
+        }
       : null;
     out.set(id, { label: entry.label, monthUsd: entry.monthUsd, credit, countedAt: entry.countedAt ?? null });
   }
@@ -371,7 +400,7 @@ export function zerosubRoom(stateJson: unknown, usageJson: unknown, prefsJson: u
   const spend = parseZerosubSpend(spendJson);
   const room = new Map<string, ZerosubRoomAccount[]>();
   for (const family of new Set(state.accounts.map((a) => a.family))) {
-    const chosen = newAgentAccounts(state, family, readings, prefs, now, model);
+    const chosen = newAgentAccounts(state, family, readings, prefs, now, model, spend);
     room.set(
       family,
       chosen.map((a) => {
@@ -383,9 +412,12 @@ export function zerosubRoom(stateJson: unknown, usageJson: unknown, prefsJson: u
   return room;
 }
 
-function newAgentAccounts(state: State, family: string, readings: Record<string, Reading>, prefs: ReturnType<typeof readPrefs>, now: number, model: string | null): Account[] {
+function newAgentAccounts(state: State, family: string, readings: Record<string, Reading>, prefs: ReturnType<typeof readPrefs>, now: number, model: string | null, spend: Map<string, ZerosubSpend> = new Map()): Account[] {
   const accounts = state.accounts.filter((a) => a.family === family);
-  const usable = (a: Account) => isUsable(a, now, model, readings[a.id]);
+  // PLG-81: a key the Console confirmed empty is no place for an agent, even before ZeroSub's own mark
+  // reaches state.json (ZeroSub sets it aside on the same reading). An estimate spent to 0 still is.
+  const emptyKey = (a: Account) => spend.get(a.id)?.credit?.state === "empty";
+  const usable = (a: Account) => isUsable(a, now, model, readings[a.id]) && !emptyKey(a);
   const standIn = (a: Account) => isPaidStandIn(a, prefs.paidApiFallback);
   // routing.ts mostAvailable's candidates (the ranking aside).
   const candidates = (exclude?: string): Account[] => {
@@ -489,9 +521,15 @@ export type ZerosubRoomOf = (providerId: string, modelId: string | null) => Zero
 
 /** zerosubRoom per model from one reading of ZeroSub's files, for the delegate's quota fallback; null without ZeroSub. */
 export async function readZerosubRoomOf(now: number, dir = zerosubDir()): Promise<ZerosubRoomOf | null> {
-  const [state, usage, prefs] = await Promise.all([readJson(join(dir, STATE_FILE)), readJson(join(dir, USAGE_FILE)), readJson(prefsPath(dir))]);
+  const [state, usage, prefs, spend] = await Promise.all([
+    readJson(join(dir, STATE_FILE)),
+    readJson(join(dir, USAGE_FILE)),
+    readJson(prefsPath(dir)),
+    readJson(join(dir, SPEND_FILE)),
+  ]);
   if (state === null || zerosubRoom(state, usage, prefs, now) === null) return null;
-  return (providerId, modelId) => zerosubRoom(state, usage, prefs, now, modelId)!.get(providerId);
+  // PLG-81: with the fork's api-spend.json, a key the Console shows empty is no room (a preset falls back).
+  return (providerId, modelId) => zerosubRoom(state, usage, prefs, now, modelId, spend)!.get(providerId);
 }
 
 // ZeroSub's accounts replace Paseo's entries for the providers it manages.
