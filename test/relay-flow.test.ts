@@ -184,7 +184,7 @@ describe("relay flow", () => {
   const agentSays = async (agentId: string, taskId: string, body: string) => {
     await domain.createComment({ taskId, body, notify: false, kind: "agent", authorName: `agent (${agentId})`, threadId: agentId });
   };
-  const turnEnds = async (agentId: string, text: string | null = null, kind: "completed" | "failed" = "completed", error = "quota") => {
+  const turnEnds = async (agentId: string, text: string | null = null, kind: "completed" | "failed" = "completed", error = "process exited with code 1") => {
     const agent = fake.agents.get(agentId)!;
     agent.status = "idle";
     await server.fire("agent.turn_ended", {
@@ -356,7 +356,7 @@ describe("relay flow", () => {
     await relay!.reconcileNow(); // closes the run: Todo + retry record
     await relay!.reconcileNow(); // the queue retries it
     expect(fake.created).toHaveLength(2);
-    expect(fake.created[1]!.prompt).toContain("Это повтор: прошлая попытка упала с ошибкой «quota»");
+    expect(fake.created[1]!.prompt).toContain("Это повтор: прошлая попытка упала с ошибкой «process exited with code 1»");
     // One workspace per card: the retry starts where the first attempt worked.
     expect(fake.created[1]!.workspaceId).toBe(executor.workspaceId);
     expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");

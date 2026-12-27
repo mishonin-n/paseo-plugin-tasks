@@ -5,7 +5,7 @@
 // replaces only this function with role → provider by quota.
 import type { ChainConfig } from "./config";
 import type { PresetView } from "./model";
-import { providerKey, type ProviderLimit } from "./provider-limit";
+import { providerKey, roomNames, type AccountRoom, type ProviderLimit } from "./provider-limit";
 import { clock } from "./time";
 
 export type LaunchRole = "executor" | "reviewer" | "handoff" | "product" | "director";
@@ -31,6 +31,9 @@ export interface PresetChoice {
   why: string;
   // The provider is tried again after its limit window (PLG-36): one probe per pass.
   probe?: string;
+  // Not launched: the provider is out and the role has no preset of another one (PLG-80). The
+  // launch waits for the window, the probe or a free ZeroSub account; the text says why.
+  hold?: string;
 }
 
 export interface ChooseContext {
@@ -38,6 +41,8 @@ export interface ChooseContext {
   presets: readonly PresetView[];
   // Providers that refused with "usage limit" lately (PLG-36, provider-limit.ts).
   limits?: ReadonlyMap<string, ProviderLimit>;
+  // ZeroSub's free accounts per provider (PLG-80): names the paid API account a launch will run on.
+  room?: AccountRoom;
   timeZone?: string;
 }
 
@@ -45,8 +50,17 @@ export type PresetMiss = "no-project" | "no-reviewer" | "no-product" | "no-direc
 
 export function choosePreset(request: PresetRequest, ctx: ChooseContext): PresetChoice | PresetMiss {
   const choice = chooseByConfig(request, ctx);
-  if (typeof choice === "string" || !ctx.limits || ctx.limits.size === 0) return choice;
-  return avoidLimited(choice, request, ctx);
+  if (typeof choice === "string") return choice;
+  const avoided = !ctx.limits || ctx.limits.size === 0 ? choice : avoidLimited(choice, request, ctx);
+  return avoided.hold ? avoided : onPaidApi(avoided, ctx);
+}
+
+// Every subscription of the provider is out and ZeroSub starts the agent on a paid API account
+// (paidApiFallback): the launch says so in the feed (PLG-80).
+function onPaidApi(choice: PresetChoice, ctx: ChooseContext): PresetChoice {
+  const free = choice.providerId ? ctx.room?.get(providerOf(choice.providerId)) : undefined;
+  if (!free || free.length === 0 || free.some((a) => !a.paid)) return choice;
+  return { ...choice, why: `${choice.why}; подписки ${providerOf(choice.providerId!)} в лимите — ZeroSub запустит на ${roomNames(free)}` };
 }
 
 // The preset by relay.json alone, before the memory of provider refusals.
@@ -116,14 +130,19 @@ function avoidLimited(choice: PresetChoice, request: PresetRequest, ctx: ChooseC
   if (!limit) return choice;
   const at = (ms: number) => clock(ms, ctx.timeZone ?? "UTC");
   if (limit.state === "probe") {
-    return { ...choice, probe: limit.provider, why: `${choice.why}; проба ${limit.provider} после лимита провайдера (отказ в ${at(limit.refusedAt)})` };
+    const zerosub = limit.why.startsWith("в ZeroSub") ? `: ${limit.why}` : "";
+    return { ...choice, probe: limit.provider, why: `${choice.why}; проба ${limit.provider} после лимита провайдера (отказ в ${at(limit.refusedAt)})${zerosub}` };
   }
-  const reason = `у ${limit.provider} лимит провайдера (отказ в ${at(limit.refusedAt)}), ${limit.why === "проба идёт" ? "идёт проба" : `снова пробую после ${at(limit.until)}`}`;
+  const reason = limit.zerosub
+    ? `у ${limit.provider} в ZeroSub нет свободного аккаунта, жду его`
+    : `у ${limit.provider} лимит провайдера (отказ в ${at(limit.refusedAt)}), ${limit.why === "проба идёт" ? "идёт проба" : `снова пробую после ${at(limit.until)}`}`;
   const pool = candidates(request, ctx).filter((name) => name !== choice.presetName && byName(name) && limitOf(name)?.state !== "out");
   // A reviewer still prefers a provider other than the executor's.
   const avoid = request.role === "reviewer" && request.avoidProvider ? providerOf(request.avoidProvider) : null;
   const other = pool.find((name) => !avoid || providerOf(byName(name)!.providerId) !== avoid) ?? pool[0];
-  if (!other) return { ...choice, why: `${choice.why}; ${reason}, другой заготовки нет` };
+  // No preset of another provider: launching would only be refused again, and a refusal is no
+  // failure of the task (PLG-80), so nothing else would stop a stream of launches. Wait instead.
+  if (!other) return { ...choice, why: `${choice.why}; ${reason}, другой заготовки нет`, hold: `${reason}, другой заготовки нет` };
   const next = limitOf(other);
   return {
     presetName: other,

@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 import { parseRelayConfig, stripJsonComments, type ChainConfig, type RelayConfig } from "../server/relay/config";
 import { choosePreset } from "../server/relay/choose";
-import { buildQueue, decide, pickReviewPreset, type DeferredItem } from "../server/relay/decide";
+import { buildQueue, decide, executorDayLimit, pickReviewPreset, type DeferredItem } from "../server/relay/decide";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "../server/relay/model";
 import { handoffInstructions, handoffWakeText, isOwnerYes, ownerAnswerFor, ownerReplyText, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "../server/relay/prompts";
 import type { RelayRun, ResumeRow } from "../server/relay/state";
@@ -232,18 +232,18 @@ describe("relay: executor runs", () => {
     expect(of(actions, "launchExecutor")).toHaveLength(0);
   });
 
-  const retryResume = (note = "quota exceeded"): ResumeRow => ({ taskId: "t-PLG-5", reason: "retry", workspaceId: "w-1", reportCommentId: null, note, createdAt: iso(MIN) });
+  const retryResume = (note = "process exited with code 1"): ResumeRow => ({ taskId: "t-PLG-5", reason: "retry", workspaceId: "w-1", reportCommentId: null, note, createdAt: iso(MIN) });
 
   it("4: a failed turn → back to Todo with a retry record; the queue retries once on the fallback; a second failure → Todo, tomorrow, digest", () => {
-    const r = run({ role: "executor", taskId: "t-PLG-5", lastTurn: "failed", lastError: "quota exceeded" });
+    const r = run({ role: "executor", taskId: "t-PLG-5", lastTurn: "failed", lastError: "process exited with code 1" });
     const t = task("PLG-5", { status: "in_progress" });
     const first = decide(snap({ tasks: [t], openRuns: [r] }));
     expect(of(first, "closeRun")[0]!.outcome).toBe("failed");
     expect(of(first, "setStatus")[0]).toMatchObject({ taskId: t.id, status: "todo" });
-    expect(of(first, "putResume")[0]!.resume).toMatchObject({ reason: "retry", workspaceId: r.workspaceId, note: "quota exceeded" });
+    expect(of(first, "putResume")[0]!.resume).toMatchObject({ reason: "retry", workspaceId: r.workspaceId, note: "process exited with code 1" });
     expect(of(first, "launchExecutor")).toHaveLength(0); // never inline: limits apply
     const retry = decide(snap({ tasks: [task("PLG-5")], resumes: [retryResume()] }));
-    expect(of(retry, "launchExecutor")[0]).toMatchObject({ taskId: t.id, presetName: "Dev B", attempt: 2, reason: "retry", retryError: "quota exceeded" });
+    expect(of(retry, "launchExecutor")[0]).toMatchObject({ taskId: t.id, presetName: "Dev B", attempt: 2, reason: "retry", retryError: "process exited with code 1" });
     const second = decide(snap({ tasks: [t], openRuns: [{ ...r, attempt: 2 }] }));
     expect(of(second, "launchExecutor")).toHaveLength(0);
     expect(of(second, "setStatus")[0]).toMatchObject({ status: "todo" });
@@ -1503,11 +1503,16 @@ describe("relay: the daily limit of a task is said, refusals are not counted (PL
     expect(buildQueue(snap({ tasks: [t], runsToday: real, taskRuns: new Map([[t.id, real]]) }))).toHaveLength(0);
   });
 
-  it("two refused executor runs are still two failures: again tomorrow, with the reason", () => {
+  it("two refused executor runs are no failures of the task (PLG-80): it runs today; two real failures still wait for tomorrow", () => {
     const t = task("PLG-5");
-    const runs = [1, 2].map((i) => run({ role: "executor", taskId: t.id, startedAt: iso(i * 30 * MIN), endedAt: iso(i * 30 * MIN), outcome: "failed", lastError: LIMIT }));
-    const events = of(decide(snap({ tasks: [t], runsToday: runs })), "journal").filter((j) => j.onceKey?.startsWith("day-limit:"));
-    expect(events.map((j) => j.text)).toEqual(["PLG-5: запуск исполнителя отложен до завтра — два запуска исполнителя сегодня не удались."]);
+    const runs = [1, 2].map((i) => run({ role: "executor", taskId: t.id, startedAt: iso(i * 60 * MIN), endedAt: iso(i * 60 * MIN), outcome: "failed", lastError: LIMIT }));
+    const s = snap({ tasks: [t], runsToday: runs });
+    expect(executorDayLimit(s, t.id)).toBeNull();
+    const actions = decide(s);
+    expect(of(actions, "journal").filter((j) => j.onceKey?.startsWith("day-limit:"))).toEqual([]);
+    expect(of(actions, "launchExecutor").map((a) => a.taskId)).toEqual([t.id]);
+    const real = runs.map((r) => ({ ...r, lastError: "process exited with code 1", detail: "process exited with code 1" }));
+    expect(executorDayLimit(snap({ tasks: [t], runsToday: real }), t.id)).toBe("два запуска исполнителя сегодня не удались");
   });
 
   it("only tasks held by the daily limit in the queue → the sleep line names them", () => {
@@ -1520,5 +1525,122 @@ describe("relay: the daily limit of a task is said, refusals are not counted (PL
     expect(sleep).toEqual(["Сон: работы нет до завтра — PLG-2, PLG-28 ждут дневного лимита."]);
     // Without such tasks the line is as before.
     expect(of(decide(snap({ tasks: [] })), "journal").filter((j) => j.event === "sleep").map((j) => j.text)).toEqual(["Сон: работы нет."]);
+  });
+});
+
+describe("relay: a weekly limit is a provider's limit, not the task's failure (PLG-80, the night of 27.12)", () => {
+  // Real texts from relay_runs of 27.12 and the Claude Code / Codex notices ZeroSub reads.
+  const WEEKLY = "You've hit your weekly limit · resets Dec 28, 8am (Asia/Almaty)";
+  const SPEND = "You've hit your monthly spend limit · raise it at clau.de/usage-credits · your weekly limit resets 12am (Asia/Almaty)";
+  const CODEX = "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 11:20 AM.";
+  const API = [{ label: "mishonin.n api", paid: true }];
+  const refusedExec = (key: string, ago: number, error = WEEKLY) =>
+    run({ role: "executor", taskId: `t-${key}`, provider: "claude", startedAt: iso(ago + 5000), endedAt: iso(ago), lastTurn: "failed", lastTurnAt: iso(ago), outcome: "failed", detail: error, lastError: error });
+  const history = (...runs: RelayRun[]) => {
+    const map = new Map<string, RelayRun[]>();
+    for (const r of runs) map.set(r.taskId, [...(map.get(r.taskId) ?? []), r]);
+    return map;
+  };
+  // The project's only executor preset is Claude, as «Фабрика · Разработчик» (no fallback).
+  const claudeOnly = () =>
+    config({ executors: { PLG: { preset: "Solo", reviewPresets: ["Review Codex", "Review Claude"] } } }, { maxAgents: 6 });
+  const soloPresets = (s: ChainSnapshot) => [...s.presets, { id: "p-solo", name: "Solo", providerId: "claude", fallbackPresetIds: [], environmentKind: "new-worktree" as const }];
+  const snapSolo = (patch: Partial<ChainSnapshot> & { tasks?: TaskView[] }) => {
+    const s = snap({ cfg: claudeOnly(), ...patch });
+    return { ...s, presets: soloPresets(s) };
+  };
+
+  it("knows the weekly, 5-hour, session, spend and model limits of Claude Code and Codex's limit", async () => {
+    const { isProviderLimitError } = await import("../server/relay/provider-limit");
+    for (const text of [
+      WEEKLY,
+      SPEND,
+      CODEX,
+      "You've hit your 5-hour limit · resets 3pm",
+      "You've hit your session limit · resets 3pm",
+      "You've hit your Fable limit",
+      "You've reached your Fable 5.2 limit",
+      "Claude AI usage limit reached|1767000000",
+      "weekly limit reached",
+    ]) {
+      expect(isProviderLimitError(text), text).toBe(true);
+    }
+    for (const text of ["ошибка хода", "process exited with code 1", "Working directory does not exist", "Request was aborted"]) {
+      expect(isProviderLimitError(text), text).toBe(false);
+    }
+  });
+
+  it("a refused second attempt is not «two attempts failed»: back to Todo with its workspace, no digest", () => {
+    const t = task("PLG-68", { status: "in_progress" });
+    const open = run({ role: "executor", taskId: t.id, attempt: 2, lastTurn: "failed", lastTurnAt: iso(2000), lastError: WEEKLY });
+    const actions = decide(snap({ tasks: [t], openRuns: [open] }));
+    expect(of(actions, "closeRun")[0]).toMatchObject({ runId: open.id, outcome: "failed" });
+    expect(of(actions, "setStatus")[0]).toMatchObject({ taskId: t.id, status: "todo" });
+    expect(of(actions, "putResume")[0]!.resume).toMatchObject({ reason: "retry", workspaceId: open.workspaceId });
+    expect(of(actions, "journal").some((j) => j.onceKey?.startsWith("two-failures:"))).toBe(false);
+    expect(of(actions, "notify")).toHaveLength(0);
+    // The feed says the provider's limit once, as an error (nobody has room).
+    expect(of(actions, "journal").filter((j) => j.event === "error").map((j) => j.text)).toEqual([
+      expect.stringMatching(/^Провайдер claude: лимит провайдера \(You've hit your weekly limit/),
+    ]);
+  });
+
+  it("the provider out and no preset of another one → the launch waits, said once; after the window one probe", () => {
+    const t = task("PLG-6");
+    const s = snapSolo({ tasks: [t], taskRuns: history(refusedExec("PLG-5", 5 * MIN)) });
+    const actions = decide(s);
+    expect(of(actions, "launchExecutor")).toHaveLength(0);
+    const hold = of(actions, "journal").filter((j) => j.onceKey?.startsWith("provider-hold:"));
+    expect(hold.map((j) => [j.text, j.event])).toEqual([
+      ["PLG-6 (исполнитель): ждёт — «Solo»: у claude лимит провайдера (отказ в 09:55), снова пробую после 10:25, другой заготовки нет.", "pause"],
+    ]);
+    // The window is over: one probe.
+    const later = decide(snapSolo({ tasks: [t], taskRuns: history(refusedExec("PLG-5", 31 * MIN)) }));
+    expect(of(later, "launchExecutor")[0]).toMatchObject({ taskId: t.id, presetName: "Solo", why: expect.stringContaining("проба claude после лимита провайдера") });
+  });
+
+  it("ZeroSub has a free Claude API key → the next launch tries Claude at once and says the account; three refusals in the window and it waits", () => {
+    const t = task("PLG-6");
+    const actions = decide(snapSolo({ tasks: [t], taskRuns: history(refusedExec("PLG-5", 5 * MIN)), accountRoom: new Map([["claude", API]]) }));
+    expect(of(actions, "launchExecutor")[0]).toMatchObject({
+      taskId: t.id,
+      presetName: "Solo",
+      why: expect.stringContaining("проба claude после лимита провайдера (отказ в 09:55): в ZeroSub свободен «mishonin.n api» (платный API)"),
+    });
+    // The refusal seen in a pass while ZeroSub has room is a note, not an error.
+    const open = run({ role: "executor", taskId: "t-PLG-7", lastTurn: "failed", lastTurnAt: iso(2000), lastError: WEEKLY });
+    const seen = decide(snapSolo({ tasks: [task("PLG-7", { status: "in_progress" })], openRuns: [open], accountRoom: new Map([["claude", API]]) }));
+    expect(of(seen, "journal").filter((j) => j.onceKey?.startsWith("provider-limit:")).map((j) => [j.event, j.text])).toEqual([
+      ["note", expect.stringContaining("В ZeroSub свободен «mishonin.n api» (платный API) — следующий запуск сразу на claude.")],
+    ]);
+    // Three refusals inside the window: ZeroSub's reading is not trusted any more, the window holds.
+    const three = history(refusedExec("PLG-5", 9 * MIN), refusedExec("PLG-8", 7 * MIN), refusedExec("PLG-9", 5 * MIN));
+    expect(of(decide(snapSolo({ tasks: [t], taskRuns: three, accountRoom: new Map([["claude", API]]) })), "launchExecutor")).toHaveLength(0);
+  });
+
+  it("ZeroSub: every Claude account out → Claude is skipped before any refusal; only paid API keys → the launch names them", () => {
+    const t = task("PLG-6");
+    // paidApiFallback off, both subscriptions out: straight to the Codex preset.
+    const none = decide(snap({ tasks: [t], accountRoom: new Map([["claude", []], ["codex", [{ label: "mishonin.n", paid: false }]]]) }));
+    expect(of(none, "launchExecutor")[0]).toMatchObject({ presetName: "Dev B", why: "«Dev» пропущена: у claude в ZeroSub нет свободного аккаунта, жду его" });
+    // Only Claude presets: it waits instead of launching into the limit.
+    const solo = decide(snapSolo({ tasks: [t], accountRoom: new Map([["claude", []]]) }));
+    expect(of(solo, "launchExecutor")).toHaveLength(0);
+    // paidApiFallback on: Claude as usual, the feed says it runs on the API key.
+    const paid = decide(snap({ tasks: [t], accountRoom: new Map([["claude", API]]) }));
+    expect(of(paid, "launchExecutor")[0]).toMatchObject({ presetName: "Dev", why: "заготовка проекта PLG; подписки claude в лимите — ZeroSub запустит на «mishonin.n api» (платный API)" });
+    // A subscription with room: nothing said.
+    const sub = decide(snap({ tasks: [t], accountRoom: new Map([["claude", [{ label: "mishonin.t", paid: false }]]]) }));
+    expect(of(sub, "launchExecutor")[0]).toMatchObject({ presetName: "Dev", why: "заготовка проекта PLG" });
+  });
+
+  it("refused checks are not «the check failed twice»", () => {
+    const sys = (body: string, createdAt: string) => comment({ kind: "system", authorName: "agent", body, createdAt });
+    const t = task("PLG-28", { status: "in_review", comments: [sys("Status changed to In Review by agent (a-x)", iso(60 * MIN))] });
+    const refused = [40, 20].map((ago) => run({ role: "reviewer", taskId: t.id, startedAt: iso(ago * MIN), endedAt: iso(ago * MIN), outcome: "failed", lastError: CODEX, detail: CODEX }));
+    const actions = decide(snap({ tasks: [t], taskRuns: history(...refused), runsToday: refused }));
+    expect(of(actions, "journal").some((j) => j.onceKey?.startsWith("review-twice:"))).toBe(false);
+    // Codex is out for its limit: the check goes to Claude.
+    expect(of(actions, "launchReviewer")).toEqual([expect.objectContaining({ taskId: t.id, presetName: "Review Claude" })]);
   });
 });

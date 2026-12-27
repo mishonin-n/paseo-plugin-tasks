@@ -3,6 +3,7 @@ import { statSync } from "node:fs";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { TasksApiStore } from "../domain";
 import type { Project, Task } from "../types";
+import { readZerosubRoom, type ZerosubRoomAccount } from "../zerosub-usage";
 import { labelName, type ChainConfig, type RelayConfig } from "./config";
 import type { ChainSnapshot, LiveAgent, PresetView, TaskView } from "./model";
 import type { RelayRun, RelayState } from "./state";
@@ -166,6 +167,8 @@ export interface SnapshotInput {
   now: number;
   // Current tip of what the reviewer must not change (executor's branch, §14.1).
   gitHead: (run: RelayRun) => Promise<string | null>;
+  // ZeroSub's free accounts per provider (PLG-80); reads ZeroSub's files unless given.
+  accountRoom?: (now: number) => Promise<Map<string, ZerosubRoomAccount[]> | null>;
 }
 
 export async function buildSnapshot(input: SnapshotInput): Promise<ChainSnapshot> {
@@ -250,5 +253,6 @@ export async function buildSnapshot(input: SnapshotInput): Promise<ChainSnapshot
     presets: presetViews(store),
     reviewHeads,
     dryRun: chain.mode === "dry-run",
+    accountRoom: await (input.accountRoom ?? readZerosubRoom)(now).catch(() => null),
   };
 }

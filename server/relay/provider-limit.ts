@@ -3,6 +3,7 @@
 // another provider; after it one probe; a run that worked clears the memory. Derived from the
 // runs in SQLite on every pass, so it survives a restart; the time in the refusal text is not
 // trusted (Codex said «try again at 6:10 AM» and worked 45 minutes later).
+import type { ZerosubRoomAccount } from "../zerosub-usage";
 import type { RelayRun } from "./state";
 
 export const PROVIDER_LIMIT_MINUTES = 30;
@@ -11,10 +12,20 @@ const PROBE_GRACE_MS = 2 * 60_000;
 const MINUTE = 60_000;
 // An older refusal is forgotten: the provider is chosen as usual, without a probe.
 const FORGET_MS = 6 * 60 * MINUTE;
+// While ZeroSub still has an account the provider can start on (another subscription, or a paid API
+// account with paidApiFallback), a refusal does not close the provider for the window: ZeroSub has
+// marked the refused account and the next agent goes elsewhere. So many refusals inside one window
+// and the window holds as usual (PLG-80), so a wrong reading cannot start a stream of launches.
+export const EARLY_PROBES = 3;
 
+// Real texts (relay_runs, ZeroSub's README): Claude Code «You've hit your weekly limit · resets Dec 28,
+// 8am», «You've hit your 5-hour limit · resets 3pm» («session limit» before 2.1.312), «You've hit your
+// monthly spend limit · raise it at …», «You've reached your Fable 5.2 limit», «Claude AI usage limit
+// reached|…»; Codex «You’ve hit your usage limit. Upgrade to Pro …» (PLG-80: «weekly» was missed).
 const LIMIT_PATTERNS = [
   /usage limit/i,
-  /hit your (?:usage )?limit/i,
+  /(?:hit|reached) your (?:[\w.\- ]{1,40} )?limit/i,
+  /\b(?:weekly|5-hour|five-hour|session|monthly spend|spend) limit\b/i,
   /limit (?:reached|exceeded)/i,
   /rate[ _-]?limit/i,
   /quota/i,
@@ -37,6 +48,8 @@ export interface ProviderLimit {
   state: "out" | "probe";
   until: number;
   why: string;
+  // Out because ZeroSub has no free account of the provider, not (only) by a refusal (PLG-80).
+  zerosub?: boolean;
 }
 
 const failedAt = (run: RelayRun): number => Date.parse(run.endedAt ?? run.lastTurnAt ?? run.startedAt);
@@ -47,8 +60,15 @@ export function isLimitRefusal(run: RelayRun): boolean {
   return run.lastTurn === "failed" && isProviderLimitError(run.lastError);
 }
 
+/** ZeroSub's free accounts per provider (zerosubRoom); null or absent: unknown, the relay's memory alone. */
+export type AccountRoom = ReadonlyMap<string, readonly ZerosubRoomAccount[]> | null | undefined;
+
+export const roomNames = (accounts: readonly ZerosubRoomAccount[]) =>
+  accounts.map((a) => `«${a.label}»${a.paid ? " (платный API)" : ""}`).join(", ");
+
 // Providers whose last refusal was not followed by a working run, from the relay's own runs.
-export function providerLimits(runs: readonly RelayRun[], now: number, minutes = PROVIDER_LIMIT_MINUTES): Map<string, ProviderLimit> {
+// With `room`, a provider ZeroSub still has a free account for gets a probe at once (EARLY_PROBES).
+export function providerLimits(runs: readonly RelayRun[], now: number, minutes = PROVIDER_LIMIT_MINUTES, room?: AccountRoom): Map<string, ProviderLimit> {
   const out = new Map<string, ProviderLimit>();
   const byProvider = new Map<string, RelayRun[]>();
   for (const run of runs) {
@@ -68,11 +88,22 @@ export function providerLimits(runs: readonly RelayRun[], now: number, minutes =
     if (after.some(worked)) continue;
     const until = refusedAt + minutes * MINUTE;
     const probing = after.some((r) => r.endedAt === null);
-    if (now < until || probing) {
+    const free = room?.get(provider) ?? [];
+    const inWindow = refusals.filter((r) => now - failedAt(r) <= minutes * MINUTE).length;
+    if (!probing && now < until && free.length > 0 && inWindow < EARLY_PROBES) {
+      out.set(provider, { provider, refusedAt, runId: last.id, state: "probe", until, why: `в ZeroSub свободен ${roomNames(free)}` });
+    } else if (now < until || probing) {
       out.set(provider, { provider, refusedAt, runId: last.id, state: "out", until, why: probing ? "проба идёт" : "окно" });
     } else {
       out.set(provider, { provider, refusedAt, runId: last.id, state: "probe", until, why: "окно прошло" });
     }
+  }
+  // ZeroSub knows every account of the provider is at its limit, signed out or disabled: a launch
+  // would only be refused. Out until ZeroSub has an account again, no probe meanwhile.
+  for (const [provider, free] of room ?? []) {
+    if (free.length > 0) continue;
+    const known = out.get(provider);
+    out.set(provider, { provider, refusedAt: known?.refusedAt ?? now, runId: known?.runId ?? "", state: "out", until: known?.until ?? now, why: "в ZeroSub нет свободного аккаунта", zerosub: true });
   }
   return out;
 }
