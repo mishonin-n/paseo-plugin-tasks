@@ -6,6 +6,7 @@ import type { TasksApiStore, TasksDomain } from "../domain";
 import { join } from "node:path";
 import { copyHeads, createReviewCopy, findReviewTargets, removeReviewCopy, type ReviewCopy } from "../fork/review-copy";
 import { productRunReason } from "./ladder";
+import { reviewSource } from "./review-source";
 import { putNotice } from "./outbox";
 import { loadLiveAgents } from "./snapshot";
 import { describeWorkspace } from "../fork/workspace";
@@ -361,16 +362,23 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       const preset = presetByName(action.presetName);
       if (!current) return;
       if (!preset) throw new Error(`заготовка «${action.presetName}» не найдена`);
-      const ws = action.executorWorkspaceId ? await workspaceDirectory(paseo, action.executorWorkspaceId) : null;
-      const headAt = ws?.directory ? await executorHeadRef(ws.directory) : null;
+      // The executor's folder, or the repository of its removed worktree (PLG-68).
+      const place = await reviewSource(paseo, store, current.id, action.executorWorkspaceId ?? null);
+      const headAt = place.dir ? await executorHeadRef(place.dir) : null;
       const run = state.insertRun({ chainId: chain.id, role: "reviewer", taskId: current.id, presetName: preset.name, provider: preset.providerId, attempt: action.attempt, headBefore: headAt?.head ?? null, headRef: headAt?.ref ?? null });
       // The reviewer gets its own temporary copy of the executor's work (§14.1), cut at the
       // repositories and commits the executor named in its reports (PLG-28).
       let copy: ReviewCopy | null = null;
-      const source = ws?.directory ?? null;
+      const source = place.dir;
+      if (place.gone) {
+        const where = place.gone === "?" ? "рабочего места исполнителя больше нет" : `рабочей копии исполнителя ${place.gone} больше нет`;
+        journal(`${current.key}: ${where} — ${source ? `копия для проверяющего из репозитория проекта ${source}` : "копию сделать не из чего"}.`, `place-gone:${run.id}`, { type: "note", taskId: current.id });
+      }
       if (source) {
         try {
-          const targets = await findReviewTargets(source, executorReports(store, state, current.id, action.reportCommentId));
+          // A removed worktree's branch helps when the report names no commit; a commit in the report wins.
+          const report = executorReports(store, state, current.id, action.reportCommentId) + (place.gone && place.branch ? `\nветка ${place.branch}` : "");
+          const targets = await findReviewTargets(source, report);
           copy = await createReviewCopy(join(store.dataDir, "review-copies"), source, `${current.key.toLowerCase()}-${run.id.slice(0, 8)}`, targets);
         } catch (error) {
           journal(`${current.key}: копию для проверяющего сделать не удалось (${(error as Error).message}), он смотрит рабочее место исполнителя.`, `copy-failed:${run.id}`, { type: "error", taskId: current.id });
@@ -391,7 +399,8 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         round: action.round,
         maxRounds: chain.limits.maxReworks + 1,
         reportCommentId: action.reportCommentId,
-        workspaceDirectory: source,
+        workspaceDirectory: place.gone ? null : source,
+        executorPlaceGone: place.gone,
         copyDirectory: copyPath,
         copyHead: copyPath ? copy!.head : null,
         copyRepos: copyPath ? copy!.repos ?? null : null,

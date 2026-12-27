@@ -859,7 +859,7 @@ export function decide(s: ChainSnapshot): Action[] {
     const attempt = item.kind === "reviewer" ? failed.length + 1 : retry ? 2 : 1;
     const choice = choosePreset(
       item.kind === "reviewer"
-        ? { role: "reviewer", prefix: item.task.prefix, attempt, previous: failed.at(-1)?.presetName ?? null, avoidProvider: executorProviderFor(item.task) }
+        ? { role: "reviewer", prefix: item.task.prefix, attempt, previous: failed.at(-1)?.presetName ?? null, previousError: failed.at(-1)?.detail ?? null, avoidProvider: executorProviderFor(item.task) }
         : { role: "executor", prefix: item.task.prefix, attempt },
       chooseCtx,
     );

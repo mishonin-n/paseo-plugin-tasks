@@ -20,6 +20,8 @@ export interface PresetRequest {
   previous?: string | null;
   // Reviewer: the executor's provider, checked by another one when possible.
   avoidProvider?: string | null;
+  // Why the run being retried failed (its detail): a missing folder keeps the preset (PLG-68).
+  previousError?: string | null;
 }
 
 export interface PresetChoice {
@@ -74,16 +76,27 @@ function chooseByConfig(request: PresetRequest, ctx: ChooseContext): PresetChoic
     return request.attempt > 1 ? retry(cfg.preset, cfg.fallbackPreset) : pick(cfg.preset, `заготовка проекта ${request.prefix}`);
   }
   if (cfg.reviewPresets.length === 0) return "no-reviewer";
+  const name = pickReviewPreset(cfg.reviewPresets, request.avoidProvider ?? null, byName);
   if (request.attempt > 1) {
+    // The folder was not there: not the provider's fault, the check stays with the preset chosen for it.
+    if (isPlaceError(request.previousError) && request.previous && cfg.reviewPresets.includes(request.previous)) {
+      return pick(request.previous, "повтор проверки: не было рабочего места, не сбой провайдера — та же заготовка");
+    }
     const next = nextReviewPreset(cfg.reviewPresets, request.previous ?? null)!;
     return pick(next, "повтор проверки: следующая заготовка из списка");
   }
-  const name = pickReviewPreset(cfg.reviewPresets, request.avoidProvider ?? null, byName);
   const other = request.avoidProvider && byName(name)?.providerId.toLowerCase() !== providerOf(request.avoidProvider);
   return pick(name, other ? `другой провайдер, чем у исполнителя (${request.avoidProvider})` : "первая из списка проверяющих");
 }
 
 const providerOf = providerKey;
+
+// A launch that failed because the folder is not there (a worktree removed after the report):
+// not the provider's fault, so a retry keeps the preset the relay chose (PLG-68). A missing
+// provider binary (spawn … ENOENT) is not this.
+export function isPlaceError(detail: string | null | undefined): boolean {
+  return Boolean(detail) && /Working directory does not exist|is not a directory/i.test(detail!);
+}
 
 // A provider that refused with "usage limit" is not tried on the next task (PLG-36): inside its
 // window the launch goes to the first other preset of the role whose provider is not out.
