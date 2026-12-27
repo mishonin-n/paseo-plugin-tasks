@@ -5,7 +5,9 @@ import { resolveBoard } from "../relay/board";
 import { choosePreset } from "../relay/choose";
 import { readRelayConfig } from "../relay/config";
 import { relayStatus, setRelayPaused } from "../relay/control";
+import { buildQuotaSnapshot, quotaLine, quotaText, readQuotaFile, zerosubInstall } from "../relay/quota";
 import { createRelayState, type EventType, type RelayEvent } from "../relay/state";
+import { readZerosubFiles } from "../zerosub-usage";
 import type { RelayStatus } from "../../shared/relay-contract";
 
 export const RELAY_HELP = `paseo-tasks relay status [--json]   state of the relay: работает / пауза / спит / нет квоты, agents at work
@@ -15,6 +17,9 @@ paseo-tasks relay event --type duty|improve|note --text "…" [--task KEY] [--js
                                     add a row to the event feed (relay_events) — the factory engineer's duty and review runs
 paseo-tasks relay events [--since 24h|30m|2d|<ISO>] [--type T] [--project P] [--limit N] [--json]
                                     read the event feed, newest first (default: last 24h, 200 rows)
+paseo-tasks relay quota [--json|--line]
+                                    every provider's quota: ZeroSub's accounts (Claude, Codex; API keys' spend and credit),
+                                    other providers (GLM) from the relay's last pass (PLG-81). --line: one line for reports
 paseo-tasks relay preset --task KEY [--json]
                                     the executor preset of the task's project by relay.json (presets.byProject) —
                                     for an agent started outside the relay, e.g. on the owner's answer (PLG-39)`;
@@ -116,13 +121,25 @@ function executorPreset(store: TasksApiStore, flag: Flag, wantJson: boolean): Cl
   return { exitCode: 0, stdout: wantJson ? JSON.stringify({ task: task.key, preset: choice.presetName, why: choice.why }) : choice.presetName };
 }
 
+// ZeroSub read now; providers outside it (GLM) as the relay last read them, with that time (PLG-81).
+async function quota(store: TasksApiStore, flag: Flag, wantJson: boolean): Promise<CliRunResult> {
+  const loaded = readRelayConfig(store.dataDir);
+  const chain = loaded.status === "ok" ? (loaded.config.chains.find((c) => c.enabled) ?? loaded.config.chains[0]) : undefined;
+  const tz = chain?.workHours?.timezone ?? "UTC";
+  const [zerosub, last] = await Promise.all([readZerosubFiles(), readQuotaFile(store.dataDir)]);
+  const snapshot = buildQuotaSnapshot({ now: Date.now(), zerosub, install: zerosubInstall(), others: last?.others ?? null, othersAt: last?.othersAt ?? null });
+  if (wantJson) return { exitCode: 0, stdout: JSON.stringify(snapshot) };
+  return { exitCode: 0, stdout: flag("line") !== undefined ? quotaLine(snapshot, tz) : quotaText(snapshot, tz) };
+}
+
 export function runRelayCli(
   sub: string | undefined,
   wantJson: boolean,
   invokingThreadId: string | undefined,
   store: TasksApiStore,
   flag: Flag = () => undefined,
-): CliRunResult {
+): CliRunResult | Promise<CliRunResult> {
+  if (sub === "quota") return quota(store, flag, wantJson);
   if (sub === "event") return addEvent(store, flag, wantJson, invokingThreadId);
   if (sub === "events") return listEvents(store, flag, wantJson);
   if (sub === "preset") return executorPreset(store, flag, wantJson);

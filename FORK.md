@@ -30,6 +30,11 @@ paid API keys with its `paidApiFallback`) decide whether a refused provider is t
 is out before any refusal, in the relay and in `delegate`'s quota fallback (`choosePresetByQuota` with
 `readZerosubRoomOf`; design §19a, `design/adr/0001-zerosub-picks-the-account.md`).
 `test/zerosub-crosscheck.test.ts` compares `zerosubRoom` with the installed ZeroSub's routing (skipped without it).
+Quota snapshot (PLG-81, `design/adr/0002-quota-snapshot-from-zerosub.md`): `server/relay/quota.ts` builds
+it from ZeroSub's files (accounts, windows, marks, and `api-spend.json` — the API keys' spend and credit,
+written by the owner's ZeroSub fork `mishonin-n/zerosub`) and Paseo's usage list for the providers outside
+ZeroSub (GLM); the relay writes it to `quota.json` on every pass, `paseo-tasks relay quota [--json|--line]`
+prints it. A launch on a paid key names what is left of its credit (`roomNames`). Tests: `test/relay-quota.test.ts`.
 When the executor removed its worktree after the report (merged and `git worktree remove`), the
 reviewer's copy is cut from the repository the worktree belonged to, at the report's commits or the
 worktree's branch (`server/relay/review-source.ts`, PLG-68); a workspace whose folder is not on disk
@@ -54,7 +59,8 @@ relay.json `paused` is only the default). It watches task changes by wrapping me
   `// fork: relay (FORK.md)`.
 
 - `server/cli-runner.ts`: `import { runRelayCli } from "./fork/cli";` and one dispatch line
-  `if (cmd0 === "relay") return runRelayCli(..., (name) => getFlag(parsed, name))` right after `twoWord` — the
+  `if (cmd0 === "relay") return runRelayCli(..., (name) => getFlag(parsed, name) ?? (parsed.booleans.has(name) ? "" : undefined))`
+  right after `twoWord` (a bare switch such as `--line` reads as ""; PLG-81) — the `relay quota` command and the
   `paseo-tasks relay pause|resume|status` commands and the event feed `relay event` (agents write
   `duty`/`improve`/`note` rows: the factory engineer, PLG-26) / `relay events` (read, `--since 24h`),
   `relay preset --task KEY` (the executor preset of the task's project, for the Telegram bridge's wake, PLG-39)
