@@ -48,6 +48,9 @@ preset `presets.product`); notifications go by channel through relay.json `notif
 Urgent from below (PLG-57, design §19f): «Срочно:» + urgent wakes the product of the task's project at once
 (`launchUrgent`), its «К директору: срочно» wakes the director (run role `director`, preset `presets.director`,
 folder `directorDirectory`); the relay has no Telegram channel any more — only the director writes to the owner.
+The lead of an epic (PLG-85, design §16.1): an epic in Todo, or one the relay handed a step
+(«Эстафета: план одобрен» / «правки к плану»), gets the product of its project as its lead — run role
+`product`, reason `lead:PREFIX:taskId:plan|slice` (`server/relay/ladder.ts`), action `launchLead`.
 Pause, resume and status live in `server/relay/control.ts` (pause state in `relay_chain_state`,
 relay.json `paused` is only the default). It watches task changes by wrapping methods of the `domain` object at start-up
 (`watchDomain`), so `server/domain.ts` is not edited.

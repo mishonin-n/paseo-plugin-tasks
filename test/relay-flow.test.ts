@@ -663,6 +663,54 @@ describe("relay flow", () => {
     expect(notices).toHaveLength(0);
   });
 
+  it("PLG-85: an epic in Todo without a lead → the relay starts its lead (the product), plan → In Review + approve → «Директор: да» → the lead slices", async () => {
+    const { project, make } = board();
+    preset("Product", "claude");
+    const epic = make("Stats dashboard");
+    const epicLabel = store.tasks.createLabel({ projectId: project.id, name: "epic", color: "purple" });
+    store.tasks.createLabel({ projectId: project.id, name: "approve", color: "gray" });
+    domain.updateTask({ taskId: epic.id, labelIds: [epicLabel.id], authorName: "agent (pm)" });
+    const inbox = { command: ["inbox", "{taskKey}", "{message}"], batch: false };
+    await writeConfig({ product: { preset: "Product" } }, { notify: { decision: inbox, digest: inbox }, skills: { executor: "relay-executor", reviewer: "relay-reviewer", handoff: "relay-handoff", lead: "ahq-product" } });
+    start();
+    await relay!.reconcileNow();
+    const lead = fake.created.find((c) => c.prompt.includes(`Ты — ведущий эпика ${epic.key}`))!;
+    expect(lead).toBeDefined();
+    expect(lead.prompt).toContain("`ahq-product`");
+    expect(lead.prompt).toContain("Шаг: план");
+    // No executor on an epic; the epic is In Progress — the plan phase.
+    expect(fake.created.filter((c) => c.prompt.includes("Ты исполнитель"))).toHaveLength(0);
+    expect(store.tasks.getTask(epic.id)!.status).toBe("in_progress");
+    expect(relay!.state.listEvents({ type: "launch" }).some((e) => e.text.startsWith(`Эпик ${epic.key}: запущен ведущий — продакт PLG «Product»`) && e.taskKey === epic.key)).toBe(true);
+    // Same facts again: one lead.
+    await relay!.reconcileNow();
+    expect(fake.created.filter((c) => c.prompt.includes("Ты — ведущий эпика"))).toHaveLength(1);
+
+    // The lead writes the plan and puts the epic In Review: approve, one decision for the director.
+    domain.updateTask({ taskId: epic.id, status: "in_review", authorName: `agent (${lead.agentId})` });
+    await turnEnds(lead.agentId);
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(fake.archivedAgents).toContain(lead.agentId);
+    expect(store.tasks.listLabelsForTask(epic.id).map((l) => l.name)).toContain("approve");
+    expect(notices).toEqual([["inbox", epic.key, expect.stringContaining("план эпика ждёт одобрения")]]);
+    expect(fake.created.filter((c) => c.prompt.includes("Ты — ведущий эпика"))).toHaveLength(1);
+
+    // «Директор: да» → In Progress, and the next pass starts the lead on slicing, once.
+    await domain.createComment({ taskId: epic.id, body: "Директор: да", notify: false, kind: "agent", authorName: "agent (dir)", threadId: "dir" });
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(epic.id)!.status).toBe("in_progress");
+    await relay!.reconcileNow();
+    const slicer = fake.created.filter((c) => c.prompt.includes(`Ты — ведущий эпика ${epic.key}`)).at(-1)!;
+    expect(slicer.agentId).not.toBe(lead.agentId);
+    expect(slicer.prompt).toContain("Шаг: нарезка");
+    await turnEnds(slicer.agentId);
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(fake.created.filter((c) => c.prompt.includes("Ты — ведущий эпика"))).toHaveLength(2);
+    expect(relay!.state.listEvents({ type: "run" }).filter((e) => e.text.startsWith(`Ведущий эпика ${epic.key} закончил ход`))).toHaveLength(2);
+  });
+
   it("PLG-49 check 1: a task created straight in On Hold with question → answer, question taken off separately → Todo after reconcile", async () => {
     const { project } = board();
     const question = store.tasks.createLabel({ projectId: project.id, name: "question", color: "gray" });

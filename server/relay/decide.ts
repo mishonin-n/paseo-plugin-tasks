@@ -4,7 +4,7 @@ import { STATUS_LABELS, TASK_PRIORITIES, type TaskStatus } from "../../shared/co
 import { choosePreset, type PresetRequest } from "./choose";
 import { labelName, type LabelKey } from "./config";
 import type { Action, ChainSnapshot, CommentView, TaskView } from "./model";
-import { isOwnerComment, ownerAnswers, planDecision, productRunOf, QUESTION_LINE, questionRemoved, questionSince, upperAnswers, URGENT_LINE, urgentRunOf, type UrgentStage } from "./ladder";
+import { isOwnerComment, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, leadRunOf, ownerAnswers, planDecision, productRunOf, QUESTION_LINE, questionRemoved, questionSince, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type UrgentStage } from "./ladder";
 import { isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
 import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
 
@@ -430,7 +430,9 @@ export function decide(s: ChainSnapshot): Action[] {
               ? `статус ${STATUS_LABELS[task.status]}, а нужен Todo`
               : has(task, "question")
                 ? "у задачи метка question"
-                : !isReadyTodo(task)
+                : has(task, "epic")
+                  ? "это эпик — его ведущего запускает эстафета, исполнителю эпик не назвать"
+                  : !isReadyTodo(task)
                   ? "задача не готова к работе (owner, epic, waiting или rethink)"
                   : busy.has(task.id)
                   ? "на задаче уже работает агент"
@@ -603,8 +605,46 @@ export function decide(s: ChainSnapshot): Action[] {
     urgentOpen.add(run.id);
   };
 
+  // ── Epic leads (PLG-85, design §16): one turn per step of the epic ───
+  // The lead writes the plan (and puts the epic In Review) or slices the approved plan, then ends
+  // its turn: closed and archived, the epic's description is its memory for the next step.
+  const leadOpen = new Set<string>();
+  const onLead = (run: RelayRun) => {
+    const of = leadRunOf(run)!;
+    const task = byId.get(run.taskId);
+    const key = task?.key ?? run.taskId;
+    const step = of.phase === "plan" ? "план" : "нарезка";
+    const agent = run.agentId ? s.live.get(run.agentId) : undefined;
+    const turnDone = !agent || (!WORKING.has(agent.status) && agent.pendingPermissionIds.length === 0);
+    const fail = (why: string) => {
+      close(run, "failed", { detail: why });
+      if (agent) archive(run, false);
+      journal(`Ведущий эпика ${key} не справился (${step}): ${why}.`, `lead-failed:${run.id}`, "error", run.taskId, run.agentId ?? undefined);
+    };
+    if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
+    if (!agent) return fail("сессия ведущего закрыта до конца хода");
+    if (task && agent.pendingPermissionIds.length > 0) notifyPermissions(task, agent.pendingPermissionIds);
+    // A plan takes reading and thinking: twice the product's time.
+    if (now - Date.parse(run.startedAt) > 4 * chain.handoffTimeoutMinutes * MINUTE && agent.pendingPermissionIds.length === 0) {
+      return fail(`молчит дольше ${4 * chain.handoffTimeoutMinutes} мин`);
+    }
+    if (turnDone && run.lastTurn === "completed") {
+      close(run, "reported");
+      archive(run, false);
+      const where = task ? STATUS_LABELS[task.status] : "не найден";
+      journal(`Ведущий эпика ${key} закончил ход (${step}): эпик ${where}.`, `lead-done:${run.id}`, "run", run.taskId, run.agentId ?? undefined);
+      // The plan step ends with the epic In Review (or a question in it); anything else stalls the epic.
+      if (task && of.phase === "plan" && task.status !== "in_review" && !has(task, "question")) {
+        decision(task, `ведущий эпика закончил ход без плана на утверждении (эпик ${where}) — посмотри эпик.`, `notify:lead-noplan:${run.id}`);
+      }
+      return;
+    }
+    leadOpen.add(run.taskId);
+  };
+
   for (const run of s.openRuns) {
     if (urgentRunOf(run)) onUrgent(run);
+    else if (leadRunOf(run)) onLead(run);
     else if (run.role === "executor") onExecutor(run);
     else if (run.role === "reviewer") onReviewer(run);
     else if (run.role === "product") onProduct(run);
@@ -806,6 +846,36 @@ export function decide(s: ChainSnapshot): Action[] {
     }
   }
 
+  // ── Epic leads wanted (PLG-85, design §16) ──────────────────────────
+  // An epic is not an executor's task (it stays out of the queue): the relay starts its lead —
+  // the product of the epic's project, preset presets.product, skill skills.lead — on each step.
+  // The step is the newest of the epic's move to Todo (→ the plan) and the relay's hand-over
+  // comment above (plan approved → slicing, remarks → the plan again). One lead per step; a failed
+  // launch or turn is retried once on the fallback preset, a second failure goes to the director.
+  const leadRuns = recentRuns.filter((r) => leadRunOf(r) !== null);
+  const leadWanted: { task: TaskView; phase: LeadPhase; attempt: number; previous: string | null }[] = [];
+  for (const task of tasks) {
+    if (!has(task, "epic") || touched.has(task.id) || !inChain(task) || leadOpen.has(task.id)) continue;
+    if (task.status !== "todo" && task.status !== "in_progress") continue;
+    if (has(task, "question") || has(task, "owner") || has(task, "waiting") || blockedInTodo(task)) continue;
+    if (s.openRuns.some((r) => r.taskId === task.id)) continue;
+    const todoAt = lastStatusChange(task, "todo")?.at ?? task.createdAt;
+    const handover = task.comments
+      .filter((c) => c.kind === "system" && c.authorName === RELAY_AUTHOR_NAME && c.createdAt >= todoAt && (LEAD_APPROVED_LINE.test(c.body) || LEAD_REMARKS_LINE.test(c.body)))
+      .at(-1);
+    const since = handover?.createdAt ?? todoAt;
+    const phase: LeadPhase = handover && LEAD_APPROVED_LINE.test(handover.body) ? "slice" : "plan";
+    const tried = leadRuns.filter((r) => r.taskId === task.id && r.startedAt >= since);
+    if (tried.some((r) => r.outcome !== "failed")) continue; // this step had its lead
+    // In Progress with no step handed over and no failed lead: moved there by hand — not ours.
+    if (task.status === "in_progress" && !handover && tried.length === 0) continue;
+    if (tried.length >= 2) {
+      decision(task, `ведущий эпика дважды не справился (${phase === "plan" ? "план" : "нарезка"}) — решает директор.`, `notify:lead-failed:${task.id}:${since}`);
+      continue;
+    }
+    leadWanted.push({ task, phase, attempt: tried.length + 1, previous: tried.at(-1)?.presetName ?? null });
+  }
+
   // ── Owner's decision carried out (PLG-39) ────────────────────────────
   // The task waited on the owner (On Hold), he answered, then an agent did the work and moved it
   // to In Review: the owner has nothing left to decide there, it goes to the ordinary check.
@@ -869,7 +939,7 @@ export function decide(s: ChainSnapshot): Action[] {
       }
     }
   }
-  const boardWorking = () => s.boardWorkingElsewhere + chainWorking + (handoffOpen ? 1 : 0) + productOpen.size + urgentOpen.size;
+  const boardWorking = () => s.boardWorkingElsewhere + chainWorking + (handoffOpen ? 1 : 0) + productOpen.size + urgentOpen.size + leadOpen.size;
 
   // A launch held because its provider is out and the role has no other provider's preset (PLG-80):
   // said once a day per task (or role), the launch waits.
@@ -1029,6 +1099,31 @@ export function decide(s: ChainSnapshot): Action[] {
       productOpen.add(prefix);
       launchedOn(choice);
       actions.push({ kind: "launchProduct", prefix, presetName: choice.presetName, why: choice.why, attempt, taskIds: list.map((t) => t.id) });
+    }
+  }
+
+  // ── Lead launches (PLG-85): like the product's — not an executor's slot, counted in launchesPerDay and maxAgents ──
+  for (const want of leadWanted) {
+    const { task, phase } = want;
+    const prefix = task.prefix.toUpperCase();
+    const choice = choosePreset({ role: "product", prefix, attempt: want.attempt, previous: want.previous }, chooseCtx);
+    if (typeof choice === "string") {
+      journal(`${task.key}: эпику нужен ведущий, а заготовки продакта нет (presets.product).`, `nolead:${task.id}:${today}`, "error", task.id);
+      decision(task, `эпику нужен ведущий, а продакта нет (presets.product) — решает директор.`, `notify:nolead:${task.id}:${today}`);
+      continue;
+    }
+    if (paused) blocked.add("paused");
+    else if (!hours) blocked.add("hours");
+    else if (launchesLeft <= 0) blocked.add("launches");
+    else if (boardWorking() >= config.maxAgents) blocked.add("maxAgents");
+    else if (held(choice, `Ведущий эпика ${task.key}`, `lead:${task.id}`, task.id)) {
+      // waits for its provider
+    } else {
+      launchesLeft -= 1;
+      launched += 1;
+      leadOpen.add(task.id);
+      launchedOn(choice);
+      actions.push({ kind: "launchLead", taskId: task.id, prefix, phase, presetName: choice.presetName, why: choice.why, attempt: want.attempt });
     }
   }
 

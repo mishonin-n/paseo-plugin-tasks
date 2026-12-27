@@ -5,7 +5,7 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { TasksApiStore, TasksDomain } from "../domain";
 import { join } from "node:path";
 import { copyHeads, createReviewCopy, findReviewTargets, removeReviewCopy, type ReviewCopy } from "../fork/review-copy";
-import { productRunReason, URGENT_LINE, urgentRunReason } from "./ladder";
+import { leadRunReason, productRunReason, URGENT_LINE, urgentRunReason } from "./ladder";
 import { reviewSource } from "./review-source";
 import { putNotice } from "./outbox";
 import { loadLiveAgents } from "./snapshot";
@@ -13,7 +13,7 @@ import { describeWorkspace } from "../fork/workspace";
 import type { Preset } from "../types";
 import { labelName, type ChainConfig, type LabelKey, type RelayConfig } from "./config";
 import type { Action, ChainSnapshot } from "./model";
-import { executorInstructions, handoffInstructions, handoffWakeText, productInstructions, reviewerInstructions, urgentDirectorInstructions, urgentProductInstructions, urgentToDirector } from "./prompts";
+import { executorInstructions, handoffInstructions, handoffWakeText, leadInstructions, productInstructions, reviewerInstructions, urgentDirectorInstructions, urgentProductInstructions, urgentToDirector } from "./prompts";
 import { STATUS_LABELS } from "../../shared/constants";
 import { RELAY_ACTOR, type EventType, type RelayRun, type RelayState } from "./state";
 import { buildQueue, executorDayLimit } from "./decide";
@@ -114,6 +114,8 @@ function describe(action: Action, snapshot: ChainSnapshot): string {
       return `запустить передающего «${action.presetName}»`;
     case "launchProduct":
       return `запустить продакта ${action.prefix} «${action.presetName}» на вопросы: ${action.taskIds.map(key).join(", ")}`;
+    case "launchLead":
+      return `запустить ведущего эпика ${key(action.taskId)} (продакт ${action.prefix} «${action.presetName}», ${action.phase === "plan" ? "план" : "нарезка"})`;
     case "launchUrgent":
       return `срочно: запустить ${action.stage === "director" ? "директора" : `продакта ${action.prefix}`} «${action.presetName}» на ${key(action.taskId)} (${action.why})`;
     case "send":
@@ -181,6 +183,7 @@ function eventOf(action: Action, state: RelayState): { type: EventType; taskId: 
     case "launchProduct":
       return { type: "launch", taskId: action.taskIds[0] ?? null };
     case "launchUrgent":
+    case "launchLead":
       return { type: "launch", taskId: action.taskId };
     default:
       return null;
@@ -526,6 +529,31 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         `Запущен продакт ${action.prefix} «${used.name}» (${used.providerId}) на вопросы снизу: ${questions.map((t) => t.key).join(", ")}${whyText(action.why, used, preset)}.`,
         undefined,
         { type: "launch", taskId: first.id },
+      );
+      return;
+    }
+    case "launchLead": {
+      // The lead of an epic (PLG-85, design §16): the product of the epic's project, on the epic.
+      // delegate moves a Todo epic to In Progress — the plan phase (§16.1); it stays there.
+      const task = snapshot.tasks.find((t) => t.id === action.taskId);
+      if (!task) return false;
+      const preset = presetByName(action.presetName);
+      if (!preset) throw new Error(`заготовка «${action.presetName}» не найдена`);
+      const run = state.insertRun({ chainId: chain.id, role: "product", taskId: task.id, presetName: preset.name, provider: preset.providerId, attempt: action.attempt, reason: leadRunReason(action.prefix, task.id, action.phase) });
+      const extra = leadInstructions({ chain: chain.id, skill: config.skills.lead, prefix: action.prefix, key: task.key, title: task.title, phase: action.phase });
+      let started: { threadId: string; workspaceId: string | null };
+      try {
+        started = await domain.delegate({ taskId: task.id, presetId: preset.id, extraInstructions: extra }, paseo);
+      } catch (error) {
+        state.closeRun(run.id, "failed", { detail: `запуск не удался: ${(error as Error).message}` });
+        throw error;
+      }
+      const used = startedPreset(store, task.id, started.threadId) ?? preset;
+      state.setRunAgent(run.id, { agentId: started.threadId, workspaceId: started.workspaceId, provider: used.providerId, presetName: used.name });
+      journal(
+        `Эпик ${task.key}: запущен ведущий — продакт ${action.prefix} «${used.name}» (${used.providerId}), шаг: ${action.phase === "plan" ? "план на утверждение" : "нарезка подзадач"}${whyText(action.why, used, preset)}.`,
+        undefined,
+        { type: "launch", taskId: task.id },
       );
       return;
     }

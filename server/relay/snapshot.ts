@@ -102,7 +102,9 @@ function taskView(store: TasksApiStore, task: Task, prefix: string, withComments
   // An On Hold task may carry its «Вопрос:» there when it was created on hold (ladder.ts questionRemoved).
   const withDescription = (task.status === "in_review" && labels.includes(epicLabel)) || task.status === "on_hold";
   const waitsForOwner = task.status === "on_hold" || labels.some((l) => ownerLabels.includes(l));
-  withComments ||= waitsForOwner;
+  // An epic carries its comments: the relay's hand-over («план одобрен», «правки») and its status
+  // changes say which step its lead is on (PLG-85).
+  withComments ||= waitsForOwner || labels.includes(epicLabel);
   return {
     id: task.id,
     key: task.key,

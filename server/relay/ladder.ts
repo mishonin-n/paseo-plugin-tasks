@@ -42,6 +42,24 @@ export function urgentRunOf(run: { reason: string | null }): { stage: UrgentStag
   return match ? { stage: match[1] as UrgentStage, prefix: match[2]!.toUpperCase(), taskId: match[3]! } : null;
 }
 
+// The lead of an epic (PLG-85, design §16): the product of the epic's project, launched by the
+// relay on the epic itself. "lead:PREFIX:taskId:phase" — "plan" writes the plan for approval,
+// "slice" cuts the approved plan into sub-tasks. Role "product": the same preset and skill.
+export type LeadPhase = "plan" | "slice";
+
+export function leadRunReason(prefix: string, taskId: string, phase: LeadPhase): string {
+  return `lead:${prefix.toUpperCase()}:${taskId}:${phase}`;
+}
+
+export function leadRunOf(run: { reason: string | null }): { prefix: string; taskId: string; phase: LeadPhase } | null {
+  const match = /^lead:([^:]+):([^:]+):(plan|slice)$/.exec(run.reason ?? "");
+  return match ? { prefix: match[1]!.toUpperCase(), taskId: match[2]!, phase: match[3] as LeadPhase } : null;
+}
+
+// The relay's own comments in an epic that hand the next step to its lead (decide.ts, «Epic plan»).
+export const LEAD_APPROVED_LINE = /^Эстафета: план одобрен/;
+export const LEAD_REMARKS_LINE = /^Эстафета: правки к плану/;
+
 export interface UpperAnswer {
   comment: CommentView;
   text: string;
