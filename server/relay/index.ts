@@ -13,6 +13,8 @@ import { relaySetPausedRpc, relayStatusRpc } from "../../shared/relay-contract";
 import { decide } from "./decide";
 import { adoptOrphanRuns, buildSnapshot, chainProjects, confirmRunAgents, loadLiveAgents } from "./snapshot";
 import { createRelayState, type RelayState, type TurnOutcome } from "./state";
+import { buildQuotaSnapshot, readPaseoUsageList, writeQuotaFile, zerosubInstall } from "./quota";
+import { readZerosubFiles } from "../zerosub-usage";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -160,6 +162,8 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
         if (text) state.setLastMessage(run.agentId, text);
       }
     }
+    // Every provider's quota, for reports and `paseo-tasks relay quota` (PLG-81). Never stops the pass.
+    await writeQuota(paseo).catch((error: unknown) => log(`quota.json не записан: ${error instanceof Error ? error.message : String(error)}`));
     const live = await loadLiveAgents(paseo);
     await confirmRunAgents(paseo, live, state.listOpenRuns().map((r) => r.agentId).filter((id): id is string => Boolean(id)));
     let changed = false;
@@ -204,6 +208,12 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
       if (chain.mode === "live" && actions.some((a) => a.kind !== "journal" && a.kind !== "notify" && a.kind !== "send" && a.kind !== "comment" && a.kind !== "archiveCard" && a.kind !== "summary")) changed = true;
     }
     return changed;
+  };
+
+  const writeQuota = async (paseo: PaseoApi): Promise<void> => {
+    const at = now();
+    const [zerosub, others] = await Promise.all([readZerosubFiles(), readPaseoUsageList(paseo)]);
+    await writeQuotaFile(deps.store.dataDir, buildQuotaSnapshot({ now: at, zerosub, install: zerosubInstall(), others }));
   };
 
   // A board project without a Paseo project cannot run agents: one event and one owner task.

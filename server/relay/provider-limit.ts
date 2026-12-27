@@ -68,8 +68,15 @@ export function isLimitRefusal(run: RelayRun): boolean {
 /** ZeroSub's free accounts per provider (zerosubRoom); null or absent: unknown, the relay's memory alone. */
 export type AccountRoom = ReadonlyMap<string, readonly ZerosubRoomAccount[]> | null | undefined;
 
+// A paid key names what is left of its credit when ZeroSub's fork estimates it (PLG-81).
 export const roomNames = (accounts: readonly ZerosubRoomAccount[]) =>
-  accounts.map((a) => `«${a.label}»${a.paid ? " (платный API)" : ""}`).join(", ");
+  accounts.map((a) => `«${a.label}»${a.paid ? ` (платный API${creditNote(a)})` : ""}`).join(", ");
+
+const creditNote = (a: ZerosubRoomAccount) =>
+  a.credit && a.credit.remainingUsd !== null ? `, кредит ≈${usd(a.credit.remainingUsd)} из ${usd(a.credit.usd)}` : "";
+
+/** «$121.87», «$200»: whole dollars without cents. */
+export const usd = (value: number) => `$${Number.isInteger(value) ? value : value.toFixed(2)}`;
 
 // Providers whose last refusal was not followed by a working run, from the relay's own runs.
 // With `room`, a provider ZeroSub still has a free account for gets a probe at once (EARLY_PROBES).

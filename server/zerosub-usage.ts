@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
@@ -13,6 +13,9 @@ import type { ProviderUsageEntry, ProviderUsageWindow } from "./provider-quota";
 const ZEROSUB_DIR = "zerosub";
 const STATE_FILE = "state.json";
 const USAGE_FILE = "usage.json";
+// Written by the owner's ZeroSub fork (mishonin-n/zerosub, PLG-81): month spend and credit of the
+// Claude accounts on an Anthropic API key. Absent with upstream ZeroSub: no spend is shown then.
+const SPEND_FILE = "api-spend.json";
 
 // ZeroSub window IDs that limit every model. Others named "weekly_<model>"
 // limit one model and become Paseo-style "weekly_model_<model>" windows.
@@ -224,7 +227,7 @@ export function zerosubUsageEntries(stateJson: unknown, usageJson: unknown, pref
 }
 
 /** ZeroSub's preferences with its defaults (shared/preferences.ts). */
-function readPrefs(prefsJson: unknown) {
+export function readPrefs(prefsJson: unknown) {
   const prefs = prefsSchema.safeParse(prefsJson);
   const values = prefs.success ? prefs.data.values : {};
   return {
@@ -239,6 +242,103 @@ function readPrefs(prefsJson: unknown) {
 export interface ZerosubRoomAccount {
   label: string;
   paid: boolean;
+  /** A paid key's credit as ZeroSub estimates it (api-spend.json, PLG-81); absent when unknown. */
+  credit?: ZerosubCredit | null;
+}
+
+/** What is left of an API key's credit, by ZeroSub's estimate (its fork's api-spend.json, PLG-81). */
+export interface ZerosubCredit {
+  usd: number;
+  since: string;
+  spentUsd: number | null;
+  remainingUsd: number | null;
+  ceilingUsd: number | null;
+}
+
+/** One key account's spend as ZeroSub's fork writes it (api-spend.json). */
+export interface ZerosubSpend {
+  label: string;
+  monthUsd: number | null;
+  credit: ZerosubCredit | null;
+  countedAt: string | null;
+}
+
+const creditSchema = z
+  .object({
+    usd: z.number(),
+    since: z.string(),
+    spentUsd: z.number().nullable(),
+    remainingUsd: z.number().nullable(),
+    ceilingUsd: z.number().nullable().default(null),
+  })
+  .passthrough();
+
+const spendSchema = z
+  .object({
+    updatedAt: z.string().nullish(),
+    accounts: z.record(
+      z.string(),
+      z
+        .object({
+          label: z.string(),
+          monthUsd: z.number().nullable(),
+          countedAt: z.string().nullish(),
+          credit: creditSchema.nullable(),
+        })
+        .passthrough(),
+    ),
+  })
+  .passthrough();
+
+/** api-spend.json by account id; empty when it is absent or does not parse. */
+export function parseZerosubSpend(spendJson: unknown): Map<string, ZerosubSpend> {
+  const parsed = spendSchema.safeParse(spendJson);
+  const out = new Map<string, ZerosubSpend>();
+  if (!parsed.success) return out;
+  for (const [id, entry] of Object.entries(parsed.data.accounts)) {
+    const credit = entry.credit
+      ? { usd: entry.credit.usd, since: entry.credit.since, spentUsd: entry.credit.spentUsd, remainingUsd: entry.credit.remainingUsd, ceilingUsd: entry.credit.ceilingUsd }
+      : null;
+    out.set(id, { label: entry.label, monthUsd: entry.monthUsd, credit, countedAt: entry.countedAt ?? null });
+  }
+  return out;
+}
+
+/** One ZeroSub account as the quota snapshot shows it (PLG-81). */
+export interface ZerosubAccountView {
+  id: string;
+  family: string;
+  label: string;
+  /** Billed per use: an API key, Bedrock, Azure. */
+  paid: boolean;
+  signedIn: boolean;
+  disabled: boolean;
+  /** ZeroSub marked it at a limit that has not lifted yet. */
+  limitedUntil: string | null;
+  limitKind: string | null;
+  windows: ProviderUsageWindow[];
+  spend: ZerosubSpend | null;
+}
+
+/** Every ZeroSub account with its windows, mark and spend; null when state.json does not parse. */
+export function zerosubAccounts(stateJson: unknown, usageJson: unknown, spendJson: unknown, now: number): ZerosubAccountView[] | null {
+  const state = stateSchema.safeParse(stateJson);
+  if (!state.success) return null;
+  const usage = usageSchema.safeParse(usageJson);
+  const readings: Record<string, Reading> = usage.success ? usage.data : {};
+  const spend = parseZerosubSpend(spendJson);
+  return state.data.accounts.map((account) => ({
+    id: account.id,
+    family: account.family,
+    label: account.label ?? account.id,
+    paid: isPaid(account),
+    signedIn: account.signedIn !== false,
+    disabled: account.disabled === true,
+    limitedUntil: isLimited(account, now) ? account.limitedUntil ?? null : null,
+    limitKind: isLimited(account, now) ? account.limitKind ?? null : null,
+    windows: (readings[account.id]?.windows ?? []).map(toWindow),
+    spend: spend.get(account.id) ?? null,
+  }));
 }
 
 /**
@@ -258,17 +358,24 @@ export interface ZerosubRoomAccount {
  * account-wide ones. Not followed: an entry folder's own sign-ins (noneSignedIn) and Claude's Auto
  * mode on Bedrock. A family ZeroSub does not manage is absent.
  */
-export function zerosubRoom(stateJson: unknown, usageJson: unknown, prefsJson: unknown, now: number, model: string | null = null): Map<string, ZerosubRoomAccount[]> | null {
+export function zerosubRoom(stateJson: unknown, usageJson: unknown, prefsJson: unknown, now: number, model: string | null = null, spendJson: unknown = null): Map<string, ZerosubRoomAccount[]> | null {
   const parsed = stateSchema.safeParse(stateJson);
   if (!parsed.success) return null;
   const state = parsed.data;
   const usage = usageSchema.safeParse(usageJson);
   const readings: Record<string, Reading> = usage.success ? usage.data : {};
   const prefs = readPrefs(prefsJson);
+  const spend = parseZerosubSpend(spendJson);
   const room = new Map<string, ZerosubRoomAccount[]>();
   for (const family of new Set(state.accounts.map((a) => a.family))) {
     const chosen = newAgentAccounts(state, family, readings, prefs, now, model);
-    room.set(family, chosen.map((a) => ({ label: a.label ?? a.id, paid: isPaid(a) })));
+    room.set(
+      family,
+      chosen.map((a) => {
+        const credit = spend.get(a.id)?.credit;
+        return { label: a.label ?? a.id, paid: isPaid(a), ...(credit ? { credit } : {}) };
+      }),
+    );
   }
   return room;
 }
@@ -342,9 +449,36 @@ export async function readZerosubUsage(dir = zerosubDir()): Promise<ProviderUsag
 
 /** zerosubRoom from ZeroSub's files; null when ZeroSub is not installed or its files do not parse. */
 export async function readZerosubRoom(now: number, dir = zerosubDir()): Promise<Map<string, ZerosubRoomAccount[]> | null> {
-  const [state, usage, prefs] = await Promise.all([readJson(join(dir, STATE_FILE)), readJson(join(dir, USAGE_FILE)), readJson(prefsPath(dir))]);
+  const [state, usage, prefs, spend] = await Promise.all([
+    readJson(join(dir, STATE_FILE)),
+    readJson(join(dir, USAGE_FILE)),
+    readJson(prefsPath(dir)),
+    readJson(join(dir, SPEND_FILE)),
+  ]);
   if (state === null) return null;
-  return zerosubRoom(state, usage, prefs, now);
+  return zerosubRoom(state, usage, prefs, now, null, spend);
+}
+
+/** ZeroSub's files as they are now, for the quota snapshot (PLG-81); `state` null without ZeroSub. */
+export interface ZerosubFiles {
+  dir: string;
+  state: unknown;
+  usage: unknown;
+  prefs: unknown;
+  spend: unknown;
+  /** When usage.json (ZeroSub's reading of the windows) was last written. */
+  usageAt: string | null;
+}
+
+export async function readZerosubFiles(dir = zerosubDir()): Promise<ZerosubFiles> {
+  const [state, usage, prefs, spend, usageAt] = await Promise.all([
+    readJson(join(dir, STATE_FILE)),
+    readJson(join(dir, USAGE_FILE)),
+    readJson(prefsPath(dir)),
+    readJson(join(dir, SPEND_FILE)),
+    stat(join(dir, USAGE_FILE)).then((s) => s.mtime.toISOString(), () => null),
+  ]);
+  return { dir, state, usage, prefs, spend, usageAt };
 }
 
 /** ZeroSub's room for one provider and model (zerosubRoom); undefined: a provider ZeroSub does not manage. */
