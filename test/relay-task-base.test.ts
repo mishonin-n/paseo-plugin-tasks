@@ -100,7 +100,8 @@ describe("relay task base integration", () => {
     await act([{ kind: "launchReviewer", taskId: t.id, presetName: "Review", attempt: 1, round: 1, executorWorkspaceId: workspaceId, reportCommentId: report.id }], ctx);
     const review = starts.at(-1)!;
     expect(review.prompt).toContain("Базовая ветка задачи: integration/android");
-    expect(review.prompt).toContain("git diff <найденный-ref>...HEAD");
+    expect(review.prompt).toContain("git diff refs/heads/integration/android...HEAD");
+    expect(starts[0]!.prompt).toContain("эстафета взяла её как refs/heads/integration/android");
     const copy = workspaces.get(review.workspaceId)!.dir;
     expect(git(copy, "diff", "--name-only", "refs/heads/integration/android...HEAD")).toBe("feature");
     expect(git(copy, "diff", "--name-only", "master...HEAD")).toBe("feature\nmigration");
@@ -111,6 +112,45 @@ describe("relay task base integration", () => {
     expect(git(workspaces.get(workspaceId)!.dir, "rev-parse", "HEAD")).toBe(git(root, "rev-parse", "master"));
     await act([{ kind: "launchReviewer", taskId: t.id, presetName: "Review", attempt: 1, round: 1, executorWorkspaceId: workspaceId, reportCommentId: null }], ctx);
     expect(starts.at(-1)!.prompt).toContain("Базовая ветка задачи: master");
+  });
+  // PLG-89 review round 2: the executor branches from origin when the local base only lags it;
+  // the reviewer must diff from that same ref, or the base's own commits show up as the task's.
+  it("reviews from the executor's ref when the local base lags origin", async () => {
+    git(root, "checkout", "integration/android");
+    writeFileSync(join(root, "upstream"), "pushed\n"); git(root, "add", "."); git(root, "commit", "-m", "upstream migration");
+    const upstream = git(root, "rev-parse", "HEAD");
+    git(root, "update-ref", "refs/remotes/origin/integration/android", upstream); git(root, "reset", "--hard", baseHead); git(root, "checkout", "master");
+    const t = task("База: integration/android"); await launch(t.id);
+    expect(sources[0]?.baseBranch).toBe("refs/remotes/origin/integration/android");
+    expect(starts[0]!.prompt).toContain("эстафета взяла её как refs/remotes/origin/integration/android");
+    const workspaceId = starts[0]!.workspaceId; const dir = workspaces.get(workspaceId)!.dir;
+    expect(git(dir, "rev-parse", "HEAD")).toBe(upstream);
+    writeFileSync(join(dir, "feature"), "task change\n"); git(dir, "add", "."); git(dir, "commit", "-m", "task feature");
+    const taskHead = git(dir, "rev-parse", "HEAD");
+    const report = store.tasks.createComment({ taskId: t.id, kind: "agent", authorName: "dev", presetName: "Dev", threadId: null, body: `Репозиторий ${root}, коммит ${taskHead}` });
+    await act([{ kind: "launchReviewer", taskId: t.id, presetName: "Review", attempt: 1, round: 1, executorWorkspaceId: workspaceId, reportCommentId: report.id }], ctx);
+    const review = starts.at(-1)!;
+    // Run exactly the commands the reviewer is told to run, in its copy.
+    const diffRef = review.prompt.match(/git diff (\S+)\.\.\.HEAD/)?.[1];
+    const logRef = review.prompt.match(/git log (\S+)\.\.HEAD/)?.[1];
+    expect(diffRef).toBe("refs/remotes/origin/integration/android"); expect(logRef).toBe(diffRef);
+    expect(review.prompt).not.toContain("refs/heads/integration/android");
+    const copy = workspaces.get(review.workspaceId)!.dir;
+    expect(git(copy, "rev-parse", "HEAD")).toBe(taskHead);
+    expect(git(copy, "diff", "--name-only", `${diffRef}...HEAD`)).toBe("feature");
+    expect(git(copy, "log", "--format=%s", `${logRef}..HEAD`)).toBe("task feature");
+    // The old rule (local head first) is what put the base's migration into the diff.
+    expect(git(copy, "diff", "--name-only", "refs/heads/integration/android...HEAD")).toBe("feature\nupstream");
+  });
+  it("tells the reviewer when the task base is gone by review time", async () => {
+    const t = task("База: integration/android"); await launch(t.id);
+    const workspaceId = starts[0]!.workspaceId;
+    git(root, "branch", "-D", "integration/android");
+    await act([{ kind: "launchReviewer", taskId: t.id, presetName: "Review", attempt: 1, round: 1, executorWorkspaceId: workspaceId, reportCommentId: null }], ctx);
+    const prompt = starts.at(-1)!.prompt;
+    expect(prompt).toContain("Базовая ветка задачи: integration/android — эстафета её не нашла");
+    expect(prompt).toContain("не подменяй её другой веткой");
+    expect(prompt).not.toMatch(/git diff \S+\.\.\.HEAD/);
   });
   it("fetches an origin-only branch and uses the remote ref", async () => {
     const remote = join(temp, "origin.git"); git(root, "clone", "--bare", root, remote);

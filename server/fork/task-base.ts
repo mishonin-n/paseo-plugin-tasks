@@ -53,3 +53,35 @@ export async function resolveTaskBase(root: string, branch: string): Promise<str
   if (!(await exists(remote))) throw new Error(`Не удалось получить базовую ветку «${branch}» из origin`);
   return remote;
 }
+
+export interface ReviewBase {
+  branch: string | null;
+  ref: string | null;
+  error: string | null;
+}
+
+// The reviewer's base (PLG-89 review round 2): a task's own base is resolved with the same rule
+// as the executor's worktree, so the three-dot diff starts where the task branch did. Refs only
+// move forward, so a ref resolved later is the executor's start point or one of its descendants.
+// Without a declaration the executor preset's base stays a plain branch name.
+export async function reviewBase(
+  description: string | null | undefined,
+  presetBase: string | null,
+  projectRoot: () => Promise<string | null>,
+  fallbackDir: string | null,
+): Promise<ReviewBase> {
+  let branch: string | null;
+  try {
+    branch = taskBaseBranch(description);
+  } catch (error) {
+    return { branch: "из описания задачи", ref: null, error: (error as Error).message };
+  }
+  if (!branch) return { branch: presetBase, ref: null, error: null };
+  const root = (await projectRoot().catch(() => null)) ?? fallbackDir;
+  if (!root) return { branch, ref: null, error: "Не найден репозиторий проекта для базовой ветки" };
+  try {
+    return { branch, ref: await resolveTaskBase(root, branch), error: null };
+  } catch (error) {
+    return { branch, ref: null, error: (error as Error).message };
+  }
+}
