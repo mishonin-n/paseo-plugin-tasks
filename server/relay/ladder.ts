@@ -214,3 +214,39 @@ export function planDecision(
   }
   return { kind: "wait" };
 }
+
+// The lead's question in the current step of an epic (PLG-85 review round 1). The lead that can not
+// write the plan without a decision from above asks «Вопрос:» with the question label and ends its
+// turn; the answer starts the step anew, as the relay's hand-over comments do. Returns the newest
+// question asked since `since` (the «Вопрос:» comment, or the label put on without one) and what
+// answered it: the first answer up the ladder after it — not the product's, the lead is the product —
+// or the label taken off by someone other than the relay, whichever came first. null: no question.
+export function leadQuestion(
+  config: RelayConfig,
+  tasks: readonly TaskView[],
+  task: TaskView,
+  since: string,
+  questionLabel: string,
+): { askedAt: string; answer: UpperAnswer | null; resumedAt: string | null } | null {
+  const asked = task.comments.filter((c) => c.kind !== "system" && c.createdAt >= since && QUESTION_LINE.test(c.body)).at(-1);
+  const changes = labelChanges(task);
+  let labelAt: string | null = null;
+  let had = false;
+  for (const change of changes) {
+    const has = change.labels.includes(questionLabel);
+    if (has && !had && change.at >= since) labelAt = change.at;
+    had = has;
+  }
+  const askedAt = [asked?.createdAt, labelAt].filter((at): at is string => Boolean(at)).sort().at(-1);
+  if (!askedAt) return null;
+  const answer = upperAnswers(config, tasks, task, askedAt, "answer").find((a) => a.who !== "продакт") ?? null;
+  let removedAt: string | null = null;
+  had = false;
+  for (const change of changes) {
+    const has = change.labels.includes(questionLabel);
+    if (had && !has && change.at > askedAt && change.author !== RELAY_AUTHOR_NAME && !removedAt) removedAt = change.at;
+    had = has;
+  }
+  const resumedAt = [answer?.comment.createdAt, removedAt].filter((at): at is string => Boolean(at)).sort()[0] ?? null;
+  return { askedAt, answer, resumedAt };
+}
