@@ -5,14 +5,14 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { TasksApiStore, TasksDomain } from "../domain";
 import { join } from "node:path";
 import { copyHeads, createReviewCopy, findReviewTargets, removeReviewCopy, type ReviewCopy } from "../fork/review-copy";
-import { productRunReason } from "./ladder";
+import { productRunReason, URGENT_LINE, urgentRunReason } from "./ladder";
 import { putNotice } from "./outbox";
 import { loadLiveAgents } from "./snapshot";
 import { describeWorkspace } from "../fork/workspace";
 import type { Preset } from "../types";
 import { labelName, type ChainConfig, type LabelKey, type RelayConfig } from "./config";
 import type { Action, ChainSnapshot } from "./model";
-import { executorInstructions, handoffInstructions, productInstructions, reviewerInstructions } from "./prompts";
+import { executorInstructions, handoffInstructions, productInstructions, reviewerInstructions, urgentDirectorInstructions, urgentProductInstructions, urgentToDirector } from "./prompts";
 import { STATUS_LABELS } from "../../shared/constants";
 import { RELAY_ACTOR, type EventType, type RelayRun, type RelayState } from "./state";
 import { buildQueue, executorDayLimit } from "./decide";
@@ -113,6 +113,8 @@ function describe(action: Action, snapshot: ChainSnapshot): string {
       return `запустить передающего «${action.presetName}»`;
     case "launchProduct":
       return `запустить продакта ${action.prefix} «${action.presetName}» на вопросы: ${action.taskIds.map(key).join(", ")}`;
+    case "launchUrgent":
+      return `срочно: запустить ${action.stage === "director" ? "директора" : `продакта ${action.prefix}`} «${action.presetName}» на ${key(action.taskId)} (${action.why})`;
     case "send":
       return `написать агенту ${action.agentId}: ${action.text.slice(0, 80)}`;
     case "notify":
@@ -177,6 +179,8 @@ function eventOf(action: Action, state: RelayState): { type: EventType; taskId: 
       return { type: "launch", taskId: null };
     case "launchProduct":
       return { type: "launch", taskId: action.taskIds[0] ?? null };
+    case "launchUrgent":
+      return { type: "launch", taskId: action.taskId };
     default:
       return null;
   }
@@ -185,7 +189,7 @@ function eventOf(action: Action, state: RelayState): { type: EventType; taskId: 
 function eventText(action: Action, snapshot: ChainSnapshot, state: RelayState): string {
   if (action.kind === "closeRun") {
     const run = state.getRun(action.runId);
-    const role = run?.role === "reviewer" ? "проверяющий" : run?.role === "handoff" ? "передающий" : run?.role === "product" ? "продакт" : "исполнитель";
+    const role = run?.role === "reviewer" ? "проверяющий" : run?.role === "handoff" ? "передающий" : run?.role === "product" ? "продакт" : run?.role === "director" ? "директор" : "исполнитель";
     const key = run ? snapshot.tasks.find((t) => t.id === run.taskId)?.key ?? run.taskId : action.runId;
     return `${key}: ${role} — ${action.outcome}${action.detail ? ` (${action.detail})` : ""}${action.suggestion ? `, предлагает ${action.suggestion}` : ""}`;
   }
@@ -513,6 +517,59 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         `Запущен продакт ${action.prefix} «${used.name}» (${used.providerId}) на вопросы снизу: ${questions.map((t) => t.key).join(", ")}${whyText(action.why, used, preset)}.`,
         undefined,
         { type: "launch", taskId: first.id },
+      );
+      return;
+    }
+    case "launchUrgent": {
+      // Urgent from below (PLG-57): the product of the task's project, or the director in its own
+      // folder (relay.json directorDirectory), attached to the urgent task; the task keeps its status.
+      const task = snapshot.tasks.find((t) => t.id === action.taskId);
+      if (!task) return false;
+      const preset = presetByName(action.presetName);
+      if (!preset) throw new Error(`заготовка «${action.presetName}» не найдена`);
+      const run = state.insertRun({
+        chainId: chain.id,
+        role: action.stage,
+        taskId: task.id,
+        presetName: preset.name,
+        provider: preset.providerId,
+        attempt: action.attempt,
+        reason: urgentRunReason(action.stage, action.prefix, task.id),
+      });
+      const raised = task.comments.filter((c) => c.kind !== "system" && URGENT_LINE.test(c.body)).at(-1);
+      const passedUp = task.comments.filter((c) => c.kind !== "system" && urgentToDirector(c.body) !== null).at(-1);
+      const input = {
+        chain: chain.id,
+        skill: config.skills.lead,
+        prefix: action.prefix,
+        key: task.key,
+        title: task.title,
+        status: STATUS_LABELS[task.status],
+        raised: raised?.body ?? "(комментарий «Срочно:» не найден — прочитай задачу)",
+        passedUp: passedUp ? urgentToDirector(passedUp.body) : null,
+      };
+      const extra = action.stage === "director" ? urgentDirectorInstructions({ ...input, why: action.why.split("; ")[0]! }) : urgentProductInstructions(input);
+      const directory = action.stage === "director" ? chain.director?.directory ?? null : null;
+      const status = store.tasks.getTask(task.id)?.status;
+      let started: { threadId: string; workspaceId: string | null };
+      try {
+        started = await domain.delegate(
+          { taskId: task.id, presetId: preset.id, extraInstructions: extra, ...(directory ? { forkWorkspaceDirectory: directory } : {}) } as Parameters<TasksDomain["delegate"]>[0],
+          paseo,
+        );
+      } catch (error) {
+        state.closeRun(run.id, "failed", { detail: `запуск не удался: ${(error as Error).message}` });
+        throw error;
+      } finally {
+        // delegate moves Todo to In Progress; the urgent task keeps its status.
+        if (status && store.tasks.getTask(task.id)?.status !== status) store.tasks.updateTask(task.id, { status });
+      }
+      const used = startedPreset(store, task.id, started.threadId) ?? preset;
+      state.setRunAgent(run.id, { agentId: started.threadId, workspaceId: started.workspaceId, provider: used.providerId, presetName: used.name });
+      journal(
+        `Срочное ${task.key}: запущен ${action.stage === "director" ? "директор" : `продакт ${action.prefix}`} «${used.name}» (${used.providerId})${whyText(action.why, used, preset)}.`,
+        undefined,
+        { type: "launch", taskId: task.id },
       );
       return;
     }

@@ -39,6 +39,13 @@ const chainSchema = z.object({
   lead: z.unknown().optional(),
   // Product of a direction (PLG-49): woken by questions from below, one per project at a time.
   product: z.object({ preset: z.string().min(1), fallbackPreset: z.string().nullable().default(null) }).nullable().default(null),
+  // Director (PLG-57): woken at once by «К директору: срочно» in a task with urgent; starts in
+  // `directory` (the company office), else in the task's workspace.
+  director: z.object({
+    preset: z.string().min(1),
+    fallbackPreset: z.string().nullable().default(null),
+    directory: z.string().nullable().default(null),
+  }).nullable().default(null),
   executors: z.record(z.string(), executorSchema),
   limits: z.object({
     launchesPerDay: z.number().int().min(0).default(20),
@@ -55,7 +62,9 @@ const chainSchema = z.object({
 });
 
 // Notification routes by channel (lists of questions, PLG-49): "decision" — what the next step of the
-// ladder (the director) must decide; "digest" — automation trouble; "urgent" — Telegram to the owner.
+// ladder (the director) must decide; "digest" — automation trouble. There is no "urgent" route any more
+// (PLG-57, owner 27.12): an urgent task wakes the product, then the director, and only the director
+// writes to the owner; an old `notify.urgent` in relay.json is ignored.
 // A route is a command (`{taskKey}`, `{message}` in its parts) or { command, batch }: batch false sends
 // every notice on its own at once (an inbox file needs no 15-minute batches or a daily digest).
 // A channel without a route uses notifyCommand.
@@ -66,7 +75,6 @@ const routeSchema = z.union([
 const notifySchema = z.object({
   decision: routeSchema.optional(),
   digest: routeSchema.optional(),
-  urgent: routeSchema.optional(),
 }).default({});
 export type NotifyRoute = { command: string[]; batch: boolean };
 
@@ -99,6 +107,9 @@ const boardPresetsSchema = z.object({
   // Product of a direction (skill skills.lead): answers «Вопрос:» of executors and reviewers (PLG-49).
   product: z.string().min(1).nullable().default(null),
   productFallback: z.string().nullable().default(null),
+  // Director (PLG-57): «К директору: срочно» in an urgent task starts it at once, in directorDirectory.
+  director: z.string().min(1).nullable().default(null),
+  directorFallback: z.string().nullable().default(null),
   byProject: z.record(z.string(), z.object({
     executor: z.string().min(1).optional(),
     executorFallback: z.string().nullable().optional(),
@@ -122,6 +133,8 @@ const boardSchema = z.object({
   inbox: z.string().nullable().default(null),
   homeTask: z.string().min(1),
   planFile: z.string().nullable().default(null),
+  // Where the director works (the company office); null — the urgent task's own workspace.
+  directorDirectory: z.string().nullable().default(null),
   notifyCommand: z.array(z.string()).min(1).nullable().default(null),
   notify: notifySchema,
   ladder: ladderSchema,
@@ -216,6 +229,7 @@ function boardToRelay(board: z.infer<typeof boardSchema>): unknown {
       handoff: { preset: presets.handoff, fallbackPreset: presets.handoffFallback, triageBatch: board.triageBatch },
       lead: board.lead,
       product: presets.product ? { preset: presets.product, fallbackPreset: presets.productFallback } : null,
+      director: presets.director ? { preset: presets.director, fallbackPreset: presets.directorFallback, directory: board.directorDirectory } : null,
       executors,
       limits: board.limits,
       workHours: board.workHours,
@@ -321,7 +335,7 @@ export function labelName(config: RelayConfig, key: LabelKey): string {
 }
 
 // The route of a channel: its own, else notifyCommand (batched as before); null — nowhere to send.
-export function notifyRoute(config: RelayConfig, channel: "decision" | "digest" | "urgent"): NotifyRoute | null {
+export function notifyRoute(config: RelayConfig, channel: "decision" | "digest"): NotifyRoute | null {
   const own = config.notify[channel];
   if (own) return own;
   return config.notifyCommand ? { command: config.notifyCommand, batch: true } : null;

@@ -608,6 +608,54 @@ describe("relay flow", () => {
     expect(fake.created.filter((c) => c.prompt.includes("Ты — продакт"))).toHaveLength(1);
   });
 
+  it("PLG-57: «Срочно:» + urgent wakes the product at once; its «К директору: срочно» wakes the director in the office; nothing to Telegram", async () => {
+    const { project, make } = board();
+    preset("Product", "claude");
+    preset("Director", "claude");
+    const office = join(tempDir, "hq");
+    await mkdir(office, { recursive: true });
+    const down = make("Site down");
+    const urgent = store.tasks.createLabel({ projectId: project.id, name: "urgent", color: "red" });
+    domain.updateTask({ taskId: down.id, labelIds: [urgent.id], authorName: "agent (exec)" });
+    await domain.createComment({ taskId: down.id, body: "Срочно: сайт отдаёт 502 с 10:05, откат не помог", notify: false, kind: "agent", authorName: "agent (exec)", threadId: "exec" });
+    const inbox = { command: ["inbox", "{taskKey}", "{message}"], batch: false };
+    // An old Telegram route for urgent in relay.json is ignored.
+    await writeConfig(
+      { product: { preset: "Product" }, director: { preset: "Director", directory: office } },
+      { notify: { decision: inbox, digest: inbox, urgent: ["telegram", "{taskKey}", "{message}"] }, skills: { executor: "relay-executor", reviewer: "relay-reviewer", handoff: "relay-handoff", lead: "ahq-product" } },
+    );
+    start();
+    await relay!.reconcileNow();
+    const product = fake.created.find((c) => c.prompt.includes(`срочное снизу ${down.key}`))!;
+    expect(product).toBeDefined();
+    expect(product.prompt).toContain("`ahq-product`");
+    expect(product.prompt).toContain("сайт отдаёт 502");
+    expect(relay!.state.listEvents({ type: "launch" }).some((e) => e.text.startsWith(`Срочное ${down.key}: запущен продакт PLG «Product»`))).toBe(true);
+    // Same facts again: no second product.
+    await relay!.reconcileNow();
+    expect(fake.created.filter((c) => c.prompt.includes("срочное снизу"))).toHaveLength(1);
+
+    await agentSays(product.agentId, down.id, "К директору: срочно — нужен откат DNS у регистратора, это деньги и публичное");
+    await turnEnds(product.agentId);
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(fake.archivedAgents).toContain(product.agentId);
+    const director = fake.created.find((c) => c.prompt.includes(`Ты — директор компании Auterva, срочное ${down.key}`))!;
+    expect(director).toBeDefined();
+    expect(director.prompt).toContain("нужен откат DNS у регистратора");
+    expect(director.prompt).toContain(`paseo-telegram send --urgent ${down.key}`);
+    expect(fake.workspaces.get(director.workspaceId)!.dir).toBe(office);
+    expect(relay!.state.listEvents({ type: "launch" }).some((e) => e.text.startsWith(`Срочное ${down.key}: запущен директор «Director»`))).toBe(true);
+    // The director writes to the owner itself; the relay sent nothing anywhere.
+    expect(notices).toHaveLength(0);
+    await turnEnds(director.agentId);
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(fake.archivedAgents).not.toContain(director.agentId);
+    expect(fake.created.filter((c) => c.prompt.includes("Ты — директор"))).toHaveLength(1);
+    expect(notices).toHaveLength(0);
+  });
+
   it("PLG-49 check 1: a task created straight in On Hold with question → answer, question taken off separately → Todo after reconcile", async () => {
     const { project } = board();
     const question = store.tasks.createLabel({ projectId: project.id, name: "question", color: "gray" });

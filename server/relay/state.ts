@@ -5,7 +5,7 @@ import type { PluginDatabase } from "../sqlite";
 import { initOutbox } from "./outbox";
 
 // "product": the product of a direction answering questions from below (PLG-49).
-export type RunRole = "executor" | "reviewer" | "handoff" | "product";
+export type RunRole = "executor" | "reviewer" | "handoff" | "product" | "director";
 export type RunOutcome =
   | "reported"
   | "question"

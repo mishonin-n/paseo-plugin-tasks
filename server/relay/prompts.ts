@@ -281,6 +281,54 @@ export function toDirector(body: string): string | null {
   return match ? match[1]!.trim() : null;
 }
 
+// «К директору: срочно …» — the product passes an urgent case up (ahq-product, PLG-57): the code
+// starts the director at once. Returns the text after «срочно», or null.
+export function urgentToDirector(body: string): string | null {
+  const text = toDirector(body);
+  if (text === null) return null;
+  const match = /^[\s*_]*срочно(?![а-яё])[\s*_.,:;!—–-]*([\s\S]*)$/i.exec(text);
+  return match ? match[1]!.trim() : null;
+}
+
+export interface UrgentPromptInput {
+  chain: string;
+  skill: string;
+  prefix: string;
+  key: string;
+  title: string;
+  status: string;
+  // The «Срочно:» comment from below, and the product's «К директору: срочно …» for the director.
+  raised: string;
+  passedUp?: string | null;
+}
+
+// The product woken by «Срочно:» + urgent (PLG-57): «срочное снизу KEY», at once, not on a pass.
+export function urgentProductInstructions(input: UrgentPromptInput): string {
+  return [
+    `Ты — продакт ${input.prefix}, срочное снизу ${input.key}. Работай по навыку \`${input.skill}\` (абзац «Срочное снизу»). Эстафета «${input.chain}» разбудила тебя сразу.`,
+    `### ${input.key} · ${input.status} · ${input.title}\n${input.raised}`,
+    [
+      "Одно из двух:",
+      `- цели направления и твои полномочия позволяют решить (откат выкладки, пауза задачи, ответ по обратимому) — реши, комментарий в ${input.key}, который начинается с «Продакт:», затем \`paseo-tasks update ${input.key} --remove-label urgent\`;`,
+      `- нет (деньги, публичное, необратимое, между направлениями) — комментарий в ${input.key}, который начинается с «К директору: срочно» — суть, что уже сделано, твоя рекомендация; метку urgent оставь. Код сразу разбудит директора.`,
+      "Владельцу не пиши: ему пишет только директор. Код задач не пиши, других агентов не запускай, к задачам не прикрепляйся: сессию уже привязала эстафета. Закончи ход, когда ответил.",
+    ].join("\n"),
+  ].join("\n\n");
+}
+
+// The director woken by the product's «К директору: срочно» (PLG-57): «срочное KEY».
+export function urgentDirectorInstructions(input: UrgentPromptInput & { why: string }): string {
+  return [
+    `Ты — директор компании Auterva, срочное ${input.key}. Работай по навыку \`ahq-director\` (раздел «Срочное (вне расписания)»). Эстафета «${input.chain}» разбудила тебя сразу: ${input.why}.`,
+    `### ${input.key} · ${input.status} · ${input.title} (направление ${input.prefix})\nСнизу: ${input.raised}${input.passedUp ? `\n\nПродакт: ${input.passedUp}` : ""}`,
+    [
+      `Реши, если это в твоих полномочиях: комментарий в ${input.key}, который начинается с «Директор:», затем \`paseo-tasks update ${input.key} --remove-label urgent\`.`,
+      `Иначе — сразу владельцу по навыку \`ahq-notify-owner\`: \`paseo-telegram send --urgent ${input.key} "…"\` одной фразой (что случилось, что сделано, что решить) и комментарий в ${input.key}, что ушло владельцу. Ты — единственный, кто пишет владельцу.`,
+      "Код задач не пиши, других агентов не запускай, к задачам не прикрепляйся: сессию уже привязала эстафета. Закончи ход, когда решил или написал владельцу.",
+    ].join("\n"),
+  ].join("\n\n");
+}
+
 export interface ProductPromptInput {
   chain: string;
   skill: string;

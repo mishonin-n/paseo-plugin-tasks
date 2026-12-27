@@ -25,6 +25,23 @@ export function productRunOf(run: { reason: string | null; taskId: string }): { 
   return { prefix: match[1]!.toUpperCase(), taskIds: listed.length > 0 ? listed : [run.taskId] };
 }
 
+// Urgent from below (PLG-57, owner 27.12): a comment that starts with «Срочно:» in a task with the
+// urgent label. The same ladder, only at once: the product of the task's project, then — on
+// «К директору: срочно …» — the director; only the director writes to the owner.
+export const URGENT_LINE = /^[\s*_]*Срочно[\s*_]*:[\s*_]*/i;
+
+export type UrgentStage = "product" | "director";
+
+// An urgent run is "urgent:STAGE:PREFIX:taskId": one task, its stage, its project.
+export function urgentRunReason(stage: UrgentStage, prefix: string, taskId: string): string {
+  return `urgent:${stage}:${prefix.toUpperCase()}:${taskId}`;
+}
+
+export function urgentRunOf(run: { reason: string | null }): { stage: UrgentStage; prefix: string; taskId: string } | null {
+  const match = /^urgent:(product|director):([^:]+):(.+)$/.exec(run.reason ?? "");
+  return match ? { stage: match[1] as UrgentStage, prefix: match[2]!.toUpperCase(), taskId: match[3]! } : null;
+}
+
 export interface UpperAnswer {
   comment: CommentView;
   text: string;

@@ -8,7 +8,7 @@ import type { PresetView } from "./model";
 import { providerKey, type ProviderLimit } from "./provider-limit";
 import { clock } from "./time";
 
-export type LaunchRole = "executor" | "reviewer" | "handoff" | "product";
+export type LaunchRole = "executor" | "reviewer" | "handoff" | "product" | "director";
 
 export interface PresetRequest {
   role: LaunchRole;
@@ -39,7 +39,7 @@ export interface ChooseContext {
   timeZone?: string;
 }
 
-export type PresetMiss = "no-project" | "no-reviewer" | "no-product";
+export type PresetMiss = "no-project" | "no-reviewer" | "no-product" | "no-director";
 
 export function choosePreset(request: PresetRequest, ctx: ChooseContext): PresetChoice | PresetMiss {
   const choice = chooseByConfig(request, ctx);
@@ -67,6 +67,11 @@ function chooseByConfig(request: PresetRequest, ctx: ChooseContext): PresetChoic
     if (!ctx.chain.product) return "no-product";
     const { preset, fallbackPreset } = ctx.chain.product;
     return request.attempt > 1 ? retry(preset, fallbackPreset) : pick(preset, "заготовка продакта");
+  }
+  if (request.role === "director") {
+    if (!ctx.chain.director) return "no-director";
+    const { preset, fallbackPreset } = ctx.chain.director;
+    return request.attempt > 1 ? retry(preset, fallbackPreset) : pick(preset, "заготовка директора");
   }
   const cfg = request.prefix ? ctx.chain.executors[request.prefix] ?? null : null;
   if (!cfg) return "no-project";
@@ -125,6 +130,7 @@ function candidates(request: PresetRequest, ctx: ChooseContext): string[] {
   let list: string[];
   if (request.role === "handoff") list = chainOf(ctx.chain.handoff.preset, ctx.chain.handoff.fallbackPreset);
   else if (request.role === "product") list = ctx.chain.product ? chainOf(ctx.chain.product.preset, ctx.chain.product.fallbackPreset) : [];
+  else if (request.role === "director") list = ctx.chain.director ? chainOf(ctx.chain.director.preset, ctx.chain.director.fallbackPreset) : [];
   else {
     const cfg = request.prefix ? ctx.chain.executors[request.prefix] : undefined;
     if (!cfg) return [];

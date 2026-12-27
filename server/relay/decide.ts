@@ -4,8 +4,8 @@ import { STATUS_LABELS, TASK_PRIORITIES, type TaskStatus } from "../../shared/co
 import { choosePreset, type PresetRequest } from "./choose";
 import { labelName, type LabelKey } from "./config";
 import type { Action, ChainSnapshot, CommentView, TaskView } from "./model";
-import { isOwnerComment, ownerAnswers, planDecision, productRunOf, QUESTION_LINE, questionRemoved, questionSince, upperAnswers } from "./ladder";
-import { isOwnerYes, toDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
+import { isOwnerComment, ownerAnswers, planDecision, productRunOf, QUESTION_LINE, questionRemoved, questionSince, upperAnswers, URGENT_LINE, urgentRunOf, type UrgentStage } from "./ladder";
+import { isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
 import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
 
 export { nextReviewPreset, pickReviewPreset } from "./choose";
@@ -14,6 +14,9 @@ import { isLimitRefusal, providerKey, providerLimits, PROVIDER_LIMIT_MINUTES } f
 import { dayKey, inWorkHours } from "./time";
 
 const WORKING = new Set(["running", "initializing"]);
+// Urgent that no launch could take this long (pause, launches, agents): an error in the feed for the
+// duty engineer, who starts the director's pass out of schedule, and a line in the director's inbox (PLG-57).
+const URGENT_STUCK_MS = 5 * 60_000;
 // A question from below starts with «Вопрос:» (owner-zones).
 const MINUTE = 60_000;
 
@@ -517,8 +520,39 @@ export function decide(s: ChainSnapshot): Action[] {
     productOpen.add(prefix);
   };
 
+  // ── Urgent runs (PLG-57): the product or the director on one urgent task ──
+  // Not one per project: an urgent case does not wait for the product's other questions.
+  const urgentOpen = new Set<string>();
+  const onUrgent = (run: RelayRun) => {
+    const of = urgentRunOf(run)!;
+    const who = of.stage === "director" ? "Директор" : `Продакт ${of.prefix}`;
+    const task = byId.get(run.taskId);
+    const agent = run.agentId ? s.live.get(run.agentId) : undefined;
+    const turnDone = !agent || (!WORKING.has(agent.status) && agent.pendingPermissionIds.length === 0);
+    const fail = (why: string) => {
+      close(run, "failed", { detail: why });
+      if (agent && of.stage === "product") archive(run, false);
+      journal(`${who} не справился со срочным ${task?.key ?? ""}: ${why}.`, `urgent-failed:${run.id}`, "error", run.taskId, run.agentId ?? undefined);
+    };
+    if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
+    if (!agent) return fail("сессия закрыта без ответа");
+    if (task && agent.pendingPermissionIds.length > 0) notifyPermissions(task, agent.pendingPermissionIds);
+    if (now - Date.parse(run.startedAt) > 2 * chain.handoffTimeoutMinutes * MINUTE && agent.pendingPermissionIds.length === 0) {
+      return fail(`молчит дольше ${2 * chain.handoffTimeoutMinutes} мин`);
+    }
+    if (turnDone && run.lastTurn === "completed") {
+      close(run, "reported");
+      // The director stays: the owner's answer by Telegram comes back to the one who asked.
+      if (of.stage === "product") archive(run, false);
+      journal(`${who} закончил ход по срочному ${task?.key ?? ""}.`, `urgent-done:${run.id}`, "run", run.taskId, run.agentId ?? undefined);
+      return;
+    }
+    urgentOpen.add(run.id);
+  };
+
   for (const run of s.openRuns) {
-    if (run.role === "executor") onExecutor(run);
+    if (urgentRunOf(run)) onUrgent(run);
+    else if (run.role === "executor") onExecutor(run);
     else if (run.role === "reviewer") onReviewer(run);
     else if (run.role === "product") onProduct(run);
     else onHandoff(run);
@@ -574,6 +608,70 @@ export function decide(s: ChainSnapshot): Action[] {
     }
   }
 
+  // ── Urgent from below (PLG-57, owner 27.12) ─────────────────────────
+  // «Срочно:» + urgent: the same ladder as a question, only at once — no waiting for a pass or a
+  // slot. The product of the task's project first; it solves («Продакт: …», urgent off) or passes
+  // up with «К директору: срочно …» — then the director at once. A product that ended without
+  // either, failed twice, or is not configured: the director. The relay never writes to the owner:
+  // only the director does. Nobody can be woken — an error for the duty engineer (fallback path).
+  const urgentRuns = recentRuns.filter((r) => urgentRunOf(r) !== null);
+  const urgentTasks = new Set<string>();
+  const urgentWanted: { task: TaskView; stage: UrgentStage; attempt: number; previous: string | null; why: string; since: string }[] = [];
+  const urgentStuck = (task: TaskView, stage: UrgentStage, why: string, since: string) => {
+    if (now - Date.parse(since) < URGENT_STUCK_MS) return;
+    const whom = stage === "director" ? "директора" : `продакта ${task.prefix.toUpperCase()}`;
+    journal(
+      `${task.key}: срочное не может разбудить ${whom} (${why}). Дежурный инженер: запусти проход директора вне расписания («Директор · проход по доске»).`,
+      `urgent-stuck:${task.id}:${stage}:${since}`,
+      "error",
+      task.id,
+    );
+    decision(task, `срочное, эстафета не смогла разбудить ${whom} (${why}) — разбери сразу`, `notify:urgent-stuck:${task.id}:${stage}:${since}`);
+  };
+  for (const task of tasks) {
+    if (!inChain(task) || !has(task, "urgent") || ["done", "canceled"].includes(task.status)) continue;
+    const raised = task.comments.filter((c) => c.kind !== "system" && URGENT_LINE.test(c.body)).at(-1);
+    if (!raised) continue; // urgent without «Срочно:» — only the queue's priority
+    urgentTasks.add(task.id);
+    const tried = (stage: UrgentStage, since: string) =>
+      urgentRuns.filter((r) => {
+        const of = urgentRunOf(r)!;
+        return of.taskId === task.id && of.stage === stage && r.startedAt >= since;
+      });
+    const up = task.comments.filter((c) => c.kind !== "system" && c.createdAt >= raised.createdAt && urgentToDirector(c.body) !== null).at(-1);
+    let since = raised.createdAt;
+    let why: string;
+    if (up) {
+      since = up.createdAt;
+      why = "продакт передал «К директору: срочно»";
+    } else {
+      if (upperAnswers(config, s.tasks, task, raised.createdAt, "answer").length > 0) continue;
+      const product = tried("product", raised.createdAt);
+      if (product.some((r) => r.endedAt === null)) continue; // at work, or ended in this pass
+      const failed = product.filter((r) => r.outcome === "failed");
+      if (product.some((r) => r.outcome !== "failed")) why = `продакт ${task.prefix.toUpperCase()} закончил ход без ответа`;
+      else if (failed.length >= 2) why = `продакт ${task.prefix.toUpperCase()} дважды не справился`;
+      else if (!chain.product) why = "продакта нет (presets.product)";
+      else {
+        urgentWanted.push({ task, stage: "product", attempt: failed.length + 1, previous: failed.at(-1)?.presetName ?? null, why: "срочное снизу", since });
+        continue;
+      }
+    }
+    // The director's stage: answered by the director (or the owner) — done.
+    if (upperAnswers(config, s.tasks, task, since, "answer").some((a) => a.who !== "продакт")) continue;
+    const director = tried("director", since);
+    if (director.some((r) => r.endedAt === null || r.outcome !== "failed")) continue;
+    if (director.length >= 2) {
+      urgentStuck(task, "director", "директор дважды не справился", director.at(-1)!.startedAt);
+      continue;
+    }
+    if (!chain.director) {
+      urgentStuck(task, "director", "нет заготовки директора (presets.director)", since);
+      continue;
+    }
+    urgentWanted.push({ task, stage: "director", attempt: director.length + 1, previous: director.at(-1)?.presetName ?? null, why, since });
+  }
+
   // ── Questions from below → the product of the direction (PLG-49) ────
   // Steps are not skipped: a «Вопрос:» goes to the product of the task's project (a launch with the
   // skill skills.lead), not to the director. The product answers («Продакт: …» + Todo) or passes it
@@ -593,6 +691,8 @@ export function decide(s: ChainSnapshot): Action[] {
   };
   for (const task of tasks) {
     if (touched.has(task.id) || !inChain(task) || !has(task, "question") || ["backlog", "done", "canceled"].includes(task.status)) continue;
+    // An urgent case goes its own faster way (above); its product sees the question too.
+    if (urgentTasks.has(task.id)) continue;
     const asked = task.comments.filter((c) => c.kind !== "system" && QUESTION_LINE.test(c.body)).at(-1);
     const since = asked?.createdAt ?? questionSince(task, questionLabel);
     const up = task.comments.filter((c) => c.kind !== "system" && c.createdAt >= since && toDirector(c.body) !== null).at(-1);
@@ -716,7 +816,38 @@ export function decide(s: ChainSnapshot): Action[] {
       }
     }
   }
-  const boardWorking = () => s.boardWorkingElsewhere + chainWorking + (handoffOpen ? 1 : 0) + productOpen.size;
+  const boardWorking = () => s.boardWorkingElsewhere + chainWorking + (handoffOpen ? 1 : 0) + productOpen.size + urgentOpen.size;
+
+  // ── Urgent launches (PLG-57): first, outside work hours, up to maxAgents + urgentExtra ──
+  let launched = 0;
+  const blocked = new Set<"paused" | "hours" | "launches" | "maxAgents">();
+  for (const want of urgentWanted) {
+    const choice = choosePreset({ role: want.stage, prefix: want.task.prefix, attempt: want.attempt, previous: want.previous }, chooseCtx);
+    if (typeof choice === "string") {
+      urgentStuck(want.task, want.stage, want.stage === "director" ? "нет заготовки директора" : "нет заготовки продакта", want.since);
+      continue;
+    }
+    let stop: string | null = null;
+    if (paused) {
+      blocked.add("paused");
+      stop = "эстафета на паузе";
+    } else if (launchesLeft <= 0) {
+      blocked.add("launches");
+      stop = "запуски на сегодня кончились";
+    } else if (boardWorking() >= config.maxAgents + config.urgentExtra) {
+      blocked.add("maxAgents");
+      stop = `заняты все ${config.maxAgents + config.urgentExtra} мест`;
+    }
+    if (stop) {
+      urgentStuck(want.task, want.stage, stop, want.since);
+      continue;
+    }
+    launchesLeft -= 1;
+    launched += 1;
+    urgentOpen.add(`new:${want.task.id}:${want.stage}`);
+    launchedOn(choice);
+    actions.push({ kind: "launchUrgent", stage: want.stage, taskId: want.task.id, prefix: want.task.prefix.toUpperCase(), presetName: choice.presetName, why: `${want.why}; ${choice.why}`, attempt: want.attempt });
+  }
 
   // ── Handoff ──────────────────────────────────────────────────────────
   const hours = inWorkHours(now, chain.workHours);
@@ -762,8 +893,6 @@ export function decide(s: ChainSnapshot): Action[] {
   const refillAlone =
     refillNeeded && (readyTodo === 0 || (!pendingFirst && !executorAtWork && now - lastHandoffAt >= chain.refillEveryMinutes * MINUTE));
   const handoffNeeded = reportsNeed || planChanged || refillAlone || handoffRetryOf !== null || inbox.length > 0 || replies.length > 0;
-  const blocked = new Set<"paused" | "hours" | "launches" | "maxAgents">();
-  let launched = 0;
   if (handoffNeeded && !handoffOpen) {
     if (paused) blocked.add("paused");
     else if (!hours) blocked.add("hours");
@@ -867,7 +996,7 @@ export function decide(s: ChainSnapshot): Action[] {
       journal(`${item.task.key}: нет заготовки исполнителя для проекта ${item.task.prefix}.`, `nopreset:${item.task.id}:${today}`, "error", item.task.id);
       continue;
     }
-    if (choice === "no-product") continue; // not asked here
+    if (choice === "no-product" || choice === "no-director") continue; // not asked here
     if (choice === "no-reviewer") {
       journal(`${item.task.key}: у проекта ${item.task.prefix} нет заготовки проверяющего — проверка не запущена.`, `noreviewer:${item.task.id}:${today}`, "error", item.task.id);
       digest(item.task.key, `у проекта ${item.task.prefix} нет заготовки проверяющего, ${item.task.key} ждёт проверки.`, `notify:noreviewer:${item.task.prefix}:${today}`);

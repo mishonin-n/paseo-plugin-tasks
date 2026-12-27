@@ -91,8 +91,9 @@ export function chainProjects(store: TasksApiStore, chain: ChainConfig): Project
   return store.tasks.listProjects().filter((p) => wanted.has(p.prefix.toUpperCase()));
 }
 
-// Owner replies wake the chain (§10.3): tasks that wait on the owner carry their comments.
-const OWNER_WAIT_LABEL_KEYS = ["question", "owner", "approve"] as const;
+// Owner replies wake the chain (§10.3): tasks that wait on the owner carry their comments; an urgent
+// task too — its «Срочно:» and «К директору: срочно» wake the product and the director (PLG-57).
+const OWNER_WAIT_LABEL_KEYS = ["question", "owner", "approve", "urgent"] as const;
 
 function taskView(store: TasksApiStore, task: Task, prefix: string, withComments: boolean, ownerLabels: readonly string[] = [], epicLabel = "epic"): TaskView {
   const labels = store.tasks.listLabelsForTask(task.id).map((l) => l.name);

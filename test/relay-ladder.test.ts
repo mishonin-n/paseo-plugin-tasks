@@ -209,7 +209,7 @@ describe("ladder: notification routes (relay.json notify)", () => {
     return parsed.config;
   };
 
-  it("decision and digest to the director's inbox unbatched, urgent to Telegram; no route → notifyCommand", () => {
+  it("decision and digest to the director's inbox unbatched; no urgent route (PLG-57); no route → notifyCommand", () => {
     const cfg = read({
       notifyCommand: ["paseo-telegram", "send", "{taskKey}", "{message}"],
       notify: {
@@ -219,14 +219,14 @@ describe("ladder: notification routes (relay.json notify)", () => {
     });
     expect(notifyRoute(cfg, "decision")).toEqual({ command: ["relay-notice.sh", "{taskKey}", "{message}"], batch: false });
     expect(notifyRoute(cfg, "digest")?.batch).toBe(false);
-    expect(notifyRoute(cfg, "urgent")).toEqual({ command: ["paseo-telegram", "send", "{taskKey}", "{message}"], batch: true });
-    const short = read({ notify: { urgent: ["paseo-telegram", "send", "--urgent", "{taskKey}", "{message}"] } });
-    expect(notifyRoute(short, "urgent")).toEqual({ command: ["paseo-telegram", "send", "--urgent", "{taskKey}", "{message}"], batch: true });
-    expect(notifyRoute(short, "decision")).toBeNull();
+    // An old Telegram route for urgent is read and dropped: the relay never writes to the owner (PLG-57).
+    const old = read({ notify: { urgent: ["paseo-telegram", "send", "--urgent", "{taskKey}", "{message}"] } });
+    expect(old.notify).toEqual({});
+    expect(notifyRoute(old, "decision")).toBeNull();
     expect(read({}).ladder).toEqual({ answer: ["директор", "продакт"], accept: ["директор"] });
   });
 
-  it("an unbatched route sends every decision and every trouble line at once; urgent goes on its own channel", async () => {
+  it("an unbatched route sends every decision and every trouble line at once; an old urgent row goes to the director's inbox", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tasks-ladder-"));
     const db = openTasksDatabase(join(dir, "tasks.db"));
     try {
@@ -236,20 +236,21 @@ describe("ladder: notification routes (relay.json notify)", () => {
       const flush = (now: number) => flushOutbox({
         db, chainId: "factory", now,
         send: async (key, text, channel) => (sent.push([channel, key, text]), "sent"),
-        batched: (channel) => channel === "urgent",
+        batched: () => false,
         ownerAnsweredSince: () => false,
         event: () => {},
       });
       putNotice(db, { key: "a", chainId: "factory", taskKey: "PLG-5", channel: "decision", text: "приёмка: решает директор" }, at);
       putNotice(db, { key: "b", chainId: "factory", taskKey: "PLG-6", channel: "decision", text: "лимит возвратов" }, at);
       putNotice(db, { key: "c", chainId: "factory", taskKey: "PLG-7", channel: "digest", text: "две попытки упали" }, at);
-      putNotice(db, { key: "d", chainId: "factory", taskKey: "PLG-8", channel: "urgent", text: "упало у пользователей" }, at);
+      // A row from before PLG-57 (channel "urgent"): the decision route, not Telegram.
+      putNotice(db, { key: "d", chainId: "factory", taskKey: "PLG-8", channel: "urgent" as never, text: "упало у пользователей" }, at);
       expect(await flush(at)).toBeNull();
       expect(sent).toEqual([
         ["decision", "PLG-5", "приёмка: решает директор"],
         ["decision", "PLG-6", "лимит возвратов"],
         ["digest", "PLG-7", "две попытки упали"],
-        ["urgent", "PLG-8", "упало у пользователей"],
+        ["decision", "PLG-8", "упало у пользователей"],
       ]);
       // A second decision on PLG-5 waits until someone up the ladder answers there.
       putNotice(db, { key: "e", chainId: "factory", taskKey: "PLG-5", channel: "decision", text: "ещё" }, at + 60_000);

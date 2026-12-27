@@ -117,6 +117,8 @@ export type Action =
     }
   // The product of a direction answers questions from below (PLG-49); the run sits on the first task.
   | { kind: "launchProduct"; prefix: string; presetName: string; why?: string; attempt: number; taskIds: string[] }
+  // Urgent from below (PLG-57): the product of the task's project, or the director, at once on one task.
+  | { kind: "launchUrgent"; stage: "product" | "director"; taskId: string; prefix: string; presetName: string; why: string; attempt: number }
   | { kind: "send"; agentId: string; text: string; onceKey: string; nudgeTaskId?: string; nudgeRunId?: string; nudgeTurns?: number }
   // channel "decision": the owner must decide, sent batched; "digest": automation trouble, daily digest.
   // holdMinutes: counts only while re-emitted for that long (a permission still hanging).

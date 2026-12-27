@@ -1,6 +1,7 @@
 // Notifications of the relay (design §19d; lists of questions, PLG-49). Each channel has its route
 // (relay.json `notify`, config.ts notifyRoute): decisions go to the next step of the ladder — the
-// director's inbox — and automation trouble too; Telegram only for "urgent". A batched route
+// director's inbox — and automation trouble too. The relay never writes to the owner itself (PLG-57):
+// urgent goes up the ladder by launches (product, then director), not by a notice. A batched route
 // (the old Telegram one) sends at most one message per 15 minutes (several become one numbered
 // message) and a daily digest of trouble; an unbatched route (an inbox file) sends each notice at
 // once. Either way at most one decision per task until someone up the ladder answers in it.
@@ -13,13 +14,14 @@ const DIGEST_EVERY_MS = 24 * 3600_000;
 // A held entry (a hanging permission) counts only while the decider still emits it.
 const SEEN_FRESH_MS = 20 * 60_000;
 
-export type Channel = "decision" | "digest" | "urgent";
+export type Channel = "decision" | "digest";
 
 interface Row {
   key: string;
   chain_id: string;
   task_key: string;
-  channel: Channel;
+  // "urgent" — rows left from before PLG-57; they go to the decision route (the director's inbox).
+  channel: Channel | "urgent";
   text: string;
   hold_minutes: number | null;
   created_at: string;
@@ -79,7 +81,7 @@ export async function flushOutbox(deps: FlushDeps): Promise<number | null> {
     const row = db.prepare<[string, string], { at: string | null }>("SELECT max(sent_at) AS at FROM relay_outbox WHERE chain_id = ? AND channel = ? AND status = 'sent'").get(chainId, channel);
     return row?.at ? Date.parse(row.at) : null;
   };
-  const pending = (channel: Channel) =>
+  const pending = (channel: Channel | "urgent") =>
     db.prepare<[string, string], Row>("SELECT * FROM relay_outbox WHERE chain_id = ? AND channel = ? AND status IS NULL ORDER BY created_at").all(chainId, channel);
   let next: number | null = null;
   const later = (at: number) => {
@@ -100,7 +102,7 @@ export async function flushOutbox(deps: FlushDeps): Promise<number | null> {
     decisions.push(row);
   }
   const batched = (channel: Channel) => deps.batched?.(channel) ?? true;
-  // One notice at a time (unbatched route, urgent); false — stop, retry later.
+  // One notice at a time (unbatched route); false — stop, retry later.
   const sendEach = async (rows: Row[], channel: Channel, what: string): Promise<boolean> => {
     for (const row of rows) {
       try {
@@ -173,7 +175,7 @@ export async function flushOutbox(deps: FlushDeps): Promise<number | null> {
     }
   }
 
-  // ── Urgent: at once, one by one (Telegram) ──
-  await sendEach(pending("urgent"), "urgent", "Срочное");
+  // ── Urgent rows from before PLG-57: to the director's inbox, never to the owner ──
+  await sendEach(pending("urgent"), "decision", "Срочное — во входящие директора");
   return next;
 }
