@@ -17,6 +17,20 @@ const executorSchema = z.object({
   reviewPresets: z.array(z.string().min(1)).default([]),
 });
 
+// At most so many agents at work in a project at once, whatever the preset (PLG-94; owner 27.12:
+// «в DST одновременно один исполнитель — dev и Playwright общие»). Counted: executors and reviewers
+// of the relay, agents started by hand on its tasks, ZeroSub continuations. A project without an
+// entry takes what `concurrency` and `maxAgents` leave.
+const projectLimitsSchema = z.record(z.string().min(1), z.object({ executors: z.number().int().min(1) })).default({});
+
+/** How many may work in project `prefix` at once (relay.json projectLimits); null: no limit of its own. */
+export function projectLimit(chain: Pick<ChainConfig, "projectLimits">, prefix: string): number | null {
+  for (const [key, limit] of Object.entries(chain.projectLimits ?? {})) {
+    if (key.trim().toUpperCase() === prefix.trim().toUpperCase()) return limit.executors;
+  }
+  return null;
+}
+
 const chainSchema = z.object({
   id: z.string().min(1),
   enabled: z.boolean().default(true),
@@ -47,6 +61,7 @@ const chainSchema = z.object({
     directory: z.string().nullable().default(null),
   }).nullable().default(null),
   executors: z.record(z.string(), executorSchema),
+  projectLimits: projectLimitsSchema,
   limits: z.object({
     launchesPerDay: z.number().int().min(0).default(20),
     runsPerTaskPerDay: z.number().int().min(1).default(3),
@@ -139,6 +154,8 @@ const boardSchema = z.object({
   notify: notifySchema,
   ladder: ladderSchema,
   presets: boardPresetsSchema,
+  // How many may work at once in a project, by project prefix (PLG-94).
+  projectLimits: projectLimitsSchema,
   triageBatch: z.number().int().min(1).default(10),
   limits: z.object({
     launchesPerDay: z.number().int().min(0).default(40),
@@ -231,6 +248,7 @@ function boardToRelay(board: z.infer<typeof boardSchema>): unknown {
       product: presets.product ? { preset: presets.product, fallbackPreset: presets.productFallback } : null,
       director: presets.director ? { preset: presets.director, fallbackPreset: presets.directorFallback, directory: board.directorDirectory } : null,
       executors,
+      projectLimits: board.projectLimits,
       limits: board.limits,
       workHours: board.workHours,
       reportGraceMinutes: board.reportGraceMinutes,

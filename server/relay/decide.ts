@@ -2,8 +2,9 @@
 // from facts; events only wake it up. Nothing here talks to Paseo or SQLite.
 import { STATUS_LABELS, TASK_PRIORITIES, type TaskStatus } from "../../shared/constants";
 import { choosePreset, type PresetRequest } from "./choose";
-import { labelName, type LabelKey } from "./config";
-import type { Action, ChainSnapshot, CommentView, TaskView } from "./model";
+import { labelName, projectLimit, type LabelKey } from "./config";
+import { agentLabel, continuationOf, continuationsOf, isAtWork, turnOf } from "./continuation";
+import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "./model";
 import { isOwnerComment, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, leadQuestion, leadRunOf, ownerAnswers, planDecision, productRunOf, QUESTION_LINE, questionRemoved, questionSince, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type UrgentStage } from "./ladder";
 import { isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
 import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
@@ -212,11 +213,51 @@ export function decide(s: ChainSnapshot): Action[] {
     };
   };
 
+  // ── ZeroSub continuations (PLG-94, continuation.ts) ─────────────────
+  // A continuation seen in this pass gets a run of its own in act; until the next pass brings that
+  // run, it is counted by hand among those at work.
+  const carriedOn: { task: TaskView; agent: LiveAgent }[] = [];
+  // A continuation at work that gets no run: beside a later run of the relay (two agents in one
+  // folder) or on a task the queue does not give out.
+  const strays: { task: TaskView; agent: LiveAgent }[] = [];
+  const adoptContinuation = (ofRun: RelayRun, task: TaskView, agent: LiveAgent, back = false) => {
+    touched.add(task.id);
+    carriedOn.push({ task, agent });
+    actions.push({
+      kind: "adoptContinuation",
+      taskId: task.id,
+      agentId: agent.id,
+      ofRunId: ofRun.id,
+      attempt: ofRun.attempt,
+      presetName: ofRun.presetName,
+      workspaceId: agent.workspaceId ?? ofRun.workspaceId,
+      turn: turnOf(agent),
+      ...(back ? { back: true } : {}),
+    });
+  };
+
   // ── Executor runs ────────────────────────────────────────────────────
   const onExecutor = (run: RelayRun) => {
     const task = byId.get(run.taskId);
     if (!task) return close(run, "canceled", { detail: "задача удалена" });
-    const agent = run.agentId ? s.live.get(run.agentId) : undefined;
+    // ZeroSub carried this agent's session on in a new agent after it stopped on its account's
+    // limit: that agent works on the task in the same place. The run closes with its own facts kept
+    // (the provider's refusal among them) and the continuation gets a run of its own; the task stays
+    // where it is — not back to Todo with a retry into the same folder.
+    const own = run.agentId ? s.live.get(run.agentId) : undefined;
+    const stopped = run.lastTurn === "failed" || own?.status === "error" || !own;
+    const carried = stopped && run.lastTurn !== "canceled" ? continuationOf(s.live, run.agentId) : null;
+    if (carried) {
+      if (run.lastTurn === "failed" || own?.status === "error") {
+        close(run, "failed", { detail: run.lastError ?? "ошибка хода" });
+        limitRefusal(run, task); // the provider's limit is said as after any failure
+      } else {
+        close(run, "silent", { ...reportFields(run, task), detail: "сессия закрыта — работу продолжает другой агент" });
+      }
+      adoptContinuation(run, task, carried);
+      return;
+    }
+    const agent = own;
     const report = () => reportFields(run, task);
     // The status changed, but the agent is still in its turn (or waits for a permission): it may
     // still write in its folder. The run stays open and keeps its place and the shared folder
@@ -653,6 +694,46 @@ export function decide(s: ChainSnapshot): Action[] {
     else onHandoff(run);
   }
 
+  // ── Continuations of closed runs (PLG-94) ───────────────────────────
+  // The pass that saw the failure came before ZeroSub started the continuation: the run is closed,
+  // the task is back in Todo with its retry, and the continuation works there all the same. It gets
+  // a run of its own and the task its place back; the retry waits. A continuation at work that gets
+  // no run — beside a later run of the relay (two agents in one folder), or on a task the queue
+  // does not give out — is counted as work and said once.
+  const runAgents = new Set(recentRuns.map((r) => r.agentId).filter((id): id is string => Boolean(id)));
+  const isSessionOf = (task: TaskView, agent: LiveAgent) => runAgents.has(agent.id) || task.threads.some((t) => t.threadId === agent.id);
+  for (const task of tasks) {
+    if (["done", "canceled"].includes(task.status) || touched.has(task.id)) continue;
+    const executors = allRuns(task.id).filter((r) => r.role === "executor");
+    const latest = executors.at(-1);
+    if (!latest?.agentId) continue;
+    const open = executors.some((r) => !r.endedAt);
+    const carried = continuationOf(s.live, latest.agentId);
+    if (carried && !isSessionOf(task, carried) && carried.status !== "error" && task.status === "todo" && !open) {
+      adoptContinuation(latest, task, carried, true);
+      // A task waiting for people (question, owner) keeps its status: the labels keep the queue away.
+      if (isReadyTodo(task)) setStatus(task, { status: "in_progress" });
+      continue;
+    }
+    const seen = new Set<string>();
+    for (const run of executors) {
+      for (const stray of continuationsOf(s.live, run.agentId)) {
+        // A continuation of a continuation hangs under both runs: it is one agent all the same.
+        if (seen.has(stray.id) || isSessionOf(task, stray) || !isAtWork(stray)) continue;
+        seen.add(stray.id);
+        strays.push({ task, agent: stray });
+        journal(
+          open
+            ? `${task.key}: продолжение сбойной сессии (${agentLabel(stray)}) работает вместе с исполнителем эстафеты — два агента в одном рабочем месте; нового запуска нет.`
+            : `${task.key}: продолжение сбойной сессии (${agentLabel(stray)}) работает, а задача в статусе ${STATUS_LABELS[task.status]} — считаю работой по задаче, ничего не запускаю.`,
+          `stray:${stray.id}`,
+          open ? "error" : "note",
+          task.id,
+        );
+      }
+    }
+  }
+
   // ── Owner acceptance (In Review + approve) ───────────────────────────
   const awaitingOwner = new Set<string>();
   for (const task of tasks) {
@@ -937,6 +1018,9 @@ export function decide(s: ChainSnapshot): Action[] {
   // ── Who is at work ───────────────────────────────────────────────────
   const foreignWriters = new Map<string, number>();
   const launchedWriters = new Map<string, number>();
+  // Executors and reviewers this pass started, per project: from the moment it is decided a launch
+  // takes a place of the project's own limit (PLG-94).
+  const launchedIn = new Map<string, number>();
   const relayAgents = new Set(s.openRuns.map((r) => r.agentId).filter(Boolean));
   const counted = new Set<string>();
   for (const task of tasks) {
@@ -956,6 +1040,15 @@ export function decide(s: ChainSnapshot): Action[] {
         }
       }
     }
+  }
+  // ZeroSub continuations (PLG-94): one that gets its run in this pass, or one beside a later run.
+  // Like any agent at work on the task they take a slot, keep the task busy and may write in its folder.
+  for (const { task, agent } of [...carriedOn, ...strays]) {
+    if (!isAtWork(agent) || task.status === "done" || task.status === "canceled") continue;
+    counted.add(agent.id);
+    chainWorking += 1;
+    busy.add(task.id);
+    if (task.status !== "in_review") foreignWriters.set(task.prefix.toUpperCase(), (foreignWriters.get(task.prefix.toUpperCase()) ?? 0) + 1);
   }
   const boardWorking = () => s.boardWorkingElsewhere + chainWorking + (handoffOpen ? 1 : 0) + productOpen.size + urgentOpen.size + leadOpen.size;
 
@@ -1186,6 +1279,14 @@ export function decide(s: ChainSnapshot): Action[] {
       blocked.add("maxAgents");
       continue;
     }
+    // A project with a limit of its own (relay.json projectLimits, PLG-94): at most so many at work
+    // there at once, whatever the preset — its dev server, emulator and test runs are one set.
+    const prefix = item.task.prefix.toUpperCase();
+    const cap = projectLimit(chain, prefix);
+    if (cap !== null && atWorkIn(prefix) >= cap) {
+      journal(`${prefix}: лимит проекта — одновременно не больше ${cap} ${cap === 1 ? "исполнителя" : "исполнителей"}, ${item.task.key} ждёт.`, `project-limit:${prefix}:${today}`, "note", item.task.id);
+      continue;
+    }
     const failed = item.kind === "reviewer" ? failedReviews(item.task) : [];
     const retry = item.kind === "executor" && item.resume?.reason === "retry";
     const attempt = item.kind === "reviewer" ? failed.length + 1 : retry ? 2 : 1;
@@ -1208,7 +1309,6 @@ export function decide(s: ChainSnapshot): Action[] {
     if (held(choice, `${item.task.key} (${item.kind === "reviewer" ? "проверка" : "исполнитель"})`, `${item.kind}:${item.task.id}`, item.task.id)) continue;
     // A project without worktrees works in one shared folder: one executor at a time there.
     if (item.kind === "executor" && !isWorktree(choice.presetName)) {
-      const prefix = item.task.prefix.toUpperCase();
       if (writersAt(prefix) > 0) {
         journal(`${prefix}: работа в общей папке проекта, ${item.task.key} ждёт, пока закончит другой исполнитель.`, `shared-folder:${prefix}:${today}`, "note", item.task.id);
         continue;
@@ -1235,6 +1335,7 @@ export function decide(s: ChainSnapshot): Action[] {
     launchesLeft -= 1;
     launched += 1;
     chainWorking += 1;
+    launchedIn.set(prefix, (launchedIn.get(prefix) ?? 0) + 1);
   }
   if (firstConsumed) actions.push({ kind: "chainState", patch: { firstTaskId: null } });
 
@@ -1242,9 +1343,32 @@ export function decide(s: ChainSnapshot): Action[] {
     return presetFor(presetName)?.environmentKind === "new-worktree";
   }
 
+  // The relay's runs of a project still at work: open and not closed in this pass.
+  function openRunsIn(prefix: string, role: "executor" | "reviewer"): number {
+    return s.openRuns.filter((r) => r.role === role && !closed.has(r.id) && byId.get(r.taskId)?.prefix.toUpperCase() === prefix).length;
+  }
+
+  // Executors whose run closed with their report in this pass: the task is In Review, and its check
+  // takes the project's place on the next pass — before a new executor of the project (§13: finish
+  // what is started first). Without this the next executor took the place in the pass of the report,
+  // and the check waited for it.
+  function justReported(prefix: string): number {
+    return s.openRuns.filter((r) => {
+      const task = byId.get(r.taskId);
+      return r.role === "executor" && closed.has(r.id) && task?.status === "in_review" && task.prefix.toUpperCase() === prefix;
+    }).length;
+  }
+
+  // Who may be writing in a project's shared folder now: the relay's executors at work, agents started
+  // by hand on its tasks and ZeroSub continuations.
   function writersAt(prefix: string): number {
-    const relay = s.openRuns.filter((r) => r.role === "executor" && !closed.has(r.id) && byId.get(r.taskId)?.prefix.toUpperCase() === prefix).length;
-    return relay + (foreignWriters.get(prefix) ?? 0) + (launchedWriters.get(prefix) ?? 0);
+    return openRunsIn(prefix, "executor") + (foreignWriters.get(prefix) ?? 0) + (launchedWriters.get(prefix) ?? 0);
+  }
+
+  // Who is at work in a project now, for its own limit (relay.json projectLimits): writers, the
+  // relay's reviewers (their check runs the same build and tests), and this pass's launches.
+  function atWorkIn(prefix: string): number {
+    return writersAt(prefix) + openRunsIn(prefix, "reviewer") + justReported(prefix) + (launchedIn.get(prefix) ?? 0);
   }
 
   function executorProviderFor(task: TaskView): string | null {

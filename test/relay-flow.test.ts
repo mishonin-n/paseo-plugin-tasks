@@ -14,7 +14,20 @@ import { confirmRunAgents, loadLiveAgents } from "../server/relay/snapshot";
 import { openTasksDatabase } from "../server/sqlite";
 import { runTasksCli } from "../server/cli-runner";
 
-type Agent = { id: string; status: string; provider: string; workspaceId: string; updatedAt: string; archivedAt: string | null; pendingPermissions: { id: string }[] };
+type Agent = {
+  id: string;
+  status: string;
+  provider: string;
+  workspaceId: string;
+  updatedAt: string;
+  archivedAt: string | null;
+  pendingPermissions: { id: string }[];
+  // As the daemon's agent: the labels (PLG-94 reads ZeroSub's) and what the last turn did.
+  labels?: Record<string, string>;
+  createdAt?: string;
+  lastError?: string | null;
+  title?: string | null;
+};
 
 function fakePaseo(root: string) {
   const agents = new Map<string, Agent>();
@@ -66,6 +79,7 @@ function fakePaseo(root: string) {
     agents: {
       list: async () => ({ entries: [...agents.values()].map((agent) => ({ agent })) }),
       ref: (id: string) => ({
+        refresh: async () => (agents.has(id) ? { agent: agents.get(id) } : null),
         timeline: {
           refetch: async () => ({ entries: timelines.has(id) ? [{ item: { type: "assistant_message", text: timelines.get(id) } }] : [] }),
         },
@@ -503,6 +517,177 @@ describe("relay flow", () => {
     await relay!.reconcileNow();
     expect(relay!.state.listRunsForTask(work.id).find((r) => r.role === "executor")?.outcome).toBe("reported");
     expect(fake.created.length).toBeGreaterThan(1);
+  });
+
+  // ZeroSub carries a failed session on in a new agent of the same workspace (its server/handoff.ts):
+  // bound to another account, not attached to the task, the label as its only link.
+  const CREDIT = "Credit balance is too low · Add funds: clau.de/add-funds";
+  // An executor's instructions for a task (the reviewer's start with the same line).
+  const executorsOn = (key: string, created: { prompt: string }) => created.prompt.includes(`Задача ${key},`) && !created.prompt.includes("Ты проверяющий");
+  const zeroSubContinues = (executor: { agentId: string; workspaceId: string }, key: string, title: string) => {
+    const continuation: Agent = {
+      id: "zerosub-continuation",
+      status: "running",
+      provider: "codex",
+      workspaceId: executor.workspaceId,
+      updatedAt: new Date().toISOString(),
+      createdAt: new Date().toISOString(),
+      archivedAt: null,
+      pendingPermissions: [],
+      lastError: null,
+      title: `${key} · ${title} (continued on ChatGPT)`,
+      labels: { "zerosub.continued-from": executor.agentId },
+    };
+    fake.agents.set(continuation.id, continuation);
+    return continuation;
+  };
+
+  it("PLG-94: the executor failed on «Credit balance is too low» and ZeroSub carried its session on — the relay sees the continuation, starts no retry into its folder, and reads its report", async () => {
+    const { make } = board();
+    const work = make("Work");
+    make("Next");
+    await writeConfig();
+    start();
+    await relay!.reconcileNow();
+    const executor = fake.created[0]!;
+    const failed = relay!.state.listOpenRuns()[0]!;
+    await turnEnds(executor.agentId, null, "failed", CREDIT);
+    // The continuation is there half a second after the failure — before the relay's pass (27.12, 14:28:53 and 14:28:57).
+    const continuation = zeroSubContinues(executor, work.key, work.title);
+
+    await relay!.reconcileNow(); // the pass that sees the failure
+    expect(fake.created).toHaveLength(1); // no retry
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+    expect(relay!.state.listResumes()).toEqual([]);
+    const runs = relay!.state.listRunsForTask(work.id);
+    expect(runs.map((r) => [r.agentId, r.outcome, r.detail, r.reason])).toEqual([
+      [executor.agentId, "failed", CREDIT, "queue"],
+      [continuation.id, null, null, `continuation:${failed.id}`],
+    ]);
+    expect(runs[1]).toMatchObject({ workspaceId: executor.workspaceId, provider: "codex", presetName: "Dev", attempt: 1, lastTurn: null, startedAt: continuation.createdAt });
+    // A session of the card, like an agent the relay started.
+    expect(store.tasks.listTaskThreads(work.id).map((t) => [t.threadId, t.workspaceId, t.liveStatus, t.title])).toContainEqual([continuation.id, executor.workspaceId, "working", continuation.title!]);
+    const line = relay!.state.listEvents({ type: "launch" }).find((e) => e.text.includes("продолжение сбойной сессии"))!;
+    expect(line).toMatchObject({ taskId: work.id, taskKey: work.key });
+    expect(line.text).toBe(`${work.key}: продолжение сбойной сессии — агент ${continuation.id} (codex) продолжает исполнителя ${executor.agentId.slice(0, 8)} в том же рабочем месте; задача не возвращается в Todo, повтор не запускается.`);
+
+    // While it works: its run is the open one, the task is left alone.
+    await relay!.reconcileNow();
+    expect(fake.created).toHaveLength(1);
+    expect(relay!.state.listOpenRuns().map((r) => r.agentId)).toEqual([continuation.id]);
+    expect(relay!.state.listEvents({ type: "launch" }).filter((e) => e.text.includes("продолжение сбойной сессии"))).toHaveLength(1);
+
+    // Its report: the usual way from there — the run closes with it, the check follows.
+    await agentSays(continuation.id, work.id, "Сделано, тесты 12/12.\nПредлагаю следующим: нет");
+    domain.updateTask({ taskId: work.id, status: "in_review", authorName: `agent (${continuation.id})` });
+    await turnEnds(continuation.id);
+    await relay!.reconcileNow();
+    const report = store.tasks.listComments(work.id).find((c) => c.body.startsWith("Сделано"))!;
+    expect(relay!.state.listRunsForTask(work.id).at(-1)).toMatchObject({ agentId: continuation.id, outcome: "reported", reportCommentId: report.id, suggestion: "нет" });
+    await relay!.reconcileNow();
+    const reviewer = fake.created.find((c) => c.prompt.includes("Ты проверяющий"))!;
+    expect(reviewer).toBeDefined();
+    expect(reviewer.prompt).toContain("Сделано, тесты 12/12");
+    // One executor was started for the task in all: the failed one. The continuation is ZeroSub's, not the relay's.
+    expect(fake.created.filter((c) => executorsOn(work.key, c))).toHaveLength(1);
+  });
+
+  it("PLG-94: the pass came before the continuation — the task is back in Todo with its retry, the continuation gets a run and the task its place back", async () => {
+    const { make } = board();
+    const work = make("Work");
+    await writeConfig();
+    start();
+    await relay!.reconcileNow();
+    const executor = fake.created[0]!;
+    const failed = relay!.state.listOpenRuns()[0]!;
+    await turnEnds(executor.agentId, null, "failed", CREDIT);
+    await relay!.reconcileNow(); // only the failure is seen: Todo with a retry, as before
+    expect(store.tasks.getTask(work.id)?.status).toBe("todo");
+    expect(relay!.state.listResumes()).toEqual([expect.objectContaining({ taskId: work.id, reason: "retry", note: CREDIT })]);
+    // ZeroSub starts the continuation before the pass that would launch the retry.
+    const continuation = zeroSubContinues(executor, work.key, work.title);
+    await relay!.reconcileNow();
+    expect(fake.created).toHaveLength(1); // the retry is not started
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+    expect(relay!.state.listResumes()).toEqual([]);
+    expect(relay!.state.listOpenRuns()).toEqual([expect.objectContaining({ taskId: work.id, agentId: continuation.id, attempt: 1, reason: `continuation:${failed.id}` })]);
+    expect(store.tasks.listTaskThreads(work.id).map((t) => t.threadId)).toContain(continuation.id);
+    expect(relay!.state.listEvents({ type: "launch" }).map((e) => e.text)).toEqual([
+      `${work.key}: продолжение сбойной сессии — агент ${continuation.id} (codex) продолжает исполнителя ${executor.agentId.slice(0, 8)} в том же рабочем месте; задача снова в работе, повтор не запускается.`,
+      `Запущен «Dev» (claude) на ${work.key} — заготовка проекта PLG.`, // newest first
+    ]);
+    // Then it is a run like any other.
+    await agentSays(continuation.id, work.id, "Сделано.\nПредлагаю следующим: нет");
+    domain.updateTask({ taskId: work.id, status: "in_review", authorName: `agent (${continuation.id})` });
+    await turnEnds(continuation.id);
+    await relay!.reconcileNow();
+    expect(relay!.state.listOpenRuns().some((r) => r.taskId === work.id)).toBe(false);
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_review");
+  });
+
+  it("PLG-94: the continuation finished before the relay's pass — its report, written before the relay knew of it, is its run's", async () => {
+    const { make } = board();
+    const work = make("Work");
+    await writeConfig();
+    start();
+    await relay!.reconcileNow();
+    const executor = fake.created[0]!;
+    await turnEnds(executor.agentId, null, "failed", CREDIT);
+    // ZeroSub's continuation starts, reports and ends its turn — all before the relay's pass.
+    const continuation = zeroSubContinues(executor, work.key, work.title);
+    continuation.status = "idle";
+    continuation.updatedAt = new Date().toISOString();
+    await agentSays(continuation.id, work.id, "Сделано до того, как эстафета посмотрела.\nПредлагаю следующим: нет");
+    domain.updateTask({ taskId: work.id, status: "in_review", authorName: `agent (${continuation.id})` });
+    await relay!.reconcileNow(); // the failure and the finished continuation in one pass
+    expect(fake.created).toHaveLength(1);
+    expect(relay!.state.listOpenRuns().map((r) => [r.agentId, r.lastTurn, r.startedAt])).toEqual([[continuation.id, "completed", continuation.createdAt]]);
+    await relay!.reconcileNow();
+    const report = store.tasks.listComments(work.id).find((c) => c.body.startsWith("Сделано до того"))!;
+    expect(relay!.state.listRunsForTask(work.id).at(-1)).toMatchObject({ agentId: continuation.id, outcome: "reported", reportCommentId: report.id });
+    expect(relay!.state.listResumes()).toEqual([]);
+  });
+
+  it("PLG-94: a project's own limit in relay.json — one agent at a time there, executor and reviewer alike, with a worktree preset; the handoff is told", async () => {
+    const { make } = board();
+    const first = make("First");
+    const second = make("Second");
+    domain.createPreset({ name: "Tree Dev", providerId: "claude", modelId: "claude-opus-5-5", reasoningLevel: "high", permissionMode: "auto", environmentKind: "new-worktree" });
+    // The key's case is the owner's: «plg» is PLG.
+    await writeConfig({ concurrency: 4, maxAgents: 4, projectLimits: { plg: { executors: 1 } }, executors: { PLG: { preset: "Tree Dev", reviewPresets: ["Review Codex"] } } }, { maxAgents: 4 });
+    start();
+    await relay!.reconcileNow();
+    // Second waits: the project has the one place, and the preset is a worktree one.
+    expect(fake.created).toHaveLength(1);
+    expect(fake.created[0]!.prompt).toContain(`Задача ${first.key},`);
+    const note = relay!.state.listEvents({ type: "note" }).find((e) => e.text.startsWith("PLG: лимит проекта"))!;
+    expect(note).toMatchObject({ taskId: second.id, taskKey: second.key });
+    expect(note.text).toBe(`PLG: лимит проекта — одновременно не больше 1 исполнителя, ${second.key} ждёт.`);
+    await relay!.reconcileNow();
+    expect(fake.created).toHaveLength(1);
+    expect(relay!.state.listEvents({ type: "note" }).filter((e) => e.text.startsWith("PLG: лимит проекта"))).toHaveLength(1); // said once a day
+
+    // First reported: the check takes the project's place, Second still waits.
+    const executor = fake.created[0]!;
+    await agentSays(executor.agentId, first.id, "Сделано.\nПредлагаю следующим: нет");
+    domain.updateTask({ taskId: first.id, status: "in_review", authorName: `agent (${executor.agentId})` });
+    await turnEnds(executor.agentId);
+    await relay!.reconcileNow(); // the run closes; the place is kept for the check
+    expect(fake.created).toHaveLength(1);
+    await relay!.reconcileNow(); // the check and the handoff for the report
+    const reviewer = fake.created.find((c) => c.prompt.includes("Ты проверяющий"))!;
+    expect(reviewer).toBeDefined();
+    expect(fake.created.some((c) => c.prompt.includes(`Задача ${second.key},`))).toBe(false);
+    const handoff = fake.created.find((c) => c.prompt.includes("Ты передающий"))!;
+    expect(handoff.prompt).toContain("в проекте одновременно: PLG — 1");
+
+    // «Принято»: the place is free again — Second starts in the same pass.
+    await agentSays(reviewer.agentId, first.id, "Всё сходится.\nВердикт: принято");
+    await turnEnds(reviewer.agentId);
+    await turnEnds(handoff.agentId, "Очередь ясна.\nПервой: нет");
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(first.id)?.status).toBe("done");
+    expect(fake.created.filter((c) => c.prompt.includes(`Задача ${second.key},`))).toHaveLength(1);
   });
 
   it("one workspace per card: a manual delegate reuses the task's live workspace, a new one only without it", async () => {

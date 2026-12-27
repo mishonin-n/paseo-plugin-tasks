@@ -363,6 +363,12 @@ export function createRelayState(db: PluginDatabase) {
     db.prepare("UPDATE relay_runs SET last_message = ? WHERE agent_id = ? AND ended_at IS NULL").run(text, agentId);
   }
 
+  // The turn facts of a run that began before the relay gave its agent a run (a ZeroSub continuation,
+  // PLG-94): what the decider read from the agent itself.
+  function setRunTurn(id: string, facts: { lastTurn: TurnOutcome; lastTurnAt: string | null; lastError: string | null }): void {
+    db.prepare("UPDATE relay_runs SET last_turn = ?, last_turn_at = ?, last_error = ? WHERE id = ?").run(facts.lastTurn, facts.lastTurnAt, facts.lastError, id);
+  }
+
   function setNudgeTurns(runId: string, turns: number): void {
     db.prepare("UPDATE relay_runs SET nudge_turns = ? WHERE id = ?").run(turns, runId);
   }
@@ -520,6 +526,7 @@ export function createRelayState(db: PluginDatabase) {
     recordTurnEnded,
     setNudgeTurns,
     setLastMessage,
+    setRunTurn,
     getChainState,
     updateChainState,
     once,

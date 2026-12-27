@@ -42,6 +42,10 @@ is not taken as the card's live workspace, and a launch that failed for a missin
 same reviewer preset, not the next provider.
 relay.json `version: 2` is one board for every project (`server/relay/config.ts` reads it into one chain,
 `server/relay/board.ts` resolves the projects on each pass); `version: 1` chains are still read.
+A session ZeroSub carries on in a new agent (PLG-94, design §19g) is the same work: the agent's label
+`zerosub.continued-from` (`server/relay/continuation.ts`) gives it a run of its own and a place on the card,
+so no retry starts into its folder; `relay.json` `projectLimits` keeps one agent at a time in a project
+(`decide.ts`, the queue). Tests: `test/relay-continuation.test.ts`, «PLG-94» in `test/relay-flow.test.ts`.
 Lists of questions (PLG-49, design §19e): `server/relay/ladder.ts` reads the answers of the
 director and the product; a «Вопрос:» wakes the product of the task's project (run role `product`,
 preset `presets.product`); notifications go by channel through relay.json `notify`.
