@@ -284,3 +284,80 @@ describe("epic lead: launches", () => {
     expect(launches(actions)).toHaveLength(1);
   });
 });
+
+// PLG-85 review round 1: the lead that asked «Вопрос:» (+ question) ended its turn; the answer up the
+// ladder must bring it back to the same step, or the epic stands In Progress with nobody to start it.
+describe("epic lead: a question in the step", () => {
+  const labels = (list: string, createdAt: string, by = "agent (x)") => comment({ kind: "system", authorName: "Tasks", body: `Labels changed to ${list} by ${by}`, createdAt });
+  const planRun = () => ended(leadRun("plan", { startedAt: iso(30 * MIN) }));
+  // Todo → In Progress (the lead's launch), the lead asks and ends its turn.
+  const askedEpic = (withLabel: boolean, extra: CommentView[] = []) =>
+    epic({
+      status: "in_progress",
+      labels: withLabel ? ["epic", "question"] : ["epic"],
+      comments: [
+        statusTo("Todo", iso(60 * MIN)),
+        statusTo("In Progress", iso(30 * MIN)),
+        comment({ body: "Вопрос: внешний сервис для графиков или свой? Рекомендую свой.", createdAt: iso(20 * MIN) }),
+        labels("epic, question", iso(20 * MIN)),
+        ...extra,
+      ],
+    });
+  const director = (createdAt = iso(5 * MIN)) => comment({ body: "Директор: свой, без внешних сервисов.", createdAt });
+
+  it("answered by the director («Директор: …») → question off, one lead on the same step (plan); the next pass — none", () => {
+    const runs = new Map([["t-PLG-51", [planRun()]]]);
+    const actions = decide(snap({ cfg: withProduct(), tasks: [askedEpic(true, [director()])], taskRuns: runs }));
+    expect(launches(actions)).toEqual([expect.objectContaining({ taskId: "t-PLG-51", phase: "plan", presetName: "Product", attempt: 1 })]);
+    expect(of(actions, "setStatus")).toEqual([expect.objectContaining({ taskId: "t-PLG-51", removeLabels: ["question"] })]);
+    expect(of(actions, "journal").find((j) => j.event === "status")?.text).toBe("PLG-51: ответ (директор) на вопрос ведущего эпика — question снята, ведущий снова на шаг.");
+    // The question is answered: no notice for the director.
+    expect(of(actions, "notify")).toHaveLength(0);
+
+    // The label already off (the relay took it, or the director did): the same one launch.
+    expect(launches(decide(snap({ cfg: withProduct(), tasks: [askedEpic(false, [director()])], taskRuns: runs })))).toEqual([expect.objectContaining({ phase: "plan" })]);
+
+    // The lead came back and ended its turn: no second launch on the same answer.
+    const again = ended(leadRun("plan", { startedAt: iso(4 * MIN) }));
+    const after = decide(snap({ cfg: withProduct(), tasks: [askedEpic(false, [director()])], taskRuns: new Map([["t-PLG-51", [planRun(), again]]]) }));
+    expect(launches(after)).toHaveLength(0);
+  });
+
+  it("not answered → no lead, the question goes to the director; the product's own words are not an answer", () => {
+    const runs = new Map([["t-PLG-51", [planRun()]]]);
+    const waiting = decide(snap({ cfg: withProduct(), tasks: [askedEpic(true)], taskRuns: runs }));
+    expect(launches(waiting)).toHaveLength(0);
+    expect(of(waiting, "notify")).toEqual([expect.objectContaining({ channel: "decision", message: expect.stringContaining("вопрос ведущего эпика — решает директор") })]);
+    const self = comment({ body: "Продакт: жду директора.", createdAt: iso(5 * MIN) });
+    expect(launches(decide(snap({ cfg: withProduct(), tasks: [askedEpic(true, [self])], taskRuns: runs })))).toHaveLength(0);
+  });
+
+  it("the owner's answer, or the label taken off by a person → the lead again; taken off by the relay alone → no", () => {
+    const runs = new Map([["t-PLG-51", [planRun()]]]);
+    const owner = comment({ kind: "user", authorName: "You", body: "Свой.", createdAt: iso(5 * MIN) });
+    expect(launches(decide(snap({ cfg: withProduct(), tasks: [askedEpic(true, [owner])], taskRuns: runs })))).toEqual([expect.objectContaining({ phase: "plan" })]);
+    const byHand = labels("epic", iso(5 * MIN), "You");
+    expect(launches(decide(snap({ cfg: withProduct(), tasks: [askedEpic(false, [byHand])], taskRuns: runs })))).toEqual([expect.objectContaining({ phase: "plan" })]);
+    const byRelay = labels("epic", iso(5 * MIN), "Эстафета");
+    expect(launches(decide(snap({ cfg: withProduct(), tasks: [askedEpic(false, [byRelay])], taskRuns: runs })))).toHaveLength(0);
+  });
+
+  it("a question while slicing → the answer brings the lead back to slicing", () => {
+    const planned = ended(leadRun("plan", { startedAt: iso(90 * MIN) }));
+    const slicing = ended(leadRun("slice", { startedAt: iso(30 * MIN) }));
+    const sliceEpic = epic({
+      status: "in_progress",
+      labels: ["epic", "question"],
+      comments: [
+        statusTo("Todo", iso(120 * MIN)),
+        relay("Эстафета: план одобрен (директор) 2026-12-26. Ведущему: строка в журнал решений, режь подзадачи по плану.", iso(40 * MIN)),
+        comment({ body: "Вопрос: PLG-50 и PLG-51 делят общий модуль — резать его отдельной подзадачей?", createdAt: iso(20 * MIN) }),
+        labels("epic, question", iso(20 * MIN)),
+        director(),
+      ],
+    });
+    expect(launches(decide(snap({ cfg: withProduct(), tasks: [sliceEpic], taskRuns: new Map([["t-PLG-51", [planned, slicing]]]) })))).toEqual([
+      expect.objectContaining({ phase: "slice", attempt: 1 }),
+    ]);
+  });
+});

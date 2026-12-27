@@ -4,7 +4,7 @@ import { STATUS_LABELS, TASK_PRIORITIES, type TaskStatus } from "../../shared/co
 import { choosePreset, type PresetRequest } from "./choose";
 import { labelName, type LabelKey } from "./config";
 import type { Action, ChainSnapshot, CommentView, TaskView } from "./model";
-import { isOwnerComment, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, leadRunOf, ownerAnswers, planDecision, productRunOf, QUESTION_LINE, questionRemoved, questionSince, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type UrgentStage } from "./ladder";
+import { isOwnerComment, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, leadQuestion, leadRunOf, ownerAnswers, planDecision, productRunOf, QUESTION_LINE, questionRemoved, questionSince, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type UrgentStage } from "./ladder";
 import { isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
 import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
 
@@ -624,7 +624,7 @@ export function decide(s: ChainSnapshot): Action[] {
     if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
     if (!agent) return fail("сессия ведущего закрыта до конца хода");
     if (task && agent.pendingPermissionIds.length > 0) notifyPermissions(task, agent.pendingPermissionIds);
-    // A plan takes reading and thinking: twice the product's time.
+    // A plan takes reading and thinking: twice the product's time (2 × handoffTimeoutMinutes there, 4 × here).
     if (now - Date.parse(run.startedAt) > 4 * chain.handoffTimeoutMinutes * MINUTE && agent.pendingPermissionIds.length === 0) {
       return fail(`молчит дольше ${4 * chain.handoffTimeoutMinutes} мин`);
     }
@@ -857,18 +857,29 @@ export function decide(s: ChainSnapshot): Action[] {
   for (const task of tasks) {
     if (!has(task, "epic") || touched.has(task.id) || !inChain(task) || leadOpen.has(task.id)) continue;
     if (task.status !== "todo" && task.status !== "in_progress") continue;
-    if (has(task, "question") || has(task, "owner") || has(task, "waiting") || blockedInTodo(task)) continue;
+    if (has(task, "owner") || has(task, "waiting") || blockedInTodo(task)) continue;
     if (s.openRuns.some((r) => r.taskId === task.id)) continue;
     const todoAt = lastStatusChange(task, "todo")?.at ?? task.createdAt;
     const handover = task.comments
       .filter((c) => c.kind === "system" && c.authorName === RELAY_AUTHOR_NAME && c.createdAt >= todoAt && (LEAD_APPROVED_LINE.test(c.body) || LEAD_REMARKS_LINE.test(c.body)))
       .at(-1);
-    const since = handover?.createdAt ?? todoAt;
+    let since = handover?.createdAt ?? todoAt;
     const phase: LeadPhase = handover && LEAD_APPROVED_LINE.test(handover.body) ? "slice" : "plan";
+    // The lead asked «Вопрос:» (+ question) in this step and ended its turn (PLG-85 review round 1):
+    // the answer up the ladder («Директор: …», the owner's) or the label taken off starts the step
+    // anew — the lead comes back to the same step. Unanswered: the epic waits; the question goes to
+    // the director (section above). The relay takes the label off with the answer.
+    const asked = leadQuestion(config, s.tasks, task, since, questionLabel);
+    if (has(task, "question")) {
+      if (!asked?.answer) continue;
+      setStatus(task, { remove: ["question"] });
+      journal(`${task.key}: ответ (${asked.answer.who}) на вопрос ведущего эпика — question снята, ведущий снова на шаг.`, `lead-answer:${asked.answer.comment.id}`, "status", task.id);
+    }
+    if (asked?.resumedAt) since = asked.resumedAt;
     const tried = leadRuns.filter((r) => r.taskId === task.id && r.startedAt >= since);
     if (tried.some((r) => r.outcome !== "failed")) continue; // this step had its lead
-    // In Progress with no step handed over and no failed lead: moved there by hand — not ours.
-    if (task.status === "in_progress" && !handover && tried.length === 0) continue;
+    // In Progress with no step handed over, no answered question and no failed lead: moved there by hand — not ours.
+    if (task.status === "in_progress" && !handover && !asked?.resumedAt && tried.length === 0) continue;
     if (tried.length >= 2) {
       decision(task, `ведущий эпика дважды не справился (${phase === "plan" ? "план" : "нарезка"}) — решает директор.`, `notify:lead-failed:${task.id}:${since}`);
       continue;
