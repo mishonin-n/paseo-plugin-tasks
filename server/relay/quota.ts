@@ -171,7 +171,7 @@ function accountText(a: ZerosubAccountView, now: number, tz: string): string {
       return `${a.label}: кредит ≈${usd(credit.remainingUsd)} из ${usd(credit.usd)}${ceiling}`;
     }
     if (a.spend?.monthUsd != null) return `${a.label}: за месяц ≈${usd(a.spend.monthUsd)}, кредит не задан`;
-    return `${a.label}: платный API, траты не считаются`;
+    return `${a.label}: платный API, оценки трат ещё нет`;
   }
   return `${a.label}: ${windowsText(a.windows.map(toWindow), now, tz)}`;
 }

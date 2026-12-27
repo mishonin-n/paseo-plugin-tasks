@@ -47,5 +47,5 @@ API-ключей к Anthropic не считает ничего. Остатка �
 - Цифры по API — оценка. Сверка 27.12 08:20 UTC: Console `mishonin.n` — остаток $121.87 из $200.
 - Форк ZeroSub отстаёт от upstream (сейчас 1.46.3). Обновлять — слиянием upstream в ветку форка; сначала тест
   сверки `test/zerosub-crosscheck.test.ts` (ADR 0001). PR в `kapybara-org/zerosub` — только по решению владельца.
-- Без форка (upstream ZeroSub) `api-spend.json` нет: снимок пишет «платный API, траты не считаются», остальное
+- Без форка (upstream ZeroSub) `api-spend.json` нет: снимок пишет «платный API, оценки трат ещё нет», остальное
   работает.
