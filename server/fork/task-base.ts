@@ -31,15 +31,22 @@ function git(root: string, args: string[]): Promise<string> {
 }
 
 // Return an unambiguous ref for Paseo. Never accept tags, revisions, options or
-// HEAD as a branch. An origin-only branch is fetched when not cached locally.
+// HEAD as a branch. Local head first unless it is merely behind the cached origin ref;
+// an origin-only branch is fetched when not cached locally.
 export async function resolveTaskBase(root: string, branch: string): Promise<string> {
   if (branch === "HEAD" || branch.startsWith("-") || branch.startsWith("refs/")) throw new Error(`Некорректная базовая ветка «${branch}»`);
   await git(root, ["check-ref-format", `refs/heads/${branch}`]);
   const local = `refs/heads/${branch}`;
   const remote = `refs/remotes/origin/${branch}`;
   const exists = (ref: string) => git(root, ["rev-parse", "--verify", "-q", `${ref}^{commit}`]).then(() => true, () => false);
-  if (await exists(local)) return local;
-  if (await exists(remote)) return remote;
+  const hasRemote = await exists(remote);
+  if (await exists(local)) {
+    // A local branch that only lags the cached origin ref would start the task from a stale base.
+    const behind = hasRemote && (await git(root, ["merge-base", "--is-ancestor", local, remote]).then(() => true, () => false))
+      && (await git(root, ["rev-parse", local])) !== (await git(root, ["rev-parse", remote]));
+    return behind ? remote : local;
+  }
+  if (hasRemote) return remote;
   const advertised = await git(root, ["ls-remote", "--heads", "origin", local]).catch(() => "");
   if (!advertised.split("\n").some((line) => line.split(/\s+/)[1] === local)) throw new Error(`Базовая ветка «${branch}» не найдена ни локально, ни в origin`);
   await git(root, ["fetch", "--no-tags", "origin", `${local}:${remote}`]);

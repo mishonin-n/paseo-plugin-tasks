@@ -97,7 +97,8 @@ preset's base. Omit it to keep preset behavior. The value may be backtick-quoted
 comments and parent epics are not configuration. One declaration only, short branch name without
 `origin/` or `refs/`. This requires a `new-worktree` executor preset.
 
-`server/fork/task-base.ts` validates branch names and resolves local heads first, then cached
+`server/fork/task-base.ts` validates branch names and resolves local heads first (unless the local
+head is only behind the cached origin ref — then origin; no fetch for that check), then cached
 origin refs; uncached origin branches are checked and fetched by exact ref. Missing/invalid bases
 stop before any workspace, agent or run is created: a task comment and error feed event explain
 why, the task goes On Hold so it does not block the queue; fix the declaration/preset and return

@@ -123,6 +123,17 @@ describe("relay task base integration", () => {
     git(root, "update-ref", "refs/remotes/origin/integration/android", baseHead); git(root, "branch", "-D", "integration/android");
     expect(await resolveTaskBase(root, "integration/android")).toBe("refs/remotes/origin/integration/android");
   });
+  it("prefers the cached origin ref when the local branch only lags it, else the local head", async () => {
+    git(root, "checkout", "integration/android");
+    writeFileSync(join(root, "remote-only"), "x\n"); git(root, "add", "."); git(root, "commit", "-m", "pushed by someone");
+    git(root, "update-ref", "refs/remotes/origin/integration/android", "HEAD"); git(root, "reset", "--hard", baseHead); git(root, "checkout", "master");
+    expect(await resolveTaskBase(root, "integration/android")).toBe("refs/remotes/origin/integration/android");
+    git(root, "update-ref", "refs/remotes/origin/integration/android", baseHead);
+    expect(await resolveTaskBase(root, "integration/android")).toBe("refs/heads/integration/android");
+    git(root, "checkout", "integration/android");
+    writeFileSync(join(root, "local-only"), "x\n"); git(root, "add", "."); git(root, "commit", "-m", "merged locally"); git(root, "checkout", "master");
+    expect(await resolveTaskBase(root, "integration/android")).toBe("refs/heads/integration/android");
+  });
   it.each(["База: missing", "База:", "База: integration/android\nБаза: master", "База: master~1", "База: --help", "База: HEAD", "База: tag-only"])("blocks before any agent/workspace/run for %s and records comment and event", async (description) => {
     const t = task(description); await launch(t.id);
     expect(starts).toHaveLength(0); expect(sources).toHaveLength(0); expect(state.listRunsForTask(t.id)).toHaveLength(0);
