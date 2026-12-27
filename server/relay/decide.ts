@@ -1103,6 +1103,8 @@ export function decide(s: ChainSnapshot): Action[] {
   }
 
   // ── Lead launches (PLG-85): like the product's — not an executor's slot, counted in launchesPerDay and maxAgents ──
+  // Higher priority first, then the board's order.
+  leadWanted.sort((a, b) => priorityRank(a.task.priority) - priorityRank(b.task.priority) || a.task.position - b.task.position);
   for (const want of leadWanted) {
     const { task, phase } = want;
     const prefix = task.prefix.toUpperCase();
