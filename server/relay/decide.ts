@@ -19,6 +19,8 @@ const WORKING = new Set(["running", "initializing"]);
 const URGENT_STUCK_MS = 5 * 60_000;
 // A question from below starts with «Вопрос:» (owner-zones).
 const MINUTE = 60_000;
+// A lead's «Вопрос:» and its label may land a little after the relay saw the turn end (PLG-85).
+const LEAD_QUESTION_SLACK = 5 * MINUTE;
 
 export interface QueueItem {
   task: TaskView;
@@ -869,7 +871,12 @@ export function decide(s: ChainSnapshot): Action[] {
     // the answer up the ladder («Директор: …», the owner's) or the label taken off starts the step
     // anew — the lead comes back to the same step. Unanswered: the epic waits; the question goes to
     // the director (section above). The relay takes the label off with the answer.
-    const asked = leadQuestion(config, s.tasks, task, since, questionLabel);
+    // Only a question asked during a turn of the lead on this step counts (review round 2): a
+    // question by anyone else after the step is over (a sliced epic lives for weeks) starts nothing.
+    const turns = leadRuns
+      .filter((r) => r.taskId === task.id && leadRunOf(r)?.phase === phase && r.startedAt >= since)
+      .map((r) => ({ from: r.startedAt, to: new Date((r.endedAt ? Date.parse(r.endedAt) : now) + LEAD_QUESTION_SLACK).toISOString() }));
+    const asked = leadQuestion(config, s.tasks, task, turns, questionLabel);
     if (has(task, "question")) {
       if (!asked?.answer) continue;
       setStatus(task, { remove: ["question"] });

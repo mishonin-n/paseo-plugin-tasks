@@ -175,6 +175,9 @@ describe("epic lead: reading", () => {
     const slice = leadInstructions({ ...input, phase: "slice" });
     expect(slice).toContain("Шаг: нарезка");
     expect(slice).toContain("paseo-tasks create --parent PLG-51 --project PLG");
+    // Back in slicing after an answer: the sub-tasks already there are not made again (review round 2).
+    expect(slice).toContain("заново не заводи — дорежь только недостающие");
+    expect(plan).not.toContain("дорежь");
   });
 });
 
@@ -359,5 +362,52 @@ describe("epic lead: a question in the step", () => {
     expect(launches(decide(snap({ cfg: withProduct(), tasks: [sliceEpic], taskRuns: new Map([["t-PLG-51", [planned, slicing]]]) })))).toEqual([
       expect.objectContaining({ phase: "slice", attempt: 1 }),
     ]);
+  });
+
+  // Review round 2: a question that is not the lead's — asked after the step is over — starts nothing.
+  const HOUR = 60 * MIN;
+  const slicedEpic = (extra: CommentView[], labelList = ["epic"]) =>
+    epic({
+      status: "in_progress",
+      labels: labelList,
+      comments: [
+        statusTo("Todo", iso(72 * HOUR)),
+        relay("Эстафета: план одобрен (директор) 2026-12-24. Ведущему: строка в журнал решений, режь подзадачи по плану.", iso(48 * HOUR)),
+        ...extra,
+      ],
+    });
+  const slicedRuns = () =>
+    new Map([
+      [
+        "t-PLG-51",
+        [
+          ended(leadRun("plan", { startedAt: iso(70 * HOUR) })),
+          { ...leadRun("slice", { startedAt: iso(48 * HOUR - 5 * MIN) }), endedAt: iso(47 * HOUR), outcome: "reported" as const },
+        ],
+      ],
+    ]);
+  const subtasks = () => [task("PLG-90", { status: "todo", title: "Stats: API" }), task("PLG-91", { status: "todo", title: "Stats: charts" })];
+
+  it("a sliced epic: someone's «Вопрос:» + question long after the slicing, then «Директор: …» → no lead", () => {
+    const question = [
+      comment({ authorName: "agent (y)", body: "Вопрос: сдвигаем срок KR 3.4?", createdAt: iso(HOUR) }),
+      labels("epic, question", iso(HOUR), "agent (y)"),
+      comment({ body: "Директор: нет, срок прежний.", createdAt: iso(30 * MIN) }),
+    ];
+    for (const list of [["epic", "question"], ["epic"]]) {
+      const actions = decide(snap({ cfg: withProduct(), tasks: [slicedEpic(question, list), ...subtasks()], taskRuns: slicedRuns() }));
+      expect(launches(actions)).toHaveLength(0);
+      expect(of(actions, "journal").some((j) => j.text.includes("на вопрос ведущего эпика"))).toBe(false);
+    }
+  });
+
+  it("a sliced epic: a person puts question on and takes it off → no lead", () => {
+    const byHand = [labels("epic, question", iso(HOUR), "You"), labels("epic", iso(30 * MIN), "You")];
+    expect(launches(decide(snap({ cfg: withProduct(), tasks: [slicedEpic(byHand), ...subtasks()], taskRuns: slicedRuns() })))).toHaveLength(0);
+  });
+
+  it("the lead came back after the answer and its launch failed → the retry on the same step", () => {
+    const runs = new Map([["t-PLG-51", [ended(leadRun("plan", { startedAt: iso(30 * MIN) })), { ...leadRun("plan", { startedAt: iso(4 * MIN) }), endedAt: iso(3 * MIN), outcome: "failed" as const }]]]);
+    expect(launches(decide(snap({ cfg: withProduct(), tasks: [askedEpic(false, [director()])], taskRuns: runs })))).toEqual([expect.objectContaining({ phase: "plan", attempt: 2 })]);
   });
 });
