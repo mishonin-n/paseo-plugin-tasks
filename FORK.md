@@ -68,9 +68,13 @@ relay.json `paused` is only the default). It watches task changes by wrapping me
 
 - `client/screen.tsx`: `import { RelayControl } from "./relay-control";` and
   `<RelayControl theme={theme} compact={compact} />` first in the right group of the top toolbar —
-  the «Пауза / Продолжить» button with the relay state and agents at work. Marked
-  `// fork: relay (FORK.md)`. Its RPCs (`tasks.relay_status`, `tasks.relay_set_paused`) are in
-  `shared/relay-contract.ts` and registered by `startRelay`, so `index.server.ts` gets no new line.
+  the «Пауза / Продолжить» button with the relay state and agents at work; `onOpenTask={setSelectedTaskKey}`
+  lets the event feed open a task. Marked `// fork: relay (FORK.md)`. Its RPCs (`tasks.relay_status`,
+  `tasks.relay_set_paused`, `tasks.relay_events`) are in `shared/relay-contract.ts` and registered by
+  `startRelay`, so `index.server.ts` gets no new line.
+  Pressing the badge opens the event feed (PLG-83): `client/relay-feed.tsx` (window), `client/relay-feed-logic.ts`
+  (pure helpers), `server/relay/feed.ts` (pages of `state.listEvents` — the rows of `paseo-tasks relay events`),
+  tests `test/relay-feed.test.ts`.
 
 - `server/domain.ts` `delegate` (one line + import): `forkTaskWorkspace(...)` from `server/fork/workspace.ts`
   picks the workspace — a directory asked by the relay (`forkWorkspaceDirectory`: the reviewer's own copy,

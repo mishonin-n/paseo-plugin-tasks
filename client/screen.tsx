@@ -1226,7 +1226,7 @@ function TasksBoardAndListShell({
             </View>
 
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-              <RelayControl theme={theme} compact={compact} /> {/* fork: relay (FORK.md) */}
+              <RelayControl theme={theme} compact={compact} onOpenTask={setSelectedTaskKey} /> {/* fork: relay (FORK.md) */}
               {/* View Switcher */}
               <View
                 style={{

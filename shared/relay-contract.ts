@@ -30,3 +30,46 @@ export const relaySetPausedRpc = defineRpc({
   input: z.object({ paused: z.boolean() }).strict(),
   output: relayStatusSchema,
 });
+
+// Event feed for the board (PLG-83): the same rows as `paseo-tasks relay events`, newest first,
+// one page at a time — `before` is the last row of the previous page.
+export const RELAY_EVENT_TYPES = [
+  "launch", "run", "verdict", "status", "backlog", "choice", "notify", "comment", "send", "owner", "archive", "pause", "sleep", "error", "note", "duty", "improve",
+] as const;
+
+export const RELAY_FEED_PERIODS = ["1h", "24h", "7d"] as const;
+
+export const relayEventSchema = z.object({
+  id: z.number().int(),
+  at: z.string(),
+  chainId: z.string(),
+  taskId: z.string().nullable(),
+  taskKey: z.string().nullable(),
+  type: z.enum(RELAY_EVENT_TYPES),
+  text: z.string(),
+  actor: z.string(),
+  dryRun: z.boolean(),
+});
+
+export type RelayFeedEvent = z.infer<typeof relayEventSchema>;
+
+export const relayEventsRpc = defineRpc({
+  name: "tasks.relay_events",
+  input: z
+    .object({
+      period: z.enum(RELAY_FEED_PERIODS),
+      project: z.string().nullable().optional(),
+      type: z.enum(RELAY_EVENT_TYPES).nullable().optional(),
+      before: z.object({ at: z.string(), id: z.number().int() }).nullable().optional(),
+      limit: z.number().int().min(1).max(500).optional(),
+    })
+    .strict(),
+  output: z.object({
+    events: z.array(relayEventSchema),
+    // The period's start the page was read from (ISO), so «с …» is shown as the server counted it.
+    since: z.string(),
+    // Task-key prefixes seen in the period, for the project filter.
+    projects: z.array(z.string()),
+    hasMore: z.boolean(),
+  }),
+});

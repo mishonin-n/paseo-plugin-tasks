@@ -1,11 +1,12 @@
 // Fork: relay pause / resume button in the board header (FORK.md, design §4.1).
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
-import { useToast } from "@getpaseo/plugin/client/react-native";
+import { Icon, useToast } from "@getpaseo/plugin/client/react-native";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import React, { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { relaySetPausedRpc, relayStatusRpc, type RelayStatus } from "../shared/relay-contract";
+import { RelayFeedModal } from "./relay-feed";
 
 const QUERY_KEY = ["tasks", "relayStatus"] as const;
 
@@ -23,12 +24,14 @@ function dotColor(theme: PluginTheme, status: RelayStatus): string {
   return theme.colors.foregroundMuted;
 }
 
-export function RelayControl({ theme, compact }: { theme: PluginTheme; compact: boolean }) {
+// Pressing the badge opens the event feed (PLG-83); the pause button stays beside it.
+export function RelayControl({ theme, compact, onOpenTask }: { theme: PluginTheme; compact: boolean; onOpenTask?: (taskKey: string) => void }) {
   const getStatus = useRpc(relayStatusRpc);
   const setPaused = useRpc(relaySetPausedRpc);
   const queryClient = useQueryClient();
   const toast = useToast();
   const [busy, setBusy] = useState(false);
+  const [feedOpen, setFeedOpen] = useState(false);
   const query = useQuery({ queryKey: QUERY_KEY, queryFn: () => getStatus({}), refetchInterval: 5000 });
   const status = query.data;
   if (!status || status.state === "off") return null;
@@ -48,9 +51,11 @@ export function RelayControl({ theme, compact }: { theme: PluginTheme; compact: 
   const title = status.detail ? `${status.label} — ${status.detail}` : status.label;
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-      <View
-        accessibilityLabel={`Эстафета: ${title}, работает ${agentsText(status.working)}`}
-        style={{
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`Эстафета: ${title}, работает ${agentsText(status.working)}. Открыть ленту событий`}
+        onPress={() => setFeedOpen(true)}
+        style={({ hovered, pressed }: { hovered?: boolean; pressed: boolean }) => ({
           flexDirection: "row",
           alignItems: "center",
           gap: 6,
@@ -58,14 +63,19 @@ export function RelayControl({ theme, compact }: { theme: PluginTheme; compact: 
           paddingVertical: 4,
           borderRadius: 999,
           backgroundColor: theme.colors.surface2,
-        }}
+          opacity: pressed ? 0.7 : 1,
+          borderWidth: 1,
+          borderColor: hovered ? theme.colors.border : "transparent",
+        })}
       >
         <View style={{ width: 7, height: 7, borderRadius: 999, backgroundColor: dotColor(theme, status) }} />
         <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
           {compact ? status.label : `Эстафета: ${status.label}`}
         </Text>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>· {agentsText(status.working)}</Text>
-      </View>
+        <Icon name="ChevronDown" size={12} color={theme.colors.foregroundMuted} />
+      </Pressable>
+      <RelayFeedModal open={feedOpen} onOpenChange={setFeedOpen} theme={theme} onOpenTask={onOpenTask} />
       {status.state !== "error" ? (
         <Pressable
           accessibilityRole="button"

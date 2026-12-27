@@ -445,10 +445,14 @@ export function createRelayState(db: PluginDatabase) {
   }
 
   // Newest first. `project` matches the task key prefix ("PLG" → PLG-12).
-  function listEvents(filter: { since?: string; chainId?: string; project?: string; type?: EventType; limit?: number } = {}): RelayEvent[] {
+  // `before`: rows older than this one (the board feed's next page, PLG-83).
+  function listEvents(
+    filter: { since?: string; chainId?: string; project?: string; type?: EventType; limit?: number; before?: { at: string; id: number } } = {},
+  ): RelayEvent[] {
     const where: string[] = [];
     const args: (string | number)[] = [];
     if (filter.since) (where.push("at >= ?"), args.push(filter.since));
+    if (filter.before) (where.push("(at < ? OR (at = ? AND id < ?))"), args.push(filter.before.at, filter.before.at, filter.before.id));
     if (filter.chainId) (where.push("chain_id = ?"), args.push(filter.chainId));
     if (filter.project) (where.push("upper(task_key) LIKE ?"), args.push(`${filter.project.toUpperCase()}-%`));
     if (filter.type) (where.push("type = ?"), args.push(filter.type));
@@ -458,6 +462,16 @@ export function createRelayState(db: PluginDatabase) {
       .prepare<(string | number)[], Row>(`SELECT * FROM relay_events ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY at DESC, id DESC LIMIT ?`)
       .all(...args)
       .map((row) => ({ id: row.id, at: row.at, chainId: row.chain_id, taskId: row.task_id, taskKey: row.task_key, type: row.type, text: row.text, actor: row.actor, dryRun: row.dry_run === 1 }));
+  }
+
+  // Task-key prefixes ("PLG") of the events since a time, for the board feed's project filter.
+  function listEventProjects(since: string): string[] {
+    return db
+      .prepare<[string], { prefix: string }>(
+        "SELECT DISTINCT upper(substr(task_key, 1, instr(task_key, '-') - 1)) AS prefix FROM relay_events WHERE at >= ? AND instr(task_key, '-') > 1 ORDER BY prefix",
+      )
+      .all(since)
+      .map((row) => row.prefix);
   }
 
   function putResume(row: Omit<ResumeRow, "createdAt"> & { createdAt?: string }): void {
@@ -512,6 +526,7 @@ export function createRelayState(db: PluginDatabase) {
     seen,
     addEvent,
     listEvents,
+    listEventProjects,
     putResume,
     listResumes,
     takeResume,

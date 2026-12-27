@@ -8,7 +8,7 @@ import { relayStatus, setRelayPaused } from "../relay/control";
 import { buildQuotaSnapshot, quotaLine, quotaText, readQuotaFile, zerosubInstall } from "../relay/quota";
 import { createRelayState, type EventType, type RelayEvent } from "../relay/state";
 import { readZerosubFiles } from "../zerosub-usage";
-import type { RelayStatus } from "../../shared/relay-contract";
+import { RELAY_EVENT_TYPES, type RelayStatus } from "../../shared/relay-contract";
 
 export const RELAY_HELP = `paseo-tasks relay status [--json]   state of the relay: работает / пауза / спит / нет квоты, agents at work
 paseo-tasks relay pause  [--json]   no new launches; agents at work finish their turn
@@ -26,9 +26,7 @@ paseo-tasks relay preset --task KEY [--json]
 
 // Types an agent may write. The relay's own types (launch, verdict, …) are written only by the relay.
 const AGENT_EVENT_TYPES = new Set<EventType>(["duty", "improve", "note"]);
-const ALL_EVENT_TYPES = new Set<string>([
-  "launch", "run", "verdict", "status", "backlog", "choice", "notify", "comment", "send", "owner", "archive", "pause", "sleep", "error", "note", "duty", "improve",
-]);
+const ALL_EVENT_TYPES = new Set<string>(RELAY_EVENT_TYPES);
 
 type Flag = (name: string) => string | undefined;
 

@@ -9,7 +9,8 @@ import { flushOutbox, NOTIFY_QUEUED, type Channel } from "./outbox";
 import { notifyRoute, readRelayConfig, labelName, type RelayConfig } from "./config";
 import { resolveBoard } from "./board";
 import { registerActiveRelay, relayStatus, setRelayPaused, type PassSummary } from "./control";
-import { relaySetPausedRpc, relayStatusRpc } from "../../shared/relay-contract";
+import { relayEventsRpc, relaySetPausedRpc, relayStatusRpc } from "../../shared/relay-contract";
+import { relayEventsPage } from "./feed";
 import { decide } from "./decide";
 import { adoptOrphanRuns, buildSnapshot, chainProjects, confirmRunAgents, loadLiveAgents } from "./snapshot";
 import { createRelayState, type RelayState, type TurnOutcome } from "./state";
@@ -284,6 +285,8 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
   // Board button (fork, FORK.md): status and pause go through the same code as the CLI.
   server.handle?.(relayStatusRpc, () => relayStatus(deps.store));
   server.handle?.(relaySetPausedRpc, ({ paused }) => setRelayPaused(deps.store, paused, "владелец, кнопка"));
+  // Event feed behind the relay badge (PLG-83): the rows of `paseo-tasks relay events`.
+  server.handle?.(relayEventsRpc, (input) => relayEventsPage(deps.store, input, now(), state));
   registerActiveRelay({ state, summaries, schedule: (delay) => schedule(delay) });
   const interval = setInterval(() => schedule(0), deps.intervalMs ?? 15 * 60_000);
   schedule(5_000);
