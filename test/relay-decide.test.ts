@@ -5,7 +5,7 @@ import { parseRelayConfig, stripJsonComments, type ChainConfig, type RelayConfig
 import { choosePreset } from "../server/relay/choose";
 import { buildQueue, decide, pickReviewPreset, type DeferredItem } from "../server/relay/decide";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "../server/relay/model";
-import { handoffInstructions, isOwnerYes, ownerAnswerFor, ownerReplyText, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "../server/relay/prompts";
+import { handoffInstructions, handoffWakeText, isOwnerYes, ownerAnswerFor, ownerReplyText, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "../server/relay/prompts";
 import type { RelayRun, ResumeRow } from "../server/relay/state";
 import { dayKey, inWorkHours } from "../server/relay/time";
 
@@ -825,6 +825,112 @@ describe("relay: fewer handoff launches (PLG-30)", () => {
     expect(text).toContain("Прошлый выбор PLG-5 ещё ждёт запуска");
     expect(text).toContain("Задачу In Progress не называй");
     expect(handoffInstructions({ chain: "factory", skill: "relay-handoff", planFile: null, projects: ["PLG"], limits: "", board: [], reports: [], queue: [], journal: [] })).not.toContain("Прошлый выбор");
+  });
+});
+
+describe("relay: no handoff for refill when it can see nothing new (PLG-66)", () => {
+  const stateWith = (patch: Partial<ChainSnapshot["state"]>): ChainSnapshot["state"] => ({
+    chainId: "factory", asleepSince: null, firstTaskId: null, planMtimeSeen: null, lastJournal: null, refillSeen: null,
+    ownerSeen: "2026-01-01T00:00:00.000Z", paused: null, pausedAt: null, pausedBy: null, ...patch,
+  });
+  // The handoff answers in this pass; returns the actions and what it leaves for the next pass.
+  const answer = (tasks: TaskView[], message: string, extra: Partial<ChainSnapshot> = {}) => {
+    const h = run({ role: "handoff", taskId: "t-PLG-1", startedAt: iso(MIN), lastTurn: "completed", lastMessage: message });
+    const actions = decide(snap({ tasks, openRuns: [h], live: new Map([[h.agentId!, agent(h.agentId!, "idle")]]), ...extra }));
+    const patch = Object.assign({}, ...of(actions, "chainState").map((a) => a.patch)) as Partial<ChainSnapshot["state"]>;
+    const closedRun = { ...h, endedAt: iso(4 * 1000), outcome: "choice" as const, suggestion: parseFirstChoice(message)?.key ?? "нет" };
+    return { actions, patch, closedRun };
+  };
+  // Backlog holds only what needs the owner; nothing ready in Todo: «пополнить Todo: 0 из 3».
+  const ownersOnly = () => [task("PLG-6", { status: "backlog", labels: ["question"] }), task("PLG-7", { status: "backlog", labels: ["owner"] }), task("PLG-8", { status: "in_review" })];
+
+  it("«Первой: нет» on refill, then a report with Backlog and Todo unchanged → no second handoff, one feed note with the reason", () => {
+    const { actions, patch, closedRun } = answer(ownersOnly(), "Первой: нет — в Backlog нет задачи, которую можно взять");
+    expect(of(actions, "launchHandoff")).toHaveLength(0);
+    const report = run({ role: "executor", taskId: "t-PLG-8", endedAt: iso(30 * 1000), outcome: "reported", suggestion: "нет" });
+    const next = snap({ tasks: ownersOnly(), unhandedReports: [report], taskRuns: new Map([["t-PLG-1", [closedRun]]]), state: stateWith(patch) });
+    const held = decide(next);
+    expect(of(held, "launchHandoff")).toHaveLength(0);
+    const notes = of(held, "journal").filter((j) => j.text.startsWith("Передающий не нужен"));
+    expect(notes).toEqual([
+      expect.objectContaining({ event: "note", taskId: "t-PLG-1", onceKey: `handoff-nowork:${report.id}`, text: expect.stringContaining("в прошлый раз работы не нашёл, Backlog и Todo с тех пор не менялись. Отчёты PLG-8") }),
+    ]);
+    // The next pass writes the same once key: one line in the feed.
+    expect(of(decide(next), "journal").find((j) => j.text.startsWith("Передающий не нужен"))!.onceKey).toBe(notes[0]!.onceKey);
+    // Before PLG-66 the report woke it again with «пополнить Todo: 0 из 3».
+    expect(of(decide({ ...next, state: stateWith({}) }), "launchHandoff")[0]).toMatchObject({ reportRunIds: [report.id], refill: { todo: 0, min: 3 } });
+    // A task that left Todo (the queue started it) is nothing new either.
+    const started = [...ownersOnly(), task("PLG-9", { status: "in_progress" })];
+    expect(of(decide({ ...next, tasks: [...started, home()] }), "launchHandoff")).toHaveLength(0);
+    // A report that suggests a ready Todo task still brings it: it can name that one.
+    const withReady = [...ownersOnly(), task("PLG-9")];
+    const suggests = { ...report, suggestion: "PLG-9 — следующая" };
+    expect(of(decide(snap({ tasks: withReady, unhandedReports: [suggests], taskRuns: new Map([["t-PLG-1", [closedRun]]]), state: stateWith(patch) })), "launchHandoff")).toHaveLength(1);
+    // A choice that does not fit is no work found too.
+    const unfit = answer(ownersOnly(), "Первой: PLG-6 — важная");
+    expect(of(decide({ ...next, state: stateWith(unfit.patch) }), "launchHandoff")).toHaveLength(0);
+  });
+
+  it("the handoff named a task and Todo stays below todoMin → no handoff right after it, until Backlog changes or a new report comes", () => {
+    const board = () => [task("PLG-5"), ...ownersOnly()];
+    const { actions, patch, closedRun } = answer(board(), "Первой: PLG-5 — единственная готовая");
+    expect(patch.firstTaskId).toBe("t-PLG-5");
+    expect(of(actions, "launchHandoff")).toHaveLength(0);
+    // Next pass: the queue started PLG-5, Todo 0 of 3, the last handoff ended 4 s ago.
+    const exec = run({ role: "executor", taskId: "t-PLG-5", startedAt: iso(2 * 1000) });
+    const after = board().map((t) => (t.key === "PLG-5" ? { ...t, status: "in_progress" as const } : t));
+    const next = snap({ tasks: after, openRuns: [exec], live: new Map([[exec.agentId!, agent(exec.agentId!)]]), taskRuns: new Map([["t-PLG-1", [closedRun]]]), state: stateWith({ ...patch, firstTaskId: null }) });
+    expect(of(decide(next), "launchHandoff")).toHaveLength(0);
+    // Before PLG-66: its own choice leaving Todo changed the fingerprint and an empty Todo was refilled at once.
+    const legacy = `3|1|${["t-PLG-6", "t-PLG-7"].join(",")}`;
+    expect(of(decide({ ...next, state: stateWith({ refillSeen: legacy }) }), "launchHandoff")[0]).toMatchObject({ refill: { todo: 0, min: 3 } });
+    // The old fingerprint is still honoured while it matches.
+    expect(of(decide(snap({ tasks: board(), state: stateWith({ refillSeen: legacy }) })), "launchHandoff")).toHaveLength(0);
+    // A new report → the handoff reads it, refill goes along.
+    const report = run({ role: "executor", taskId: "t-PLG-8", endedAt: iso(MIN), outcome: "reported", suggestion: "нет" });
+    expect(of(decide({ ...next, unhandedReports: [report] }), "launchHandoff")[0]).toMatchObject({ reportRunIds: [report.id], refill: { todo: 0, min: 3 } });
+    // A new Backlog task → woken for refill.
+    const grown = [...after, task("PLG-10", { status: "backlog" }), home()];
+    expect(of(decide({ ...next, tasks: grown }), "launchHandoff")[0]).toMatchObject({ refill: { todo: 0, min: 3 } });
+  });
+
+  it("a new Backlog task without question wakes the handoff; one with question does not; question taken off does", () => {
+    const { patch, closedRun } = answer(ownersOnly(), "Первой: нет");
+    const base = { taskRuns: new Map([["t-PLG-1", [closedRun]]]), state: stateWith(patch) };
+    expect(of(decide(snap({ ...base, tasks: ownersOnly() })), "launchHandoff")).toHaveLength(0);
+    expect(of(decide(snap({ ...base, tasks: [...ownersOnly(), task("PLG-10", { status: "backlog" })] })), "launchHandoff")[0]).toMatchObject({ refill: { todo: 0, min: 3 } });
+    expect(of(decide(snap({ ...base, tasks: [...ownersOnly(), task("PLG-11", { status: "backlog", labels: ["question"] })] })), "launchHandoff")).toHaveLength(0);
+    const answered = ownersOnly().map((t) => (t.key === "PLG-6" ? { ...t, labels: [] } : t));
+    expect(of(decide(snap({ ...base, tasks: answered })), "launchHandoff")).toHaveLength(1);
+    // A held report goes along with the new work.
+    const report = run({ role: "executor", taskId: "t-PLG-8", endedAt: iso(MIN), outcome: "reported", suggestion: "нет" });
+    expect(of(decide(snap({ ...base, unhandedReports: [report], tasks: [...ownersOnly(), task("PLG-10", { status: "backlog" })] })), "launchHandoff")[0]).toMatchObject({ reportRunIds: [report.id] });
+  });
+
+  it("in the pass the handoff answers, its new choice holds reports back, not the old one (02:17:12 → 02:17:14)", () => {
+    const tasks = [task("PLG-5"), task("PLG-9", { status: "in_progress" }), ...ownersOnly()];
+    const report = run({ role: "executor", taskId: "t-PLG-8", endedAt: iso(30 * 1000), outcome: "reported", suggestion: "нет" });
+    // The stored choice PLG-9 was launched already; the handoff now names PLG-5.
+    const { actions } = answer(tasks, "Первой: PLG-5 — важнее", { unhandedReports: [report], state: stateWith({ firstTaskId: "t-PLG-9" }) });
+    expect(of(actions, "launchHandoff")).toHaveLength(0);
+    expect(of(actions, "journal").some((j) => j.text.startsWith("Передающий не нужен: его выбор PLG-5"))).toBe(true);
+    expect(of(actions, "chainState").filter((a) => "firstTaskId" in a.patch).map((a) => a.patch.firstTaskId)[0]).toBe("t-PLG-5");
+  });
+
+  it("inbox cards the handoff just sorted do not wake it again in the same pass", () => {
+    const cfg = config({ projects: ["PLG", "UNS"], inbox: "UNS", executors: { PLG: { preset: "Dev" }, UNS: { preset: "Dev" } } });
+    const card = task("UNS-3", { createdAt: iso(10 * MIN) });
+    const { actions } = answer([card], "Первой: нет", { cfg });
+    expect(of(actions, "journal").some((j) => j.onceKey === "inbox:t-UNS-3")).toBe(true);
+    expect(of(actions, "launchHandoff")).toHaveLength(0);
+  });
+
+  it("every handoff launch says why: plan, inbox, owner replies", () => {
+    expect(handoffWakeText({ planChanged: true, inbox: ["a", "b"], ownerReplies: ["c"] })).toBe(", план изменился, входящие: 2, ответ владельца: 1");
+    expect(handoffWakeText({})).toBe("");
+    const launch = of(decide(snap({ cfg: config({ planFile: "/tmp/PLAN.md" }), planMtime: 42 })), "launchHandoff")[0]!;
+    expect(launch.planChanged).toBe(true);
+    expect(of(decide(snap({ tasks: [task("PLG-5"), task("PLG-6", { status: "backlog" })] })), "launchHandoff")[0]!.planChanged).toBeUndefined();
   });
 });
 
