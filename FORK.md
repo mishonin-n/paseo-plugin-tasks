@@ -34,6 +34,9 @@ relay.json `version: 2` is one board for every project (`server/relay/config.ts`
 Lists of questions (PLG-49, design §19e): `server/relay/ladder.ts` reads the answers of the
 director and the product; a «Вопрос:» wakes the product of the task's project (run role `product`,
 preset `presets.product`); notifications go by channel through relay.json `notify`.
+Urgent from below (PLG-57, design §19f): «Срочно:» + urgent wakes the product of the task's project at once
+(`launchUrgent`), its «К директору: срочно» wakes the director (run role `director`, preset `presets.director`,
+folder `directorDirectory`); the relay has no Telegram channel any more — only the director writes to the owner.
 Pause, resume and status live in `server/relay/control.ts` (pause state in `relay_chain_state`,
 relay.json `paused` is only the default). It watches task changes by wrapping methods of the `domain` object at start-up
 (`watchDomain`), so `server/domain.ts` is not edited.
