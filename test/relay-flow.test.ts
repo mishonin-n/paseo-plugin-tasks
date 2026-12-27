@@ -18,7 +18,7 @@ type Agent = { id: string; status: string; provider: string; workspaceId: string
 
 function fakePaseo(root: string) {
   const agents = new Map<string, Agent>();
-  const workspaces = new Map<string, { kind: string; dir: string }>();
+  const workspaces = new Map<string, { kind: string; dir: string; branch?: string }>();
   const created: { agentId: string; workspaceId: string; prompt: string; provider: string }[] = [];
   const sent: [string, string][] = [];
   const archivedAgents: string[] = [];
@@ -29,10 +29,13 @@ function fakePaseo(root: string) {
     id,
     refresh: async () => {
       const ws = workspaces.get(id);
-      return ws ? { id, workspaceDirectory: ws.dir, projectRootPath: root, workspaceKind: ws.kind, archivingAt: null, status: "active" } : null;
+      return ws ? { id, workspaceDirectory: ws.dir, projectRootPath: root, workspaceKind: ws.kind, ...(ws.branch ? { name: ws.branch } : {}), archivingAt: null, status: "active" } : null;
     },
     agents: {
       create: async (options: { prompt: string; config: { provider: string } }) => {
+        // As the daemon: no agent in a folder that is not on disk (PLG-68).
+        const ws = workspaces.get(id);
+        if (ws && !existsSync(ws.dir)) throw new Error(`Working directory does not exist or is not a directory: ${ws.dir}`);
         n += 1;
         const agentId = `agent-${n}`;
         agents.set(agentId, { id: agentId, status: "running", provider: options.config.provider.split("/")[0]!, workspaceId: id, updatedAt: new Date().toISOString(), archivedAt: null, pendingPermissions: [] });
@@ -880,6 +883,111 @@ describe("relay flow", () => {
       const { reviewer } = await toReview("Сделано, всё работает.\nПредлагаю следующим: нет");
       expect(reviewer.prompt).toContain("код не нашёл ни одного коммита");
       expect(reviewer.prompt).toContain("worktree add --detach");
+    });
+  });
+
+  // PLG-68 (DST-38): the executor removed its worktree after merging, before the reviewer started.
+  describe("PLG-68: the executor's worktree is gone when the reviewer starts", () => {
+    const sh = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+    const commitIn = async (dir: string, file: string, text: string) => {
+      await mkdir(dir, { recursive: true });
+      if (!existsSync(join(dir, ".git"))) sh(dir, "init", "-q", "-b", "main");
+      await writeFile(join(dir, file), text);
+      sh(dir, "add", file);
+      sh(dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", file);
+      return sh(dir, "rev-parse", "HEAD");
+    };
+    // The executor (claude) works in its own worktree on a branch, reports, merges and removes the worktree.
+    const executorInWorktree = async (opts: { report: (commit: string) => string; deleteBranch: boolean; merge: boolean }) => {
+      preset("Review Claude", "claude");
+      const { make } = board();
+      const work = make("Work");
+      await writeConfig({ executors: { PLG: { preset: "Dev", reviewPresets: ["Review Claude", "Review Codex"] } } });
+      start();
+      await relay!.reconcileNow();
+      const executor = fake.created[0]!;
+      const wt = join(tempDir, "worktrees", "plg-2-work");
+      sh(tempDir, "worktree", "add", "-q", "-b", "plg-2-work", wt);
+      fake.workspaces.set(executor.workspaceId, { kind: "worktree", dir: wt, branch: "plg-2-work" });
+      const commit = await commitIn(wt, "WORK.md", "the work");
+      await agentSays(executor.agentId, work.id, opts.report(commit));
+      domain.updateTask({ taskId: work.id, status: "in_review", authorName: `agent (${executor.agentId})` });
+      if (opts.merge) sh(tempDir, "merge", "-q", "--ff-only", "plg-2-work");
+      sh(tempDir, "worktree", "remove", wt);
+      if (opts.deleteBranch) sh(tempDir, "branch", "-q", "-d", "plg-2-work");
+      await turnEnds(executor.agentId);
+      return { work, executor, wt, commit };
+    };
+    const reviewers = () => fake.created.filter((c) => c.prompt.includes("Ты проверяющий"));
+    beforeEach(async () => {
+      await writeFile(join(tempDir, ".gitignore"), "plugins/\nreview-copies/\nworktrees/\n*.db*\nrelay.json\n");
+      await commitIn(tempDir, "README.md", "v1");
+    });
+
+    it("merged and branch deleted (DST-38): the reviewer the relay chose starts in its copy at the report's commit, no error", async () => {
+      const { executor, wt, commit } = await executorInWorktree({ report: (c) => `Сделано: коммит ${c.slice(0, 7)} слит в main.\nПредлагаю следующим: нет`, deleteBranch: true, merge: true });
+      await relay!.reconcileNow();
+      await relay!.reconcileNow();
+      const [reviewer, ...more] = reviewers();
+      expect(more).toHaveLength(0);
+      // Claude did the work: the relay picks Codex, and Codex it stays.
+      expect(reviewer!.provider.startsWith("codex/")).toBe(true);
+      expect(reviewer!.workspaceId).not.toBe(executor.workspaceId);
+      const copyDir = fake.workspaces.get(reviewer!.workspaceId)!.dir;
+      expect(copyDir.startsWith(join(tempDir, "review-copies"))).toBe(true);
+      expect(sh(copyDir, "rev-parse", "HEAD")).toBe(commit);
+      expect(readFileSync(join(copyDir, "WORK.md"), "utf8")).toBe("the work");
+      expect(reviewer!.prompt).toContain(`Рабочего места исполнителя ${wt} больше нет`);
+      expect(reviewer!.prompt).not.toContain(`Рабочее место исполнителя: ${wt}`);
+      expect(relay!.state.listEvents({ type: "error" })).toEqual([]);
+      expect(relay!.state.listEvents({ type: "note" }).map((e) => e.text).join("\n")).toContain(`рабочей копии исполнителя ${wt} больше нет — копия для проверяющего из репозитория проекта ${tempDir}`);
+    });
+
+    it("not merged, the branch kept, the report names no commit: the copy is at the worktree's branch tip", async () => {
+      const { commit } = await executorInWorktree({ report: () => "Сделано, всё работает.\nПредлагаю следующим: нет", deleteBranch: false, merge: false });
+      await relay!.reconcileNow();
+      await relay!.reconcileNow();
+      const reviewer = reviewers()[0]!;
+      const copyDir = fake.workspaces.get(reviewer.workspaceId)!.dir;
+      expect(sh(copyDir, "rev-parse", "HEAD")).toBe(commit);
+      expect(sh(tempDir, "rev-parse", "main")).not.toBe(commit);
+      expect(relay!.state.listEvents({ type: "error" })).toEqual([]);
+    });
+
+    it("Paseo already archived the executor's workspace: the copy comes from the task project's repository", async () => {
+      const { executor, commit } = await executorInWorktree({ report: (c) => `Сделано: коммит ${c.slice(0, 8)}.\nПредлагаю следующим: нет`, deleteBranch: true, merge: true });
+      fake.workspaces.delete(executor.workspaceId);
+      await relay!.reconcileNow();
+      await relay!.reconcileNow();
+      const reviewer = reviewers()[0]!;
+      expect(reviewer.provider.startsWith("codex/")).toBe(true);
+      expect(sh(fake.workspaces.get(reviewer.workspaceId)!.dir, "rev-parse", "HEAD")).toBe(commit);
+      expect(reviewer.prompt).toContain("Рабочего места исполнителя больше нет");
+      expect(relay!.state.listEvents({ type: "error" })).toEqual([]);
+    });
+
+    it("no copy can be made: the reviewer starts in a folder that exists, not in the removed worktree", async () => {
+      preset("Review Claude", "claude");
+      const { make } = board();
+      const work = make("Work");
+      await writeConfig({ executors: { PLG: { preset: "Dev", reviewPresets: ["Review Claude", "Review Codex"] } } });
+      start();
+      await relay!.reconcileNow();
+      const executor = fake.created[0]!;
+      const gone = join(tempDir, "worktrees", "never-there");
+      fake.workspaces.set(executor.workspaceId, { kind: "worktree", dir: gone });
+      // The project folder is not a git repository any more: nothing to copy.
+      await rm(join(tempDir, ".git"), { recursive: true, force: true });
+      await agentSays(executor.agentId, work.id, "Сделано.\nПредлагаю следующим: нет");
+      domain.updateTask({ taskId: work.id, status: "in_review", authorName: `agent (${executor.agentId})` });
+      await turnEnds(executor.agentId);
+      await relay!.reconcileNow();
+      await relay!.reconcileNow();
+      const reviewer = reviewers()[0]!;
+      expect(reviewer.provider.startsWith("codex/")).toBe(true);
+      expect(reviewer.workspaceId).not.toBe(executor.workspaceId);
+      expect(existsSync(fake.workspaces.get(reviewer.workspaceId)!.dir)).toBe(true);
+      expect(relay!.state.listEvents({ type: "error" })).toEqual([]);
     });
   });
 

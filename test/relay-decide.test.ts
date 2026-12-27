@@ -644,6 +644,9 @@ describe("relay: one preset choice point, Todo refill, feed events (§19a–§19
     expect(choosePreset({ role: "executor", prefix: "DST", attempt: 1 }, ctx())).toBe("no-project");
     expect(choosePreset({ role: "reviewer", prefix: "PLG", attempt: 1, avoidProvider: "codex/gpt-6" }, ctx())).toMatchObject({ presetName: "Review Claude", why: expect.stringContaining("другой провайдер") });
     expect(choosePreset({ role: "reviewer", prefix: "PLG", attempt: 2, previous: "Review Codex" }, ctx())).toMatchObject({ presetName: "Review Claude" });
+    // PLG-68: the folder was not there — not the provider's fault, the retry keeps the preset.
+    expect(choosePreset({ role: "reviewer", prefix: "PLG", attempt: 2, previous: "Review Claude", previousError: "запуск не удался: Working directory does not exist or is not a directory: /x" }, ctx())).toMatchObject({ presetName: "Review Claude", why: expect.stringContaining("та же заготовка") });
+    expect(choosePreset({ role: "reviewer", prefix: "PLG", attempt: 2, previous: "Review Claude", previousError: "запуск не удался: spawn claude ENOENT" }, ctx())).toMatchObject({ presetName: "Review Codex" });
     expect(choosePreset({ role: "handoff", attempt: 1 }, ctx())).toMatchObject({ presetName: "Handoff" });
     expect(choosePreset({ role: "handoff", attempt: 2 }, ctx())).toMatchObject({ presetName: "Handoff B" });
     // No configured fallback: the preset's own first quota fallback, else the same one.
