@@ -10,7 +10,7 @@ import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
 
 export { nextReviewPreset, pickReviewPreset } from "./choose";
 export { isOwnerComment, ownerAnswers } from "./ladder";
-import { isLimitRefusal, providerKey, providerLimits, PROVIDER_LIMIT_MINUTES } from "./provider-limit";
+import { isLimitRefusal, providerKey, providerLimits, roomNames, PROVIDER_LIMIT_MINUTES } from "./provider-limit";
 import { dayKey, inWorkHours } from "./time";
 
 const WORKING = new Set(["running", "initializing"]);
@@ -150,10 +150,12 @@ export function decide(s: ChainSnapshot): Action[] {
   // Providers that refused with "usage limit" (PLG-36): known before this pass, and with this pass's refusals.
   const recentRuns = [...new Map([...[...s.taskRuns.values()].flat(), ...s.openRuns].map((r) => [r.id, r])).values()];
   const openRefusals = new Set(s.openRuns.filter(isLimitRefusal).map((r) => r.id));
-  const limitsBefore = providerLimits(recentRuns.filter((r) => !openRefusals.has(r.id)), now);
-  const limits = providerLimits(recentRuns, now);
+  // ZeroSub's free accounts (PLG-80): a refusal while it has one is not a closed provider.
+  const room = s.accountRoom ?? null;
+  const limitsBefore = providerLimits(recentRuns.filter((r) => !openRefusals.has(r.id)), now, undefined, room);
+  const limits = providerLimits(recentRuns, now, undefined, room);
   const limitReported = new Set<string>();
-  const chooseCtx = { chain, presets: s.presets, limits, timeZone: tz };
+  const chooseCtx = { chain, presets: s.presets, limits, room, timeZone: tz };
   // A probe after the window is one launch: the rest of this pass treats the provider as out.
   const launchedOn = (choice: { probe?: string }) => {
     const limit = choice.probe ? limits.get(choice.probe) : undefined;
@@ -167,12 +169,20 @@ export function decide(s: ChainSnapshot): Action[] {
     const known = limitsBefore.get(provider)?.state === "out" || limitReported.has(provider);
     limitReported.add(provider);
     if (!known) {
-      journal(
-        `Провайдер ${provider}: лимит провайдера (${(run.lastError ?? run.detail ?? "").slice(0, 120)}). Следующие ${PROVIDER_LIMIT_MINUTES} мин свежие запуски — на заготовках других провайдеров, потом одна проба.`,
-        `provider-limit:${provider}:${run.id}`,
-        "error",
-        task?.id,
-      );
+      const text = (run.lastError ?? run.detail ?? "").slice(0, 120);
+      const free = room?.get(provider) ?? [];
+      const after = limits.get(provider);
+      if (after?.state === "probe" && free.length > 0) {
+        // ZeroSub has marked the refused account and starts the next agent on another one.
+        journal(`Провайдер ${provider}: лимит аккаунта (${text}). В ZeroSub свободен ${roomNames(free)} — следующий запуск сразу на ${provider}.`, `provider-limit:${provider}:${run.id}`, "note", task?.id);
+      } else {
+        journal(
+          `Провайдер ${provider}: лимит провайдера (${text}). ${after?.zerosub ? "В ZeroSub нет свободного аккаунта: запуски на нём ждут, пока он появится; " : `Следующие ${PROVIDER_LIMIT_MINUTES} мин `}свежие запуски — на заготовках других провайдеров${after?.zerosub ? "" : ", потом одна проба"}.`,
+          `provider-limit:${provider}:${run.id}`,
+          "error",
+          task?.id,
+        );
+      }
     }
     return true;
   };
@@ -254,7 +264,13 @@ export function decide(s: ChainSnapshot): Action[] {
     if (run.lastTurn === "failed" || agent?.status === "error") {
       const error = run.lastError ?? "ошибка хода";
       close(run, "failed", { detail: error });
-      limitRefusal(run, task);
+      if (limitRefusal(run, task)) {
+        // The provider had no quota: no failure of the task (PLG-80). Back to the queue with its
+        // workspace, without using up the retry; the choice keeps it off the provider meanwhile.
+        setStatus(task, { status: "todo" });
+        actions.push({ kind: "putResume", resume: { taskId: task.id, reason: "retry", workspaceId: run.workspaceId, reportCommentId: null, note: error } });
+        return;
+      }
       if (run.attempt < 2) {
         // The retry goes through the queue, so it obeys concurrency, maxAgents, hours and limits.
         setStatus(task, { status: "todo" });
@@ -361,8 +377,9 @@ export function decide(s: ChainSnapshot): Action[] {
       close(run, "failed", { detail: why });
       if (agent) archive(run, false);
       // One retry on the next preset, through the queue (limits apply); after two the queue waits for tomorrow.
-      failedNow.add(task.id);
       const quota = limitRefusal(run, task);
+      // A refusal for the provider's limit is not a failed check of the task (PLG-80).
+      if (!quota) failedNow.add(task.id);
       journal(`${task.key}: проверка не удалась (${why}).`, `review-failed:${run.id}`, quota ? "note" : "error", task.id);
     };
     if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
@@ -469,6 +486,8 @@ export function decide(s: ChainSnapshot): Action[] {
     const since = inReviewSince(task);
     return (s.taskRuns.get(task.id) ?? []).filter((r) => r.role === "reviewer" && r.outcome === "failed" && r.startedAt >= since && dayKey(r.startedAt, tz) === today);
   };
+  // Of them, the ones that count for «twice failed»: not the provider's refusals (PLG-80).
+  const failedChecks = (task: TaskView) => failedReviews(task).filter((r) => !isLimitRefusal(r));
   // A handoff whose first attempt failed (now, or in an earlier pass / before a restart) and was not retried yet.
   let handoffRetryOf: RelayRun | null = (() => {
     const runs = (s.taskRuns.get(home.id) ?? []).filter((r) => r.role === "handoff").sort((a, b) => a.startedAt.localeCompare(b.startedAt));
@@ -852,6 +871,14 @@ export function decide(s: ChainSnapshot): Action[] {
   }
   const boardWorking = () => s.boardWorkingElsewhere + chainWorking + (handoffOpen ? 1 : 0) + productOpen.size + urgentOpen.size;
 
+  // A launch held because its provider is out and the role has no other provider's preset (PLG-80):
+  // said once a day per task (or role), the launch waits.
+  const held = (choice: { hold?: string; presetName: string }, what: string, key: string, taskId?: string): boolean => {
+    if (!choice.hold) return false;
+    journal(`${what}: ждёт — «${choice.presetName}»: ${choice.hold}.`, `provider-hold:${key}:${today}`, "pause", taskId);
+    return true;
+  };
+
   // ── Urgent launches (PLG-57): first, outside work hours, up to maxAgents + urgentExtra ──
   let launched = 0;
   const blocked = new Set<"paused" | "hours" | "launches" | "maxAgents">();
@@ -859,6 +886,10 @@ export function decide(s: ChainSnapshot): Action[] {
     const choice = choosePreset({ role: want.stage, prefix: want.task.prefix, attempt: want.attempt, previous: want.previous }, chooseCtx);
     if (typeof choice === "string") {
       urgentStuck(want.task, want.stage, want.stage === "director" ? "нет заготовки директора" : "нет заготовки продакта", want.since);
+      continue;
+    }
+    if (held(choice, `${want.task.key} (срочное)`, `urgent:${want.task.id}:${want.stage}`, want.task.id)) {
+      urgentStuck(want.task, want.stage, choice.hold!, want.since);
       continue;
     }
     let stop: string | null = null;
@@ -943,17 +974,21 @@ export function decide(s: ChainSnapshot): Action[] {
   const refillAlone =
     refillNeeded && (readyTodo === 0 || (!pendingFirst && !executorAtWork && now - lastHandoffAt >= chain.refillEveryMinutes * MINUTE));
   const handoffNeeded = reportsNeed || planChanged || refillAlone || handoffRetryOf !== null || inbox.length > 0 || replies.length > 0;
+  const handoffRetry = handoffRetryOf;
+  const handoffChoice = handoffNeeded && !handoffOpen ? choose(handoffRetry ? { role: "handoff", attempt: 2, previous: handoffRetry.presetName } : { role: "handoff", attempt: 1 })! : null;
   if (handoffNeeded && !handoffOpen) {
     if (paused) blocked.add("paused");
     else if (!hours) blocked.add("hours");
     else if (launchesLeft <= 0) blocked.add("launches");
     else if (boardWorking() >= config.maxAgents) blocked.add("maxAgents");
-    else {
+    else if (held(handoffChoice!, "Передающий", "handoff")) {
+      // waits for its provider
+    } else {
       launchesLeft -= 1;
       launched += 1;
       handoffOpen = true;
-      const retry = handoffRetryOf;
-      const choice = choose(retry ? { role: "handoff", attempt: 2, previous: retry.presetName } : { role: "handoff", attempt: 1 })!;
+      const retry = handoffRetry;
+      const choice = handoffChoice!;
       launchedOn(choice);
       actions.push({
         kind: "launchHandoff",
@@ -986,7 +1021,9 @@ export function decide(s: ChainSnapshot): Action[] {
     else if (!hours) blocked.add("hours");
     else if (launchesLeft <= 0) blocked.add("launches");
     else if (boardWorking() >= config.maxAgents) blocked.add("maxAgents");
-    else {
+    else if (held(choice, `Продакт ${prefix}`, `product:${prefix}`)) {
+      // waits for its provider
+    } else {
       launchesLeft -= 1;
       launched += 1;
       productOpen.add(prefix);
@@ -1000,7 +1037,7 @@ export function decide(s: ChainSnapshot): Action[] {
   // and day with the reason (PLG-37), and the sleep line names them.
   const deferred: DeferredItem[] = [];
   const queue = buildQueue(s, { exclude: new Set([...busy, ...touched]), awaitingOwner, deferred }).filter((item) => {
-    if (item.kind !== "reviewer" || failedReviews(item.task).length + (failedNow.has(item.task.id) ? 1 : 0) < 2) return true;
+    if (item.kind !== "reviewer" || failedChecks(item.task).length + (failedNow.has(item.task.id) ? 1 : 0) < 2) return true;
     // Two failed checks today: not the owner's acceptance; the check is tried again tomorrow.
     deferred.push({ task: item.task, kind: "reviewer", reason: "проверка дважды не удалась" });
     journal(`${item.task.key}: проверка дважды не удалась, снова — завтра.`, `review-twice:${item.task.id}:${today}`, "error", item.task.id);
@@ -1053,6 +1090,7 @@ export function decide(s: ChainSnapshot): Action[] {
       digest(item.task.key, `у проекта ${item.task.prefix} нет заготовки проверяющего, ${item.task.key} ждёт проверки.`, `notify:noreviewer:${item.task.prefix}:${today}`);
       continue;
     }
+    if (held(choice, `${item.task.key} (${item.kind === "reviewer" ? "проверка" : "исполнитель"})`, `${item.kind}:${item.task.id}`, item.task.id)) continue;
     // A project without worktrees works in one shared folder: one executor at a time there.
     if (item.kind === "executor" && !isWorktree(choice.presetName)) {
       const prefix = item.task.prefix.toUpperCase();
@@ -1180,8 +1218,9 @@ export interface DeferredItem {
 
 /**
  * A run that was no work on its task (PLG-37): the provider refused for its usage limit, or the
- * launch itself failed. It does not count against runsPerTaskPerDay; the two-failures rules still
- * see it, so a task is not retried without end.
+ * launch itself failed. It does not count against runsPerTaskPerDay. The two-failures rules see a
+ * launch error, not a refusal (PLG-80): a refused provider is kept off by the choice (provider-limit.ts,
+ * choose.ts hold), so a task is not retried without end.
  */
 export function wasNoWork(run: RelayRun): boolean {
   if (isLimitRefusal(run)) return true;
@@ -1206,14 +1245,15 @@ export function reviewerDayLimit(s: ChainSnapshot, taskId: string): string | nul
  * Why the queue will not start an executor on this task today, or null: runsPerTaskPerDay is used
  * up, or two executor runs failed today (twoFailures, again tomorrow). One rule for the queue, the
  * handoff's choice and the waiting choice (PLG-30). Refusals and launch errors are not counted
- * against the limit (wasNoWork), but they are failures.
+ * against the limit (wasNoWork); launch errors are failures, a provider's refusal for its usage
+ * limit is not (PLG-80): the task did nothing wrong, and the choice keeps launches off the provider.
  */
 export function executorDayLimit(s: ChainSnapshot, taskId: string): string | null {
   const runs = s.runsToday.filter((r) => r.taskId === taskId && r.role === "executor");
   const limit = s.chain.limits.runsPerTaskPerDay;
   const started = dayRuns(s, taskId, "executor");
   if (started >= limit) return `запусков исполнителя сегодня ${started} из ${limit}`;
-  if (runs.filter((r) => r.outcome === "failed").length >= 2) return "два запуска исполнителя сегодня не удались";
+  if (runs.filter((r) => r.outcome === "failed" && !isLimitRefusal(r)).length >= 2) return "два запуска исполнителя сегодня не удались";
   return null;
 }
 

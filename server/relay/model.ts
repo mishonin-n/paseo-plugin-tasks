@@ -1,4 +1,5 @@
 // Facts the pure decider works with, and the actions it returns.
+import type { ZerosubRoomAccount } from "../zerosub-usage";
 import type { TaskPriority, TaskStatus } from "../../shared/constants";
 import type { ChainConfig, LabelKey, RelayConfig } from "./config";
 import type { ChainState, EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
@@ -81,6 +82,8 @@ export interface ChainSnapshot {
   reviewHeads: ReadonlyMap<string, string | null>;
   // Journal lines already written today in dry-run, so they are not repeated.
   dryRun: boolean;
+  // ZeroSub's free accounts per provider (PLG-80, zerosub-usage.ts zerosubRoom); null: not known.
+  accountRoom?: ReadonlyMap<string, readonly ZerosubRoomAccount[]> | null;
 }
 
 export type LaunchKind = "executor" | "reviewer" | "handoff" | "product";
