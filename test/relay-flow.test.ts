@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApiStore, createDomainHandlers, type TasksApiStore, type TasksDomain } from "../server/domain";
 import { startRelay, watchDomain, type RelayHandle } from "../server/relay";
@@ -18,7 +18,7 @@ type Agent = { id: string; status: string; provider: string; workspaceId: string
 
 function fakePaseo(root: string) {
   const agents = new Map<string, Agent>();
-  const workspaces = new Map<string, { kind: string; dir: string; branch?: string }>();
+  const workspaces = new Map<string, { kind: string; dir: string; title?: string }>();
   const created: { agentId: string; workspaceId: string; prompt: string; provider: string }[] = [];
   const sent: [string, string][] = [];
   const archivedAgents: string[] = [];
@@ -29,7 +29,11 @@ function fakePaseo(root: string) {
     id,
     refresh: async () => {
       const ws = workspaces.get(id);
-      return ws ? { id, workspaceDirectory: ws.dir, projectRootPath: root, workspaceKind: ws.kind, ...(ws.branch ? { name: ws.branch } : {}), archivingAt: null, status: "active" } : null;
+      // As the daemon (WorkspaceDescriptorPayloadSchema): `name` is the title when one is set, `title` the
+      // raw title, `worktreeSlug` the basename of a Paseo worktree's folder (PLG-68 review round 1).
+      return ws
+        ? { id, workspaceDirectory: ws.dir, projectRootPath: root, workspaceKind: ws.kind, name: ws.title ?? basename(ws.dir), title: ws.title ?? null, ...(ws.kind === "worktree" ? { worktreeSlug: basename(ws.dir) } : {}), archivingAt: null, status: "active" }
+        : null;
     },
     agents: {
       create: async (options: { prompt: string; config: { provider: string } }) => {
@@ -956,7 +960,8 @@ describe("relay flow", () => {
       const executor = fake.created[0]!;
       const wt = join(tempDir, "worktrees", "plg-2-work");
       sh(tempDir, "worktree", "add", "-q", "-b", "plg-2-work", wt);
-      fake.workspaces.set(executor.workspaceId, { kind: "worktree", dir: wt, branch: "plg-2-work" });
+      // The relay's workspaces always carry the task title; the branch is the worktree folder's name.
+      fake.workspaces.set(executor.workspaceId, { kind: "worktree", dir: wt, title: "PLG-2 · Work" });
       const commit = await commitIn(wt, "WORK.md", "the work");
       await agentSays(executor.agentId, work.id, opts.report(commit));
       domain.updateTask({ taskId: work.id, status: "in_review", authorName: `agent (${executor.agentId})` });

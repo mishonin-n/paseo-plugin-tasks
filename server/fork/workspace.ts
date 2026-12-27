@@ -37,7 +37,7 @@ export interface WorkspaceInfo {
 export async function describeWorkspace(paseo: PaseoApi, workspaceId: string): Promise<WorkspaceInfo | null> {
   try {
     const ws = (await paseo.workspaces.ref(workspaceId).refresh()) as
-      | { workspaceDirectory?: string; projectRootPath?: string; workspaceKind?: string; name?: string; worktreeSlug?: string | null; archivingAt?: string | null; archivedAt?: string | null; status?: string }
+      | { workspaceDirectory?: string; projectRootPath?: string; workspaceKind?: string; name?: string; title?: string | null; worktreeSlug?: string | null; archivingAt?: string | null; archivedAt?: string | null; status?: string }
       | null;
     if (!ws) return null;
     return {
@@ -45,7 +45,10 @@ export async function describeWorkspace(paseo: PaseoApi, workspaceId: string): P
       kind: ws.workspaceKind ?? null,
       archived: Boolean(ws.archivingAt) || Boolean(ws.archivedAt) || ws.status === "archived",
       projectRoot: ws.projectRootPath ?? null,
-      branch: ws.workspaceKind === "worktree" ? ws.name || ws.worktreeSlug || null : null,
+      // `worktreeSlug` is the worktree folder's name, which is the branch for the relay's worktrees;
+      // `name` is the workspace title when one is set (the relay always sets one), the branch only
+      // without a title (WorkspaceDescriptorPayloadSchema; PLG-68 review round 1).
+      branch: ws.workspaceKind === "worktree" ? ws.worktreeSlug || (ws.title ? null : ws.name) || null : null,
     };
   } catch {
     return null;
