@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { copyHeads, createReviewCopy, findReviewTargets, removeReviewCopy, type ReviewCopy } from "../fork/review-copy";
 import { agentLabel } from "./continuation";
 import { leadRunReason, productRunReason, URGENT_LINE, urgentRunReason } from "./ladder";
-import { resolveTaskBase, reviewBase, taskBaseBranch } from "../fork/task-base";
+import { resolveTaskBase, reviewBase, taskBaseBranch, worktreeStart } from "../fork/task-base";
 import { reviewSource, taskProjectRoot } from "./review-source";
 import { putNotice } from "./outbox";
 import { loadLiveAgents } from "./snapshot";
@@ -387,6 +387,13 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       if (resume) state.takeResume(current.id);
       const used = startedPreset(store, current.id, started.threadId) ?? preset;
       state.setRunAgent(run.id, { agentId: started.threadId, workspaceId: started.workspaceId, provider: used.providerId, presetName: used.name });
+      if (baseBranch) {
+        // The reviewer diffs from this commit: the base refs may move while the task is in work.
+        const place = started.workspaceId ? await describeWorkspace(paseo, started.workspaceId) : null;
+        const start = place?.kind === "worktree" && place.directory ? await worktreeStart(place.directory) : null;
+        if (start) state.setRunBase(run.id, baseBranch, start);
+        else journal(`${current.key}: коммит старта от базы ${baseBranch} прочитать не удалось — проверяющий получит саму ветку.`, `base-start:${run.id}`, { type: "error", taskId: current.id });
+      }
       journal(`Запущен «${used.name}» (${used.providerId}) на ${current.key}${action.reason === "retry" ? " (повтор)" : action.reason === "resume" ? " (продолжение)" : ""}${action.urgent ? ", срочно" : ""}${whyText(action.why, used, preset)}.`, undefined, { type: "launch", taskId: current.id });
       return;
     }
@@ -398,8 +405,6 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       const executorPreset = store.tasks.listPresets().find((p) => p.name === state.listRunsForTask(current.id).filter((r) => r.role === "executor").at(-1)?.presetName);
       // The executor's folder, or the repository of its removed worktree (PLG-68).
       const place = await reviewSource(paseo, store, current.id, action.executorWorkspaceId ?? null);
-      const base = await reviewBase(current.description, executorPreset?.baseBranch ?? null, () => taskProjectRoot(paseo, store, current.id), place.dir);
-      const baseBranch = base.branch;
       const headAt = place.dir ? await executorHeadRef(place.dir) : null;
       const run = state.insertRun({ chainId: chain.id, role: "reviewer", taskId: current.id, presetName: preset.name, provider: preset.providerId, attempt: action.attempt, headBefore: headAt?.head ?? null, headRef: headAt?.ref ?? null });
       // The reviewer gets its own temporary copy of the executor's work (§14.1), cut at the
@@ -428,12 +433,21 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
           if (before) state.setRunHead(run.id, before, JSON.stringify({ copy: heads }));
         }
       }
+      const base = await reviewBase({
+        description: current.description,
+        presetBase: executorPreset?.baseBranch ?? null,
+        projectRoot: () => taskProjectRoot(paseo, store, current.id),
+        fallbackDir: place.dir,
+        runs: state.listRunsForTask(current.id).filter((r) => r.role === "executor"),
+        head: copy?.repos?.find((r) => r.place === "root")?.head ?? headAt?.head ?? null,
+      });
       const extra = (copyPath: string | null) => reviewerInstructions({
         chain: chain.id,
         key: current.key,
         skill: config.skills.reviewer,
-        baseBranch,
+        baseBranch: base.branch,
         baseRef: base.ref,
+        baseStart: base.start,
         baseError: base.error,
         round: action.round,
         maxRounds: chain.limits.maxReworks + 1,

@@ -54,34 +54,69 @@ export async function resolveTaskBase(root: string, branch: string): Promise<str
   return remote;
 }
 
+// The commit a task worktree was created at: the oldest entry of its own HEAD reflog. Read from the
+// worktree, not from the base ref: Paseo fetches an origin base while creating the worktree, and
+// both base refs may move afterwards (PLG-89 review round 3).
+export async function worktreeStart(dir: string): Promise<string | null> {
+  const log = await git(dir, ["log", "-g", "--format=%H", "HEAD"]).catch(() => "");
+  return log.split("\n").filter(Boolean).at(-1) ?? null;
+}
+
 export interface ReviewBase {
   branch: string | null;
+  // What the reviewer diffs from: a commit when an executor start is recorded, else the base ref.
   ref: string | null;
+  // The recorded start of the executor's branch behind `ref`.
+  start: string | null;
   error: string | null;
 }
 
-// The reviewer's base (PLG-89 review round 2): a task's own base is resolved with the same rule
-// as the executor's worktree, so the three-dot diff starts where the task branch did. Refs only
-// move forward, so a ref resolved later is the executor's start point or one of its descendants.
+// The point of the base the work at `head` stands on. A recorded start counts when `head` grew from
+// it (a branch continued in a new worktree did not grow from that worktree's start). The base refs
+// only move the point forward, when the executor merged or rebased onto a newer base.
+async function basePoint(root: string, branch: string, starts: readonly string[], head: string): Promise<{ commit: string; start: string } | null> {
+  const isAncestor = (a: string, b: string) => git(root, ["merge-base", "--is-ancestor", a, b]).then(() => true, () => false);
+  let start: string | null = null;
+  for (const commit of starts) {
+    if ((await isAncestor(commit, head)) && (!start || (await isAncestor(start, commit)))) start = commit;
+  }
+  if (!start) return null;
+  let commit = start;
+  for (const ref of [`refs/heads/${branch}`, `refs/remotes/origin/${branch}`]) {
+    if (await isAncestor(head, ref)) continue; // the work is already in the base: its own tip is no base point
+    const common = await git(root, ["merge-base", ref, head]).catch(() => "");
+    if (common && (await isAncestor(commit, common))) commit = common;
+  }
+  return { commit, start };
+}
+
+// The reviewer's base (PLG-89): for a task's own base, the commit its executor started from, as
+// recorded at launch. Runs without a record (older ones) get the ref `resolveTaskBase` picks now.
 // Without a declaration the executor preset's base stays a plain branch name.
-export async function reviewBase(
-  description: string | null | undefined,
-  presetBase: string | null,
-  projectRoot: () => Promise<string | null>,
-  fallbackDir: string | null,
-): Promise<ReviewBase> {
+export async function reviewBase(input: {
+  description: string | null | undefined;
+  presetBase: string | null;
+  projectRoot: () => Promise<string | null>;
+  fallbackDir: string | null;
+  // Executor runs of the task, oldest first, and the commit under review.
+  runs: readonly { baseBranch: string | null; baseCommit: string | null }[];
+  head: string | null;
+}): Promise<ReviewBase> {
   let branch: string | null;
   try {
-    branch = taskBaseBranch(description);
+    branch = taskBaseBranch(input.description);
   } catch (error) {
-    return { branch: "из описания задачи", ref: null, error: (error as Error).message };
+    return { branch: "из описания задачи", ref: null, start: null, error: (error as Error).message };
   }
-  if (!branch) return { branch: presetBase, ref: null, error: null };
-  const root = (await projectRoot().catch(() => null)) ?? fallbackDir;
-  if (!root) return { branch, ref: null, error: "Не найден репозиторий проекта для базовой ветки" };
+  if (!branch) return { branch: input.presetBase, ref: null, start: null, error: null };
+  const root = (await input.projectRoot().catch(() => null)) ?? input.fallbackDir;
+  if (!root) return { branch, ref: null, start: null, error: "Не найден репозиторий проекта для базовой ветки" };
+  const starts = [...new Set(input.runs.flatMap((run) => (run.baseBranch === branch && run.baseCommit ? [run.baseCommit] : [])))];
+  const point = input.head && starts.length ? await basePoint(root, branch, starts, input.head) : null;
+  if (point) return { branch, ref: point.commit, start: point.start, error: null };
   try {
-    return { branch, ref: await resolveTaskBase(root, branch), error: null };
+    return { branch, ref: await resolveTaskBase(root, branch), start: null, error: null };
   } catch (error) {
-    return { branch, ref: null, error: (error as Error).message };
+    return { branch, ref: null, start: null, error: (error as Error).message };
   }
 }

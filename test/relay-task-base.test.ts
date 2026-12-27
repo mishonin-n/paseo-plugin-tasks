@@ -37,6 +37,7 @@ describe("relay task base integration", () => {
   let sources: { kind: string; baseBranch?: string }[];
   let starts: { prompt: string; workspaceId: string }[];
   let number: number;
+  let beforeWorktree: () => void;
   const workspaces = new Map<string, { dir: string; kind: string }>();
 
   beforeEach(async () => {
@@ -53,7 +54,7 @@ describe("relay task base integration", () => {
     projectId = domain.createProject({ name: "Test", prefix: "TST", color: "blue", linkedBbProjectId: "prj_test" }).project.id;
     domain.createPreset({ name: "Dev", providerId: "codex", modelId: "gpt-6", reasoningLevel: "high", permissionMode: "auto", environmentKind: "new-worktree", baseBranch: "master" });
     domain.createPreset({ name: "Review", providerId: "claude", modelId: "test", reasoningLevel: "high", permissionMode: "auto", environmentKind: "project-default" });
-    sources = []; starts = []; number = 0; workspaces.clear();
+    sources = []; starts = []; number = 0; beforeWorktree = () => {}; workspaces.clear();
     const handle = (id: string) => ({
       id,
       refresh: async () => { const w = workspaces.get(id)!; return { workspaceDirectory: w.dir, projectRootPath: root, workspaceKind: w.kind, status: "active" }; },
@@ -68,6 +69,7 @@ describe("relay task base integration", () => {
         const source = options.source; sources.push(source);
         const id = `ws-${++number}`;
         const dir = source.kind === "worktree" ? join(temp, id) : source.path!;
+        if (source.kind === "worktree") beforeWorktree();
         if (source.kind === "worktree") git(root, "worktree", "add", "-b", source.worktreeSlug!, dir, source.baseBranch ?? "HEAD");
         workspaces.set(id, { dir, kind: source.kind }); return handle(id);
       } },
@@ -100,7 +102,7 @@ describe("relay task base integration", () => {
     await act([{ kind: "launchReviewer", taskId: t.id, presetName: "Review", attempt: 1, round: 1, executorWorkspaceId: workspaceId, reportCommentId: report.id }], ctx);
     const review = starts.at(-1)!;
     expect(review.prompt).toContain("Базовая ветка задачи: integration/android");
-    expect(review.prompt).toContain("git diff refs/heads/integration/android...HEAD");
+    expect(review.prompt).toContain(`git diff ${baseHead}...HEAD`);
     expect(starts[0]!.prompt).toContain("эстафета взяла её как refs/heads/integration/android");
     const copy = workspaces.get(review.workspaceId)!.dir;
     expect(git(copy, "diff", "--name-only", "refs/heads/integration/android...HEAD")).toBe("feature");
@@ -133,7 +135,7 @@ describe("relay task base integration", () => {
     // Run exactly the commands the reviewer is told to run, in its copy.
     const diffRef = review.prompt.match(/git diff (\S+)\.\.\.HEAD/)?.[1];
     const logRef = review.prompt.match(/git log (\S+)\.\.HEAD/)?.[1];
-    expect(diffRef).toBe("refs/remotes/origin/integration/android"); expect(logRef).toBe(diffRef);
+    expect(diffRef).toBe(upstream); expect(logRef).toBe(diffRef);
     expect(review.prompt).not.toContain("refs/heads/integration/android");
     const copy = workspaces.get(review.workspaceId)!.dir;
     expect(git(copy, "rev-parse", "HEAD")).toBe(taskHead);
@@ -142,8 +144,79 @@ describe("relay task base integration", () => {
     // The old rule (local head first) is what put the base's migration into the diff.
     expect(git(copy, "diff", "--name-only", "refs/heads/integration/android...HEAD")).toBe("feature\nupstream");
   });
-  it("tells the reviewer when the task base is gone by review time", async () => {
+  // Commits `file` on top of `from` and returns the new commit, leaving master checked out.
+  function commitOn(from: string, file: string): string {
+    git(root, "checkout", "--detach", from);
+    writeFileSync(join(root, file), "x\n"); git(root, "add", "."); git(root, "commit", "-m", file);
+    const sha = git(root, "rev-parse", "HEAD"); git(root, "checkout", "master");
+    return sha;
+  }
+  const commitIn = (dir: string, file: string) => { writeFileSync(join(dir, file), "x\n"); git(dir, "add", "."); git(dir, "commit", "-m", file); };
+  async function review(taskId: string, workspaceId: string) {
+    const head = git(workspaces.get(workspaceId)!.dir, "rev-parse", "HEAD");
+    const report = store.tasks.createComment({ taskId, kind: "agent", authorName: "dev", presetName: "Dev", threadId: null, body: `Репозиторий ${root}, коммит ${head}` });
+    await act([{ kind: "launchReviewer", taskId, presetName: "Review", attempt: 1, round: 1, executorWorkspaceId: workspaceId, reportCommentId: report.id }], ctx);
+    const { prompt, workspaceId: at } = starts.at(-1)!;
+    const copy = workspaces.get(at)!.dir;
+    const from = prompt.match(/git diff (\S+)\.\.\.HEAD/)![1]!;
+    expect(prompt).toContain(`git log ${from}..HEAD`);
+    return { prompt, from, files: git(copy, "diff", "--name-only", `${from}...HEAD`), log: git(copy, "log", "--format=%s", `${from}..HEAD`) };
+  }
+  const local = "refs/heads/integration/android"; const origin = "refs/remotes/origin/integration/android";
+  // PLG-89 review round 3: started from origin/B, then the local base moved A→C without B.
+  it("reviews from the recorded start when the local base diverges during the work", async () => {
+    const upstream = commitOn(baseHead, "upstream"); git(root, "update-ref", origin, upstream);
     const t = task("База: integration/android"); await launch(t.id);
+    const { workspaceId } = starts[0]!; const dir = workspaces.get(workspaceId)!.dir;
+    expect(state.listRunsForTask(t.id)[0]).toMatchObject({ baseBranch: "integration/android", baseCommit: upstream });
+    commitIn(dir, "feature");
+    git(root, "update-ref", local, commitOn(baseHead, "local-only"));
+    expect(await resolveTaskBase(root, "integration/android")).toBe(local); // the ref picked now is another one
+    expect(await review(t.id, workspaceId)).toMatchObject({ from: upstream, files: "feature", log: "feature" });
+    // A rework in the same worktree keeps the start (the reviewer's copy is removed after its verdict).
+    workspaces.delete(starts.at(-1)!.workspaceId);
+    await launch(t.id); expect(starts.at(-1)!.workspaceId).toBe(workspaceId);
+    commitIn(dir, "rework");
+    expect(state.listRunsForTask(t.id).filter((r) => r.role === "executor").map((r) => r.baseCommit)).toEqual([upstream, upstream]);
+    expect(await review(t.id, workspaceId)).toMatchObject({ from: upstream, files: "feature\nrework" });
+  });
+  it("records where the worktree really started when Paseo fetches a newer origin base", async () => {
+    git(root, "update-ref", origin, commitOn(baseHead, "upstream"));
+    const newer = commitOn(origin, "fetched"); beforeWorktree = () => git(root, "update-ref", origin, newer);
+    const t = task("База: integration/android"); await launch(t.id);
+    expect(state.listRunsForTask(t.id)[0]!.baseCommit).toBe(newer);
+  });
+  it("moves the point forward when the executor merged a newer base", async () => {
+    const t = task("База: integration/android"); await launch(t.id);
+    const { workspaceId } = starts[0]!; const dir = workspaces.get(workspaceId)!.dir;
+    commitIn(dir, "feature");
+    const newer = commitOn(baseHead, "newer-base"); git(root, "update-ref", local, newer);
+    git(dir, "merge", "--no-edit", newer);
+    const result = await review(t.id, workspaceId);
+    expect(result).toMatchObject({ from: newer, files: "feature" });
+    expect(result.prompt).toContain(`ветка исполнителя начата от ${baseHead}`);
+  });
+  it("still shows the work after it was merged into the base", async () => {
+    const t = task("База: integration/android"); await launch(t.id);
+    const { workspaceId } = starts[0]!; const dir = workspaces.get(workspaceId)!.dir;
+    commitIn(dir, "feature"); git(root, "update-ref", local, git(dir, "rev-parse", "HEAD"));
+    expect(await review(t.id, workspaceId)).toMatchObject({ from: baseHead, files: "feature" });
+  });
+  it("uses the recorded start when the base branch is gone by review time", async () => {
+    const t = task("База: integration/android"); await launch(t.id);
+    const { workspaceId } = starts[0]!; commitIn(workspaces.get(workspaceId)!.dir, "feature");
+    git(root, "branch", "-D", "integration/android");
+    expect(await review(t.id, workspaceId)).toMatchObject({ from: baseHead, files: "feature" });
+  });
+  it("falls back to the current ref for a run without a recorded start", async () => {
+    const t = task("База: integration/android"); await launch(t.id);
+    store.db.exec("UPDATE relay_runs SET base_branch = NULL, base_commit = NULL");
+    const { workspaceId } = starts[0]!; commitIn(workspaces.get(workspaceId)!.dir, "feature");
+    expect(await review(t.id, workspaceId)).toMatchObject({ from: local, files: "feature" });
+  });
+  it("tells the reviewer when neither a recorded start nor the task base is there", async () => {
+    const t = task("База: integration/android"); await launch(t.id);
+    store.db.exec("UPDATE relay_runs SET base_branch = NULL, base_commit = NULL");
     const workspaceId = starts[0]!.workspaceId;
     git(root, "branch", "-D", "integration/android");
     await act([{ kind: "launchReviewer", taskId: t.id, presetName: "Review", attempt: 1, round: 1, executorWorkspaceId: workspaceId, reportCommentId: null }], ctx);

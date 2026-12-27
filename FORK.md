@@ -109,19 +109,21 @@ why, the task goes On Hold so it does not block the queue; fix the declaration/p
 it to Todo. No provider retry is consumed. `act.ts` passes the explicit worktree source through
 `forkTaskWorkspace`'s existing merge point, leaving `server/domain.ts` untouched. Existing task
 workspaces are retained for retries and reworks. Executor and reviewer prompts name the base.
-For a declared base the reviewer gets the exact ref, resolved by the same `resolveTaskBase` rule
-(`reviewBase`), and is told to run `git diff <ref>...HEAD` / `git log <ref>..HEAD` with it — so a
-local base lagging origin cannot put the base's own commits into the task's diff (review round 2).
-Refs only move forward, so a ref resolved at review time is the executor's start point or a
-descendant of it, and the three-dot diff starts where the task branch did. A base gone or a
-malformed line by review time is named in the reviewer's prompt instead of a diff command.
+At launch the relay records the commit the task worktree was created at (`worktreeStart`: the oldest
+entry of its HEAD reflog; own columns `relay_runs.base_branch`/`base_commit`). It is read from the
+worktree because Paseo fetches an origin base while creating it. The reviewer is told to run
+`git diff <commit>...HEAD` / `git log <commit>..HEAD` with that commit, so base refs that lag or move
+while the task is in work do not matter (review rounds 2 and 3). The point moves forward only when
+the reviewed work contains a newer point of the base (merged or rebased onto it). A run without a
+record falls back to the ref `resolveTaskBase` picks at review time; then a missing base, and always
+a malformed line, is named in the prompt instead of a diff command.
 Without a declaration the reviewer gets the executor preset's base when that preset is known.
 
 Regression: `test/relay-task-base.test.ts` exercises relay actions, real SQLite task cards and
 `domain.delegate` with an SDK double that creates real git worktrees. It checks integration
 base, remote fetch, defaults, continuation, reviewer copy/diff (including executor → reviewer with
-a local base lagging origin: the reviewer's own commands show only the task's change), a base gone
-by review time, invalid bases and the error feed.
+a local base lagging origin or diverging during the work: the reviewer's own commands show only the
+task's change), a base gone by review time, invalid bases and the error feed.
 
 ## Epics and subtasks on the board (PLG-25, branch `feat/epic-board`)
 
