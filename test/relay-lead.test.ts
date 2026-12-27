@@ -186,6 +186,13 @@ describe("epic lead: launches", () => {
     expect(of(actions, "notify")).toHaveLength(0);
   });
 
+  it("several epics without a lead: the higher priority gets the last free seat", () => {
+    const mail = task("PLG-50", { labels: ["epic"], priority: "medium" });
+    const stats = epic({ priority: "high" });
+    const actions = decide(snap({ cfg: withProduct(), tasks: [mail, stats], boardWorkingElsewhere: 2 }));
+    expect(launches(actions)).toEqual([expect.objectContaining({ taskId: "t-PLG-51" })]);
+  });
+
   it("waits on people or other work: question, owner, waiting, rethink — no lead; nor In Review, On Hold, Backlog, Done", () => {
     for (const labels of [["epic", "question"], ["epic", "owner"], ["epic", "waiting"], ["epic", "rethink"]]) {
       expect(launches(decide(snap({ cfg: withProduct(), tasks: [epic({ labels })] })))).toHaveLength(0);
