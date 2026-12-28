@@ -151,6 +151,27 @@ Upstream PR candidate.
   after the sort menu; `<EpicMark>` after the key and `<EpicLine>` after the title on board
   cards, `<EpicLine>` after the title in list rows.
 
+## Proposals (ideas) from the CLI and MCP (PLG-109, branch `feat/idea-commands`)
+
+An agent's `propose` makes a task with `idea = 1`; upstream keeps it off `list`, search and the relay,
+and only the composer pill accepts or dismisses it. The fork gives agents (the product of a project)
+the same actions: `paseo-tasks list --ideas` (with `--project`, `--search`, `--status`, `--limit`),
+`paseo-tasks update KEY --accept [--status S] [--priority P]` (the card becomes a task in its own
+status; on a task that is not a proposal — error `not_an_idea`, nothing changes) and
+`paseo-tasks update KEY --dismiss --reason "…"` (Canceled, comment «Proposal dismissed: …»). Accept and
+dismiss go through upstream `updateTask` with `idea: false`, so the system comments «Idea accepted /
+dismissed by …» are upstream's. MCP: `tasks_list.ideas`, `tasks_update.accept|dismiss|reason`.
+Code: `server/fork/ideas.ts`, tests `test/fork-ideas.test.ts`. Upstream PR candidate.
+
+**Merge points in upstream files**, each marked `// fork: ideas (FORK.md)`:
+
+- `server/cli-runner.ts`: the import of `./fork/ideas`; `IDEAS_BOOLEAN_FLAGS` added to `booleanFlagNames`
+  in `parseArgv`; one dispatch line `if (isIdeasCommand(...)) return await runIdeasCli(...)` right after
+  the relay line. `${IDEAS_HELP}` closes the command list of `HELP_TEXT` (inside the template, no marker).
+- `server/bridge.ts`: the import; `...IDEAS_MCP_LIST_PROPERTIES` in the `tasks_list` schema,
+  `...IDEAS_MCP_UPDATE_PROPERTIES` in the `tasks_update` schema; `argv.push(...ideasMcpArgs(name, args))`
+  before the `switch` in `executeMcpToolCall`.
+
 ## Schema rule
 
 Never add fork columns to `MIGRATIONS` in `server/schema.ts`: its versions are positions in

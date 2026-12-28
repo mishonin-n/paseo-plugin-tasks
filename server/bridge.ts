@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { join } from "node:path";
 import { runTasksCli } from "./cli-runner";
 import type { TasksApiStore, TasksDomain } from "./domain";
+import { IDEAS_MCP_LIST_PROPERTIES, IDEAS_MCP_UPDATE_PROPERTIES, ideasMcpArgs } from "./fork/ideas"; // fork: ideas (FORK.md)
 
 export interface TasksBridgeHandle {
   readonly url: string;
@@ -69,6 +70,7 @@ const MCP_TOOLS = [
           type: "number",
           description: "Maximum tasks to return (1-500, default 100)",
         },
+        ...IDEAS_MCP_LIST_PROPERTIES, // fork: ideas (FORK.md)
       },
       additionalProperties: false,
     },
@@ -183,6 +185,7 @@ const MCP_TOOLS = [
           description:
             "One of the task project's stages (see tasks_projects); \"none\" or null clears",
         },
+        ...IDEAS_MCP_UPDATE_PROPERTIES, // fork: ideas (FORK.md)
       },
       required: ["key"],
       additionalProperties: false,
@@ -345,6 +348,7 @@ async function executeMcpToolCall(
     (typeof args.threadId === "string" && args.threadId.trim()) ||
     defaultThreadId;
 
+  argv.push(...ideasMcpArgs(name, args)); // fork: ideas (FORK.md)
   switch (name) {
     case "tasks_projects":
       argv.push("project", "list", "--json");
