@@ -562,7 +562,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       const run = state.insertRun({ chainId: chain.id, role: "product", taskId: first.id, presetName: preset.name, provider: preset.providerId, attempt: action.attempt, reason: productRunReason(action.prefix, questions.map((t) => t.id)) });
       // The same open question decide.ts gave the product (PLG-103): a «Вопрос:» line or the label alone.
       const asked = (t: (typeof questions)[number]) => {
-        const open = openQuestion(config, snapshot.tasks, t, labelName(config, "question"));
+        const open = openQuestion(config, snapshot.tasks, t, labelName(config, "question"), [...snapshot.taskRuns.values()].flat().concat(snapshot.openRuns));
         if (!open) return "(открытый вопрос не найден — прочитай задачу)";
         return open.by === "line" ? open.comment.body : questionText(open);
       };

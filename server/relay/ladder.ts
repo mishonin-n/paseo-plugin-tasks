@@ -186,9 +186,16 @@ export function questionRemoved(task: TaskView, questionLabel: string, seen = fa
 // after the last answer (not a system line, not the owner's, not an answer or «К директору:»);
 // "label" — none either: a stand-in at the time the label was set, if that is after the last answer.
 // Null — the question is answered, or the relay put the label itself (it routes those cases on its own) (the owner's answer wakes the handoff; a role's returns it to Todo).
+// `runs` — the relay's runs on record: once the question was given to a product (a product run on
+// this task started after the last answer and after the label was put), comments written since are
+// the handling of that question, not a new one — else a product's «решения пока нет» would become the
+// question, the product would be launched again and never passed up (PLG-103 review). Comments of
+// the relay's role sessions (product, director, reviewer, handoff) are never the question either.
+// A new question after that is a «Вопрос:» line, or an answer and a new hold.
 export type OpenQuestion = { comment: CommentView; by: "line" | "comment" | "label" };
+export type QuestionRun = { role: string; reason: string | null; taskId: string; agentId: string | null; startedAt: string };
 
-export function openQuestion(config: RelayConfig, tasks: readonly TaskView[], task: TaskView, questionLabel: string): OpenQuestion | null {
+export function openQuestion(config: RelayConfig, tasks: readonly TaskView[], task: TaskView, questionLabel: string, runs: readonly QuestionRun[] = []): OpenQuestion | null {
   const answers = upperAnswers(config, tasks, task, "", "answer");
   const lastAnswer = answers.at(-1)?.comment.createdAt ?? "";
   const line = task.comments.filter(isQuestionComment).at(-1);
@@ -196,8 +203,23 @@ export function openQuestion(config: RelayConfig, tasks: readonly TaskView[], ta
   // The relay put the label itself and routed the case (the third return → the director): not a question for the product.
   if (questionLabelAuthor(task, questionLabel) === RELAY_AUTHOR_NAME) return null;
   const answerIds = new Set(answers.map((a) => a.comment.id));
+  const asked = [lastAnswer, questionLabelAddedAt(task, questionLabel) ?? ""].sort().at(-1)!;
+  const givenAt = runs
+    .filter((r) => r.role === "product" && r.startedAt > asked && (productRunOf(r)?.taskIds.includes(task.id) ?? false))
+    .map((r) => r.startedAt)
+    .sort()[0];
+  const roleThreads = new Set(runs.filter((r) => r.role !== "executor" && r.agentId).map((r) => r.agentId!));
   const own = task.comments
-    .filter((c) => c.kind !== "system" && c.createdAt > lastAnswer && !answerIds.has(c.id) && !isOwnerComment(c) && toDirector(c.body) === null)
+    .filter(
+      (c) =>
+        c.kind !== "system" &&
+        c.createdAt > lastAnswer &&
+        (givenAt === undefined || c.createdAt < givenAt) &&
+        !(c.threadId && roleThreads.has(c.threadId)) &&
+        !answerIds.has(c.id) &&
+        !isOwnerComment(c) &&
+        toDirector(c.body) === null,
+    )
     .at(-1);
   if (own) return { comment: own, by: "comment" };
   const since = questionSince(task, questionLabel);
@@ -215,16 +237,24 @@ export function openQuestion(config: RelayConfig, tasks: readonly TaskView[], ta
   };
 }
 
-// Who put the question label on last (the change that added it), or null if the comments do not say.
-function questionLabelAuthor(task: TaskView, questionLabel: string): string | null {
-  let author: string | null = null;
+// The change that put the question label on last, or null if the comments do not say.
+function questionLabelAdded(task: TaskView, questionLabel: string): { author: string; at: string } | null {
+  let added: { author: string; at: string } | null = null;
   let had = false;
   for (const change of labelChanges(task)) {
     const has = change.labels.includes(questionLabel);
-    if (has && !had) author = change.author;
+    if (has && !had) added = { author: change.author, at: change.at };
     had = has;
   }
-  return author;
+  return added;
+}
+
+function questionLabelAuthor(task: TaskView, questionLabel: string): string | null {
+  return questionLabelAdded(task, questionLabel)?.author ?? null;
+}
+
+function questionLabelAddedAt(task: TaskView, questionLabel: string): string | null {
+  return questionLabelAdded(task, questionLabel)?.at ?? null;
 }
 
 export const QUESTION_LABEL_ONLY = "метка question без комментария «Вопрос:» — прочитай задачу и реши, что с ней делать";
