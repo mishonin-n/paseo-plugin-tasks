@@ -7,7 +7,7 @@ import { agentLabel, continuationOf, continuationsOf, isAtWork, keptForContinuat
 import { orphanOf, sessionsText } from "./orphan";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "./model";
 import { isOwnerComment, isQuestionComment, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, leadQuestion, PLAN_OWNER_ZONE_LINE, leadRunOf, ownerAnswers, planDecision, openQuestion, productRunOf, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type UrgentStage } from "./ladder";
-import { isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
+import { HANDOFF_PLAN_REASON, isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
 import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
 
 export { nextReviewPreset, pickReviewPreset } from "./choose";
@@ -1265,7 +1265,9 @@ export function decide(s: ChainSnapshot): Action[] {
 
   // ── Handoff ──────────────────────────────────────────────────────────
   const hours = inWorkHours(now, chain.workHours);
-  const planChanged = chain.planFile !== null && s.planMtime !== null && s.planMtime !== s.state.planMtimeSeen;
+  // A retry of a handoff woken by the plan still carries it (PLG-70): the first launch moved planMtimeSeen.
+  const planChanged =
+    (chain.planFile !== null && s.planMtime !== null && s.planMtime !== s.state.planMtimeSeen) || handoffRetryOf?.reason === HANDOFF_PLAN_REASON;
   // Refill only when the handoff can see something new since it last refilled what it could (PLG-66):
   // its own choice leaving Todo, or any task leaving Backlog and Todo, is not new.
   const seen = readBaseline(refillSeen);

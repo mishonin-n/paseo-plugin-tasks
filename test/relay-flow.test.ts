@@ -295,6 +295,26 @@ describe("relay flow", () => {
     expect(relay!.state.listEvents({ project: "DST" })).toHaveLength(0);
   });
 
+  it("PLG-70: a changed plan wakes the handoff, its prompt says so and its retry too", async () => {
+    board();
+    const plan = join(tempDir, "goals.md");
+    await writeFile(plan, "# Цели\n");
+    await writeConfig({ planFile: plan });
+    start();
+
+    await relay!.reconcileNow();
+    const first = fake.created.find((c) => c.prompt.includes("Ты передающий"))!;
+    expect(first.prompt).toContain(`Причина запуска:\n- Общий план изменился с прошлого запуска — прочитай его (${plan}) и паспорта проектов заново`);
+    expect(first.prompt).not.toContain("Повтор:");
+
+    await turnEnds(first.agentId, null, "failed");
+    await relay!.reconcileNow(); // closes the failed handoff and starts its retry
+    const retry = fake.created.filter((c) => c.prompt.includes("Ты передающий")).at(-1)!;
+    expect(retry.agentId).not.toBe(first.agentId);
+    expect(retry.prompt).toContain("Общий план изменился с прошлого запуска — прочитай его");
+    expect(retry.prompt).toContain("Повтор: прошлый запуск передающего не удался");
+  });
+
   it("60, 61, 63: Todo below todoMin → the handoff refills from Backlog; picks go to the feed, no second wake-up", async () => {
     const { home, make } = board();
     const pick = make("Important");
