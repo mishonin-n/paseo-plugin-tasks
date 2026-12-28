@@ -959,7 +959,7 @@ describe("relay flow", () => {
     await relay!.reconcileNow();
     expect(relay!.state.listRunsForTask(work.id).find((r) => r.agentId === old.agentId)).toMatchObject({ outcome: "waiting", detail: "ждёт срока" });
     // The board's mark reads the time.
-    const marks = (await server.call("tasks.relay_waits")) as { waits: { taskId: string; until: string }[]; timeZone: string };
+    const marks = (await server.call("tasks.relay_waits")) as { waits: { taskId: string; until: string; timeZone: string }[] };
     expect(marks.waits).toEqual([expect.objectContaining({ taskId: work.id, reason: "сутки наблюдения в ленте" })]);
 
     // Before the time: nobody is started on it, however many passes.

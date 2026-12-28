@@ -10,11 +10,11 @@ import { relayWaitsRpc } from "../shared/relay-contract";
 import { formatWaitTime } from "../shared/wait-time";
 
 export interface WaitMarks {
-  timeZone: string;
-  byTask: ReadonlyMap<string, { until: string; reason: string | null }>;
+  // Each time in the zone of its task's relay chain (two chains may have two zones).
+  byTask: ReadonlyMap<string, { until: string; reason: string | null; timeZone: string }>;
 }
 
-const EMPTY: WaitMarks = { timeZone: "UTC", byTask: new Map() };
+const EMPTY: WaitMarks = { byTask: new Map() };
 
 export function useWaitMarks(): WaitMarks {
   const getWaits = useRpc(relayWaitsRpc);
@@ -22,7 +22,7 @@ export function useWaitMarks(): WaitMarks {
     queryKey: ["tasks", "relayWaits"],
     queryFn: async () => {
       const result = await getWaits({});
-      return { timeZone: result.timeZone, byTask: new Map(result.waits.map((w) => [w.taskId, { until: w.until, reason: w.reason }])) } satisfies WaitMarks;
+      return { byTask: new Map(result.waits.map((w) => [w.taskId, { until: w.until, reason: w.reason, timeZone: w.timeZone }])) } satisfies WaitMarks;
     },
     refetchInterval: 30_000,
   });
@@ -32,7 +32,7 @@ export function useWaitMarks(): WaitMarks {
 export function WaitLine({ task, waits, theme }: { task: { id: string; status: string }; waits: WaitMarks; theme: PluginTheme }) {
   const wait = waits.byTask.get(task.id);
   if (!wait || task.status === "done" || task.status === "canceled") return null;
-  const text = `Ждёт до ${formatWaitTime(wait.until, waits.timeZone)}`;
+  const text = `Ждёт до ${formatWaitTime(wait.until, wait.timeZone)}`;
   return (
     <View accessibilityLabel={wait.reason ? `${text}: ${wait.reason}` : text} style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
       <Icon name="Hourglass" size={11} color={theme.colors.foregroundMuted} />
