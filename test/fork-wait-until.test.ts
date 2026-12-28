@@ -1,13 +1,13 @@
 // Fork: a task waits until a time (PLG-35) — reading the time, `update --wait-until` / `--no-wait`,
 // MCP tasks_update waitUntil. The relay's side is in relay-decide.test.ts and relay-flow.test.ts.
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { startTasksBridge } from "../server/bridge";
 import { runTasksCli } from "../server/cli-runner";
 import { createApiStore, createDomainHandlers, type TasksApiStore, type TasksDomain } from "../server/domain";
-import { formatWaitTime, parseWaitUntil, waitMcpArgs, waitTimeZone } from "../server/fork/wait-until";
+import { boardWaits, formatWaitTime, parseWaitUntil, waitMcpArgs, waitTimeZone } from "../server/fork/wait-until";
 import { createRelayState } from "../server/relay/state";
 import { openTasksDatabase } from "../server/sqlite";
 
@@ -39,6 +39,26 @@ describe("reading a wait time (PLG-35)", () => {
     for (const value of ["завтра", "2027-02-31", "31.02.2027", "2027-13-01 09:00", "2027-01-10 25:00", "", "10h30m", "2027-01-10T09:00:00"]) {
       expect(parseWaitUntil(value, NOW, "UTC"), value).toBeNull();
     }
+  });
+
+  it("ISO dates that do not exist are not read, with Z or an offset (review round 1: 31.02 became 03.03)", () => {
+    for (const value of [
+      "2027-02-31T09:00:00Z", "2027-02-31T09:00:00+03:00", "2027-02-29T09:00Z", "2027-04-31T09:00:00-05:00",
+      "2027-13-01T09:00Z", "2027-01-10T24:00:00Z", "2027-01-10T09:60Z", "2027-01-10T09:00:60Z", "2027-01-10T09:00+24:00", "2027-01-10T09:00+05:60",
+    ]) {
+      expect(parseWaitUntil(value, NOW, "UTC"), value).toBeNull();
+    }
+    expect(parseWaitUntil("2028-02-29T09:00Z", NOW, "UTC")).toBe(Date.parse("2028-02-29T09:00:00.000Z"));
+    expect(parseWaitUntil("2027-01-10T09:00:00.5Z", NOW, "UTC")).toBe(Date.parse("2027-01-10T09:00:00.500Z"));
+    expect(parseWaitUntil("2027-01-10T09:00-0330", NOW, "UTC")).toBe(Date.parse("2027-01-10T12:30:00.000Z"));
+  });
+
+  it("a local time the zone skips when clocks go forward is not read; the hour after it is", () => {
+    // Europe/Berlin, 28.03.2027: 02:00 → 03:00.
+    expect(parseWaitUntil("2027-03-28 02:30", NOW, "Europe/Berlin")).toBeNull();
+    expect(parseWaitUntil("28.03.2027 02:00", NOW, "Europe/Berlin")).toBeNull();
+    expect(parseWaitUntil("2027-03-28 03:30", NOW, "Europe/Berlin")).toBe(Date.parse("2027-03-28T01:30:00.000Z"));
+    expect(parseWaitUntil("2027-03-28 01:59", NOW, "Europe/Berlin")).toBe(Date.parse("2027-03-28T00:59:00.000Z"));
   });
 
   it("MCP arguments become the CLI's flags", () => {
@@ -130,6 +150,48 @@ describe("update --wait-until / --no-wait (PLG-35)", () => {
     expect(store.tasks.getTask(task.id)?.status).toBe("todo");
   });
 
+  it("refuses a date that does not exist (ISO with Z and with an offset) — status, labels and time stay (review round 1)", async () => {
+    const pro = project();
+    const task = make(pro.id);
+    for (const value of ["2099-02-31T09:00:00Z", "2099-02-31T09:00:00+03:00"]) {
+      const result = await cli("update", task.key, "--wait-until", value, "--json");
+      expect(result.exitCode, value).not.toBe(0);
+      expect(result.stderr, value).toContain("cannot read");
+    }
+    expect(store.tasks.getTask(task.id)?.status).toBe("backlog");
+    expect(labelsOf(task.id)).toEqual([]);
+    expect(waits()).toEqual([]);
+    expect(comments(task.id)).toEqual([]);
+  });
+
+  it("reads a local time in the zone of the chain that serves the task's project; the board shows each in its own (review round 1)", async () => {
+    const chain = (id: string, prefix: string, timezone: string) => ({
+      id, mode: "live", projects: [prefix], homeTask: `${prefix}-1`, handoff: { preset: "Handoff" },
+      executors: { [prefix]: { preset: "Dev" } }, workHours: { from: "00:00", to: "23:59", timezone },
+    });
+    await writeFile(join(tempDir, "relay.json"), JSON.stringify({ version: 1, chains: [chain("first", "AAA", "UTC"), chain("second", "BBB", "Asia/Almaty")] }));
+    const aaa = domain.createProject({ name: "AAA", prefix: "AAA", color: "blue", linkedBbProjectId: "prj_a" }).project;
+    const bbb = domain.createProject({ name: "BBB", prefix: "BBB", color: "blue", linkedBbProjectId: "prj_b" }).project;
+    const a = make(aaa.id);
+    const b = make(bbb.id);
+    const ra = JSON.parse((await cli("update", a.key, "--wait-until", "2099-01-10 09:00", "--json")).stdout);
+    const rb = JSON.parse((await cli("update", b.key, "--wait-until", "2099-01-10 09:00", "--json")).stdout);
+    expect(ra.wait).toMatchObject({ timeZone: "UTC", until: "2099-01-10T09:00:00.000Z", local: "10.01.2099 09:00" });
+    expect(rb.wait).toMatchObject({ timeZone: "Asia/Almaty", until: "2099-01-10T04:00:00.000Z", local: "10.01.2099 09:00" });
+    expect(comments(b.id).at(-1)).toContain("Ждёт до 10.01.2099 09:00");
+    const board = boardWaits(store, waits());
+    expect(board).toEqual(expect.arrayContaining([
+      { taskId: a.id, until: "2099-01-10T09:00:00.000Z", reason: null, timeZone: "UTC" },
+      { taskId: b.id, until: "2099-01-10T04:00:00.000Z", reason: null, timeZone: "Asia/Almaty" },
+    ]));
+    for (const w of board) expect(formatWaitTime(w.until, w.timeZone)).toBe("10.01.2099 09:00");
+    // A project no chain serves: the machine's zone; a chain naming the project wins over "*".
+    expect(waitTimeZone(tempDir, "ZZZ")).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone);
+    await writeFile(join(tempDir, "relay.json"), JSON.stringify({ version: 1, chains: [{ ...chain("all", "AAA", "Europe/Berlin"), projects: ["*"], executors: { "*": { preset: "Dev" } } }, chain("second", "BBB", "Asia/Almaty")] }));
+    expect(waitTimeZone(tempDir, "BBB")).toBe("Asia/Almaty");
+    expect(waitTimeZone(tempDir, "ZZZ")).toBe("Europe/Berlin");
+  });
+
   it("--no-wait takes the wait and the label off, the status stays", async () => {
     const pro = project();
     const task = make(pro.id);
@@ -162,6 +224,14 @@ describe("update --wait-until / --no-wait (PLG-35)", () => {
       expect(JSON.parse(set.text).wait).toMatchObject({ reason: "прогрев", local: "10.01.2099 09:00" });
       expect(waits()).toEqual([expect.objectContaining({ taskId: task.id, setBy: "agent (codex-1)" })]);
       expect(store.tasks.getTask(task.id)?.status).toBe("todo");
+
+      // A date that does not exist is refused through MCP too, and nothing moves (review round 1).
+      const before = waits();
+      const bad = await call("tasks_update", { key: task.key, waitUntil: "2099-02-31T09:00:00+03:00" });
+      expect(bad.isError).toBe(true);
+      expect(bad.text).toContain("cannot read");
+      expect(waits()).toEqual(before);
+      expect(labelsOf(task.id)).toEqual(["waiting"]);
 
       const off = await call("tasks_update", { key: task.key, waitUntil: "" });
       expect(off.isError).toBe(false);

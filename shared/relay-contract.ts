@@ -79,8 +79,8 @@ export const relayWaitsRpc = defineRpc({
   name: "tasks.relay_waits",
   input: z.object({}).strict(),
   output: z.object({
-    waits: z.array(z.object({ taskId: z.string(), until: z.string(), reason: z.string().nullable() })),
-    // The zone the times are written in (the relay's work hours, else the server's).
-    timeZone: z.string(),
+    // timeZone: the zone the time was given in — the work hours of the relay chain of the task's
+    // project, else the server's; two chains may have two zones.
+    waits: z.array(z.object({ taskId: z.string(), until: z.string(), reason: z.string().nullable(), timeZone: z.string() })),
   }),
 });

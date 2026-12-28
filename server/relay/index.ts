@@ -11,7 +11,7 @@ import { resolveBoard } from "./board";
 import { continuationsOf, keptForContinuation } from "./continuation";
 import { registerActiveRelay, relayStatus, setRelayPaused, type PassSummary } from "./control";
 import { relayEventsRpc, relaySetPausedRpc, relayStatusRpc, relayWaitsRpc } from "../../shared/relay-contract";
-import { waitTimeZone } from "../fork/wait-until";
+import { boardWaits } from "../fork/wait-until";
 import { relayEventsPage } from "./feed";
 import { decide } from "./decide";
 import { guardCommentDelivery } from "./comment-route";
@@ -309,7 +309,7 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
   // Event feed behind the relay badge (PLG-83): the rows of `paseo-tasks relay events`.
   server.handle?.(relayEventsRpc, (input) => relayEventsPage(deps.store, input, now(), state));
   // Waits until a time for the board's mark (PLG-35).
-  server.handle?.(relayWaitsRpc, () => ({ waits: state.listWaits().map((w) => ({ taskId: w.taskId, until: w.until, reason: w.reason })), timeZone: waitTimeZone(deps.store.dataDir) }));
+  server.handle?.(relayWaitsRpc, () => ({ waits: boardWaits(deps.store, state.listWaits()) }));
   registerActiveRelay({ state, summaries, schedule: (delay) => schedule(delay) });
   const interval = setInterval(() => schedule(0), deps.intervalMs ?? 15 * 60_000);
   schedule(5_000);
