@@ -827,9 +827,9 @@ describe("relay: fewer handoff launches (PLG-30)", () => {
       expect(of(withReport, "launchHandoff")).toHaveLength(1);
       expect(of(withReport, "journal").some((j) => j.text.startsWith("Передающий не нужен"))).toBe(false);
       expect(of(withReport, "chainState").some((a) => a.patch.asleepSince)).toBe(false);
-      // Refill alone, refillEveryMinutes after the last handoff: the stuck choice does not hold it back.
+      // Refill alone: the stuck choice does not hold it back, and it is not ready work for todoMin (PLG-135).
       const refill = decide(snap({ ...base, taskRuns: new Map([["t-PLG-1", [lastHandoff(31 * MIN)]]]) }));
-      expect(of(refill, "launchHandoff")[0]).toMatchObject({ refill: { todo: 1, min: 3 } });
+      expect(of(refill, "launchHandoff")[0]).toMatchObject({ refill: { todo: 0, min: 3, held: ["PLG-5"] } });
       // The handoff can not name it first again today.
       const h = run({ role: "handoff", taskId: "t-PLG-1", lastTurn: "completed", lastMessage: "Первой: PLG-5 — срочно" });
       const answer = decide(snap({ ...base, openRuns: [h], live: new Map([[h.agentId!, agent(h.agentId!, "idle")]]) }));
@@ -1652,5 +1652,86 @@ describe("relay: a weekly limit is a provider's limit, not the task's failure (P
     expect(of(actions, "journal").some((j) => j.onceKey?.startsWith("review-twice:"))).toBe(false);
     // Codex is out for its limit: the check goes to Claude.
     expect(of(actions, "launchReviewer")).toEqual([expect.objectContaining({ taskId: t.id, presetName: "Review Claude" })]);
+  });
+});
+
+describe("relay: todoMin does not count Todo tasks the queue will not start today (PLG-135, the night of 29.12)", () => {
+  // 29.12: DST-47, FVP-14, SRC-20, PRO-42 in Todo, each with runsPerTaskPerDay used up; 4 ≥ todoMin 3
+  // kept the handoff away from DST-56 in Backlog all night.
+  const state = (patch: Partial<ChainSnapshot["state"]> = {}): ChainSnapshot["state"] => ({
+    chainId: "factory", asleepSince: null, firstTaskId: null, planMtimeSeen: null, lastJournal: null, refillSeen: null,
+    ownerSeen: "2026-01-01T00:00:00.000Z", paused: null, pausedAt: null, pausedBy: null, ...patch,
+  });
+  const todo = () => [task("PLG-5"), task("PLG-6"), task("PLG-7")];
+  const backlog = () => task("PLG-56", { status: "backlog", priority: "high" });
+  // Three finished executor runs today on each task: runsPerTaskPerDay (3) used up.
+  const usedUp = (tasks: TaskView[], n = 3) =>
+    tasks.flatMap((t) => Array.from({ length: n }, (_, i) => run({ role: "executor", taskId: t.id, startedAt: iso((90 - i * 20) * MIN), endedAt: iso((80 - i * 20) * MIN), outcome: "reported" })));
+  const sleepLines = (actions: Action[]) => of(actions, "journal").filter((j) => j.event === "sleep").map((j) => j.text);
+
+  it("three Todo tasks out of their daily limit and a Backlog task → the handoff is woken to refill, the held tasks named", () => {
+    const tasks = [...todo(), backlog()];
+    const actions = decide(snap({ tasks, runsToday: usedUp(todo()) }));
+    const handoff = of(actions, "launchHandoff");
+    expect(handoff).toHaveLength(1);
+    expect(handoff[0]!.refill).toEqual({ todo: 0, min: 3, held: ["PLG-5", "PLG-6", "PLG-7"] });
+    expect(of(actions, "launchExecutor")).toHaveLength(0);
+    // No «ждут дневного лимита» sleep while the handoff has a Backlog task to sort.
+    expect(sleepLines(actions)).toEqual([]);
+    expect(of(actions, "chainState").some((a) => a.patch.asleepSince)).toBe(false);
+  });
+
+  it("the same tasks with runs left → no refill: the queue starts them", () => {
+    const tasks = [...todo(), backlog()];
+    const actions = decide(snap({ tasks, runsToday: usedUp(todo(), 2) }));
+    expect(of(actions, "launchHandoff")).toHaveLength(0);
+    expect(of(actions, "launchExecutor").length).toBeGreaterThan(0);
+  });
+
+  it("two failed executor runs today hold a task out of todoMin too; one task out of three is enough to refill", () => {
+    const [a, b, c] = todo();
+    const failed = [1, 2].map((i) => run({ role: "executor", taskId: a!.id, startedAt: iso(i * 30 * MIN), endedAt: iso(i * 30 * MIN - MIN), outcome: "failed", detail: "process exited with code 1" }));
+    const actions = decide(snap({ tasks: [a!, b!, c!, backlog()], runsToday: failed }));
+    expect(of(actions, "launchHandoff")[0]?.refill).toEqual({ todo: 2, min: 3, held: ["PLG-5"] });
+  });
+
+  it("the handoff sorted Backlog and left it there → the chain sleeps naming the held tasks; a new Backlog task wakes the handoff again", () => {
+    const tasks = [...todo(), backlog()];
+    const runsToday = usedUp(todo());
+    const h = run({ role: "handoff", taskId: "t-PLG-1", startedAt: iso(MIN), lastTurn: "completed", lastMessage: "Первой: нет — PLG-56 ждёт решения по плану" });
+    const answered = decide(snap({ tasks, runsToday, openRuns: [h], live: new Map([[h.agentId!, agent(h.agentId!, "idle")]]) }));
+    const patch = Object.assign({}, ...of(answered, "chainState").map((x) => x.patch)) as Partial<ChainSnapshot["state"]>;
+    expect(patch.refillSeen).toBeTruthy();
+    const closed = { ...h, endedAt: iso(30 * 1000), outcome: "choice" as const, suggestion: "нет" };
+    const next = decide(snap({ tasks, runsToday: [...runsToday, closed], taskRuns: new Map([["t-PLG-1", [closed]]]), state: state({ refillSeen: patch.refillSeen! }) }));
+    expect(of(next, "launchHandoff")).toHaveLength(0);
+    expect(sleepLines(next)).toEqual(["Сон: работы нет до завтра — PLG-5, PLG-6, PLG-7 ждут дневного лимита."]);
+    const more = decide(snap({ tasks: [...tasks, task("PLG-57", { status: "backlog" })], runsToday: [...runsToday, closed], taskRuns: new Map([["t-PLG-1", [closed]]]), state: state({ refillSeen: patch.refillSeen! }) }));
+    expect(of(more, "launchHandoff")).toHaveLength(1);
+  });
+
+  it("a baseline stored by the old count (Todo «full») does not keep the handoff away", () => {
+    // Before PLG-135 the night's handoff left short: false — 4 tasks counted as ready.
+    const tasks = [...todo(), backlog()];
+    const board = tasks.map((t) => `${t.status === "backlog" ? "B" : "T"}:${t.id}:${[...t.labels].sort().join("+")}`).sort();
+    const old = JSON.stringify({ v: 2, min: 3, short: false, noWork: false, board });
+    expect(of(decide(snap({ tasks, runsToday: usedUp(todo()), state: state({ refillSeen: old }) })), "launchHandoff")).toHaveLength(1);
+  });
+
+  it("launchesPerDay of the chain used up is another case: no handoff, the pause line says why", () => {
+    const tasks = [...todo(), backlog()];
+    const actions = decide(snap({ tasks, runsToday: usedUp(todo()), cfg: config({ limits: { launchesPerDay: 9 } }) }));
+    expect(of(actions, "launchHandoff")).toHaveLength(0);
+    expect(of(actions, "journal").map((j) => j.text)).toContain("Пауза: лимит запусков 9 в сутки исчерпан.");
+  });
+
+  it("the prompt and the launch line name the held tasks", () => {
+    const prompt = handoffInstructions({
+      chain: "factory", skill: "ahq-pm", planFile: null, projects: ["PLG"], limits: "", board: [], reports: [], queue: [], journal: [],
+      refill: { todo: 0, min: 3, held: ["DST-47", "FVP-14"] },
+    });
+    expect(prompt).toContain("Пополнение: в Todo 0 из 3 (todoMin); не считаются DST-47, FVP-14 — сегодня их не запустить");
+    const plain = handoffInstructions({ chain: "factory", skill: "ahq-pm", planFile: null, projects: ["PLG"], limits: "", board: [], reports: [], queue: [], journal: [], refill: { todo: 1, min: 3 } });
+    expect(plain).toContain("Пополнение: в Todo 1 из 3 (todoMin). Перенеси");
   });
 });

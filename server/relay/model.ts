@@ -117,7 +117,7 @@ export type Action =
       planMtime: number | null;
       retryOfRunId?: string;
       // Todo below todoMin: the handoff refills from Backlog (§19b).
-      refill?: { todo: number; min: number } | null;
+      refill?: { todo: number; min: number; held?: string[] } | null;
       // Inbox cards to sort into their projects (chain.inbox).
       inbox?: string[];
       // Owner comments to read (comment ids) and the newest one's time, the next cursor (§10.3).

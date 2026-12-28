@@ -238,7 +238,7 @@ export interface HandoffPromptInput {
   queue: readonly string[];
   journal: readonly string[];
   // Todo below todoMin (§19b): how many are there and how many are wanted.
-  refill?: { todo: number; min: number } | null;
+  refill?: { todo: number; min: number; held?: readonly string[] } | null;
   // Inbox cards (key · title) to sort into their projects.
   inbox?: readonly string[];
   // New owner comments on tasks that wait on the owner and in the home task (§10.3).
@@ -246,6 +246,10 @@ export interface HandoffPromptInput {
   // The last «Первой» that still waits in Todo for a free slot (PLG-30).
   pendingFirst?: string | null;
 }
+
+// Todo tasks the queue will not start today are not counted for todoMin (PLG-135).
+const refillHeldText = (held: readonly string[] | undefined) =>
+  held && held.length > 0 ? `; не считаются ${held.join(", ")} — сегодня их не запустить (дневной лимит задачи или два сбоя), снова в очереди завтра` : "";
 
 export function handoffInstructions(input: HandoffPromptInput): string {
   const section = (title: string, items: readonly string[]) =>
@@ -263,7 +267,7 @@ export function handoffInstructions(input: HandoffPromptInput): string {
       : "Отчётов закончивших исполнителей нет.",
     section("Последние записи журнала", input.journal),
     ...(input.refill
-      ? [`Пополнение: в Todo ${input.refill.todo} из ${input.refill.min} (todoMin). Перенеси из Backlog самые важные по плану и приоритетам, задачи с меткой later не трогай.`]
+      ? [`Пополнение: в Todo ${input.refill.todo} из ${input.refill.min} (todoMin)${refillHeldText(input.refill.held)}. Перенеси из Backlog самые важные по плану и приоритетам, задачи с меткой later не трогай.`]
       : []),
     ...(input.ownerReplies && input.ownerReplies.length > 0
       ? [`Владелец ответил (разбери по навыку, шаг «Ответы владельца»):\n${input.ownerReplies.map((r) => `### ${r.key} (${r.status})\n${r.body}`).join("\n\n")}`]
