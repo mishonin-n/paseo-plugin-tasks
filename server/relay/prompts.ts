@@ -121,6 +121,8 @@ const RESUME_REASONS: Record<string, string> = {
   "owner-rework": "владелец вернул задачу с замечаниями",
   waiting: "дождались блокирующих задач",
   rethink: "блокирующую задачу отменили — пересмотри задачу",
+  // PLG-110: the task stood In Progress with its sessions closed or in error (a provider's limit).
+  orphan: "прошлый исполнитель упал (сессия закрыта или в ошибке — например, по лимиту провайдера) и не вернулся; задача стояла в In Progress без исполнителя",
 };
 
 export function executorInstructions(input: ExecutorPromptInput): string {

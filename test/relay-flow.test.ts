@@ -690,6 +690,72 @@ describe("relay flow", () => {
     expect(fake.created.filter((c) => c.prompt.includes(`Задача ${second.key},`))).toHaveLength(1);
   });
 
+  it("PLG-110: a session started by hand stopped on its provider's limit and nobody came — the next task of the project is given out meanwhile, then the task is carried on in its workspace as a continuation", async () => {
+    const { make } = board();
+    const work = make("Work");
+    let shift = 0;
+    await writeConfig({ concurrency: 2, projectLimits: { PLG: { executors: 1 } } }, { maxAgents: 4 });
+    start({ now: () => Date.now() + shift });
+    // As 27.12 on DST-47: a session outside any run of the relay took the task In Progress.
+    const dev = store.tasks.listPresets().find((p) => p.name === "Dev")!;
+    const manual = await domain.delegate({ taskId: work.id, presetId: dev.id }, fake.paseo as never);
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+    await agentSays(manual.threadId, work.id, "Промежуточно: ветка work-1, WIP-коммит abc123.");
+    // Its turn ends on the provider's limit; ZeroSub has nobody to carry it on.
+    const agent = fake.agents.get(manual.threadId)!;
+    await turnEnds(manual.threadId, null, "failed", "You've hit your weekly limit · resets Dec 28, 8am");
+    Object.assign(agent, { status: "error", lastError: "You've hit your weekly limit · resets Dec 28, 8am", updatedAt: new Date().toISOString() });
+    const next = make("Next");
+
+    await relay!.reconcileNow();
+    // The dead session does not hold the project: Next is given out under the limit of one.
+    expect(fake.created.filter((c) => executorsOn(next.key, c))).toHaveLength(1);
+    // Within the grace the task is left for a continuation that may still come.
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+    expect(relay!.state.listResumes()).toEqual([]);
+
+    shift = 11 * 60_000;
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(work.id)?.status).toBe("todo");
+    const wip = store.tasks.listComments(work.id).find((c) => c.body.startsWith("Промежуточно"))!;
+    expect(relay!.state.listResumes()).toEqual([expect.objectContaining({ taskId: work.id, reason: "orphan", workspaceId: manual.workspaceId, reportCommentId: wip.id })]);
+    // The session in error is archived: the duty's «лимит сброшен» does not wake it beside the next executor.
+    expect(fake.archivedAgents).toContain(manual.threadId);
+    expect(fake.archivedWorkspaces).not.toContain(manual.workspaceId);
+    expect(relayComments(work.id).some((b) => b.startsWith("Эстафета: у задачи нет живого исполнителя с ") && b.includes(`агент ${manual.threadId} (claude) в ошибке — лимит провайдера`))).toBe(true);
+    const line = relay!.state.listEvents({ type: "error" }).find((e) => e.text.includes("без живого исполнителя"))!;
+    expect(line).toMatchObject({ taskId: work.id, taskKey: work.key });
+    // Said once: the next pass does not repeat it.
+    await relay!.reconcileNow();
+    expect(relay!.state.listEvents({ type: "error" }).filter((e) => e.text.includes("без живого исполнителя"))).toHaveLength(1);
+    // Next holds the one place of the project: the continuation waits for it.
+    expect(fake.created.filter((c) => executorsOn(work.key, c))).toHaveLength(0);
+
+    // Next reported and its check accepted it: the place is free, the continuation starts in the task's workspace.
+    const nextExec = fake.created.find((c) => executorsOn(next.key, c))!;
+    await agentSays(nextExec.agentId, next.id, "Сделано.\nПредлагаю следующим: нет");
+    domain.updateTask({ taskId: next.id, status: "in_review", authorName: `agent (${nextExec.agentId})` });
+    await turnEnds(nextExec.agentId);
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    const reviewer = fake.created.find((c) => c.prompt.includes("Ты проверяющий") && c.prompt.includes(`Задача ${next.key},`))!;
+    expect(reviewer).toBeDefined();
+    await agentSays(reviewer.agentId, next.id, "Всё сходится.\nВердикт: принято");
+    await turnEnds(reviewer.agentId);
+    for (const handoff of fake.created.filter((c) => c.prompt.includes("Ты передающий"))) await turnEnds(handoff.agentId, "Очередь ясна.\nПервой: нет");
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(next.id)?.status).toBe("done");
+    const carried = fake.created.filter((c) => executorsOn(work.key, c));
+    expect(carried).toHaveLength(1);
+    expect(carried[0]!.workspaceId).toBe(manual.workspaceId);
+    expect(carried[0]!.prompt).toContain("Продолжение: прошлый исполнитель упал");
+    expect(carried[0]!.prompt).toContain(`Отчёт прошлого исполнителя — комментарий ${wip.id}`);
+    expect(carried[0]!.prompt).toContain("Рабочее место и ветка те же");
+    expect(relay!.state.listEvents({ type: "launch" }).some((e) => e.text === `Запущен «Dev» (claude) на ${work.key} (продолжение: прошлый исполнитель упал) — заготовка проекта PLG.`)).toBe(true);
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+    expect(relay!.state.listResumes()).toEqual([]);
+  });
+
   it("one workspace per card: a manual delegate reuses the task's live workspace, a new one only without it", async () => {
     const { make } = board();
     const work = make("Work");

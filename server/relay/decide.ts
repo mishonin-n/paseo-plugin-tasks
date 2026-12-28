@@ -4,6 +4,7 @@ import { STATUS_LABELS, TASK_PRIORITIES, type TaskStatus } from "../../shared/co
 import { choosePreset, type PresetRequest } from "./choose";
 import { labelName, projectLimit, type LabelKey } from "./config";
 import { agentLabel, continuationOf, continuationsOf, isAtWork, turnOf } from "./continuation";
+import { orphanOf, sessionsText } from "./orphan";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "./model";
 import { isOwnerComment, isQuestionComment, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, leadQuestion, leadRunOf, ownerAnswers, planDecision, openQuestion, productRunOf, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type UrgentStage } from "./ladder";
 import { isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
@@ -12,7 +13,7 @@ import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
 export { nextReviewPreset, pickReviewPreset } from "./choose";
 export { isOwnerComment, ownerAnswers } from "./ladder";
 import { isLimitRefusal, providerKey, providerLimits, roomNames, PROVIDER_LIMIT_MINUTES } from "./provider-limit";
-import { dayKey, inWorkHours } from "./time";
+import { clock, dayKey, inWorkHours } from "./time";
 
 const WORKING = new Set(["running", "initializing"]);
 // Urgent that no launch could take this long (pause, launches, agents): an error in the feed for the
@@ -732,6 +733,45 @@ export function decide(s: ChainSnapshot): Action[] {
         );
       }
     }
+  }
+
+  // ── In Progress with nobody alive (PLG-110, orphan.ts) ───────────────
+  // Its sessions are closed or in error, their ZeroSub continuations too, and no run of the relay is
+  // open: nobody works on it, yet the queue gives out only Todo and the handoff reads it as at work.
+  // It goes back to Todo as a continuation — the queue carries it on in the same workspace by the
+  // usual rules (a provider with room, the project's limit, the day's runs). The sessions still in
+  // error are archived, so that the duty's «лимит сброшен, продолжай» does not wake one beside it.
+  for (const task of tasks) {
+    if (task.status !== "in_progress" || touched.has(task.id) || !inChain(task) || has(task, "epic") || has(task, "ask-lead")) continue;
+    const orphan = orphanOf({
+      task,
+      runs: allRuns(task.id),
+      live: s.live,
+      now,
+      providerOfPreset: (name) => presetFor(name)?.providerId ?? null,
+      changeAuthor: lastStatusChange(task, "in_progress")?.author ?? null,
+      relayAuthor: RELAY_AUTHOR_NAME,
+    });
+    if (!orphan) continue;
+    const who = sessionsText(orphan.sessions);
+    const since = dayKey(orphan.since, tz) === today ? clock(orphan.since, tz) : `${dayKey(orphan.since, tz)} ${clock(orphan.since, tz)}`;
+    setStatus(task, { status: "todo" });
+    actions.push({ kind: "putResume", resume: { taskId: task.id, reason: "orphan", workspaceId: orphan.workspaceId, reportCommentId: orphan.reportCommentId, note: null } });
+    for (const gone of orphan.sessions) {
+      if (gone.errored) actions.push({ kind: "archiveAgent", runId: null, taskId: task.id, agentId: gone.agentId, workspaceId: null, archiveOwnWorkspace: false });
+    }
+    actions.push({
+      kind: "comment",
+      taskId: task.id,
+      onceKey: `orphan-comment:${task.id}:${orphan.since}`,
+      body: `Эстафета: у задачи нет живого исполнителя с ${since} — ${who}. Задача возвращена в Todo продолжением: новый исполнитель продолжит её в том же рабочем месте и ветке, когда у провайдера будет место.`,
+    });
+    journal(
+      `${task.key}: в In Progress без живого исполнителя с ${since} — ${who}. Возвращена в Todo продолжением; запуск — по очереди, когда у провайдера будет место.`,
+      `orphan:${task.id}:${orphan.since}`,
+      "error",
+      task.id,
+    );
   }
 
   // ── Owner acceptance (In Review + approve) ───────────────────────────
