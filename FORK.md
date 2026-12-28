@@ -172,6 +172,27 @@ Code: `server/fork/ideas.ts`, tests `test/fork-ideas.test.ts`. Upstream PR candi
   `...IDEAS_MCP_UPDATE_PROPERTIES` in the `tasks_update` schema; `argv.push(...ideasMcpArgs(name, args))`
   before the `switch` in `executeMcpToolCall`.
 
+## Turn marks (PLG-109)
+
+A subtask's agent that ends a turn with no comment and no status change is reported to the lead once,
+and again only after it has reported since (upstream «stopped without reporting»). Upstream compared
+ISO `created_at` with millisecond precision, so a comment made in the same millisecond as the turn
+start or the stop notice counted on both sides: a report just before the next turn counted as a report
+inside it, and the quiet turn after it was never reported. Upstream's own test «reports a quiet worker
+once until it reports again» failed this way on a fast machine. The fork orders by ULID instead: the
+turn start is a ULID from the store's monotonic `createUlid` (the generator of comment ids), the last
+stop notice is its comment id, and «reported since» is `comments.id >= mark`. A mark stored as an ISO
+time (rows from before, a delegated agent's dispatch time) becomes the lowest ULID of its millisecond
+(`markLowerBound`), the old meaning. Code: `server/fork/turn-mark.ts`, tests `test/fork-turn-mark.test.ts`
+(time frozen, every step in one millisecond). Upstream PR candidate.
+
+**Merge points in upstream files**, each marked `// fork: turn marks (FORK.md)`:
+
+- `server/domain.ts`: `createUlid` in the `./store` import; `startedAt = createUlid()` in the
+  `agent.turn_started` hook of `registerLifecycleHooks`.
+- `server/store.ts`: the import of `./fork/turn-mark`; `lastSilentStopAt` returns the notice's `id`
+  (ordered by `id`); `agentReportedSince` compares `id >= markLowerBound(since)`.
+
 ## Schema rule
 
 Never add fork columns to `MIGRATIONS` in `server/schema.ts`: its versions are positions in

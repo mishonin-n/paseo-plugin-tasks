@@ -13,6 +13,7 @@ import {
   presetServiceTierSchema,
 } from "../shared/contract";
 import { initializeTasksSchema } from "./schema";
+import { markLowerBound } from "./fork/turn-mark"; // fork: turn marks (FORK.md)
 import type { PluginDatabase } from "./sqlite";
 import type {
   Attachment,
@@ -2064,19 +2065,20 @@ export function createTasksStore(db: PluginDatabase) {
     return row.turn_started_at;
   }
 
+  // fork: turn marks (FORK.md) — the stop notice's id, not its time: ids are strictly ordered.
   function lastSilentStopAt(taskId: string, threadId: string): string | null {
     return (
       db
-        .prepare<[string, string], { created_at: string }>(
+        .prepare<[string, string], { id: string }>(
           `
-          SELECT created_at FROM comments
+          SELECT id FROM comments
           WHERE task_id = ? AND thread_id = ? AND kind = 'system'
             AND body LIKE '% stopped without reporting.%'
-          ORDER BY created_at DESC
+          ORDER BY id DESC
           LIMIT 1
         `,
         )
-        .get(taskId, threadId)?.created_at ?? null
+        .get(taskId, threadId)?.id ?? null
     );
   }
 
@@ -2109,7 +2111,7 @@ export function createTasksStore(db: PluginDatabase) {
           `
           SELECT 1 AS found FROM comments
           WHERE task_id = ?
-            AND created_at >= ?
+            AND id >= ?
             AND (
               (kind = 'agent' AND thread_id = ?)
               OR (kind = 'system' AND author_name = ? AND body LIKE 'Status changed to %')
@@ -2117,7 +2119,8 @@ export function createTasksStore(db: PluginDatabase) {
           LIMIT 1
         `,
         )
-        .get(taskId, since, threadId, `agent (${threadId})`),
+        // fork: turn marks (FORK.md) — compare ids, a millisecond holds both sides of a mark.
+        .get(taskId, markLowerBound(since), threadId, `agent (${threadId})`),
     );
   }
 

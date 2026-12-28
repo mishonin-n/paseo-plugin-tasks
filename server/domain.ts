@@ -41,7 +41,7 @@ import {
   saveAttachmentFromBytes,
 } from "./attachments";
 import { openTasksDatabase, tasksDataDir, type PluginDatabase } from "./sqlite";
-import { createTasksStore, escapeLike, type TasksStore } from "./store";
+import { createTasksStore, createUlid, escapeLike, type TasksStore } from "./store"; // fork: turn marks (FORK.md) — createUlid
 import type {
   Attachment as StoredAttachment,
   Comment as StoredComment,
@@ -2757,7 +2757,7 @@ export function registerLifecycleHooks(
 
   server.on("agent.turn_started", ({ agent }, { paseo }) => {
     onPaseoCaptured(paseo);
-    const startedAt = new Date().toISOString();
+    const startedAt = createUlid(); // fork: turn marks (FORK.md) — ordered with comment ids
     for (const thread of store.tasks.listTaskThreadsByThreadId(agent.id)) {
       store.tasks.setTaskThreadTurnStartedAt(thread.id, startedAt);
     }
