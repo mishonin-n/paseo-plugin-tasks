@@ -84,7 +84,7 @@ export const taskSchema = z
     idea: z.boolean().default(false),
     sourceBbProjectId: z.string().nullable().default(null),
     createdByThreadId: z.string().nullable().default(null),
-    attention: z.enum(["waiting", "failed", "stopped"]).nullable().default(null),
+    attention: z.enum(["waiting", "failed", "stopped", "comment"]).nullable().default(null), // fork: unanswered comment (FORK.md)
     agentStatus: z
       .enum(["waiting", "failed", "working", "idle", "completed"])
       .nullable()

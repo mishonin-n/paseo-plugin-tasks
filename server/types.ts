@@ -58,7 +58,7 @@ export interface Task {
   // Session that created the task; null for tasks made outside a session.
   createdByThreadId: string | null;
   // Set while an agent on the open task waits for approval or has failed.
-  attention: "waiting" | "failed" | "stopped" | null;
+  attention: "waiting" | "failed" | "stopped" | "comment" | null; // fork: unanswered comment (FORK.md)
   // Most urgent state across attached agent threads; null without threads.
   agentStatus: "waiting" | "failed" | "working" | "idle" | "completed" | null;
   // Latest agent comment (first 300 characters) and when the agent last spoke.

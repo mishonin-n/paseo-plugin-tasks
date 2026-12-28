@@ -68,6 +68,13 @@ A message in a watched Telegram chat (PLG-24, design §19k): the Telegram plugin
 (`chatIncoming` in `server/relay/ladder.ts`, the ladder section of `decide.ts`; a `status` row «KEY: ответ в
 Telegram-чате @chat — задача в Todo.»). The owner's answers keep going through the handoff (§10.3).
 Tests: «PLG-24» in `test/relay-ladder.test.ts`.
+A comment nobody got on a task no live chain carries (PLG-24 review, design §19l, `server/relay/unanswered.ts`): a `user`
+comment written with --notify through the CLI or MCP (delivery awaited) that no agent got (notifiedCount 0), on an open
+task the relay does not carry now (no or broken relay.json, the board off, dry-run, paused, the project out of the board),
+gets the fork column `tasks.unanswered_comment_id` and shows in Needs you as attention `comment` («Комментарий без
+адресата»), with a feed `note` that says why. The mark needs no clearing: `UNANSWERED_COMMENT_SQL`
+(`server/fork/unanswered.ts`) stops matching once a newer comment exists (any, system ones too) or the task is
+Done/Canceled. Tests: `test/relay-unanswered.test.ts`.
 The silence nudge skips the sessions of closed relay runs too (PLG-112, design §19j, `server/relay/nudge-route.ts`):
 `startRelay` wraps `store.tasks.listStoppableTasks` (upstream `sweepStoppedTasks` sees only the card's other threads)
 and `getTaskNudgedAt` (a card with only such sessions: upstream's «no agent could be nudged», then Stopped).
@@ -119,6 +126,16 @@ relay.json `paused` is only the default). It watches task changes by wrapping me
   without one it creates a workspace as upstream does. Marked `// fork: one workspace per card
   (FORK.md)` on the import and the call. Upstream PR candidate. The relay starts every agent
   through `delegate`, so it has no copy of the agent-creation code.
+
+## Unanswered comment in Needs you (PLG-24)
+
+**Merge points in upstream files**, each marked `// fork: unanswered comment (FORK.md)`:
+
+- `server/schema.ts`: `tasks.unanswered_comment_id` in `FORK_COLUMNS`.
+- `server/store.ts`: the import of `./fork/unanswered`; `WHEN ${UNANSWERED_COMMENT_SQL} THEN 'comment'` last in
+  `TASK_ATTENTION_COLUMN`; `OR ${UNANSWERED_COMMENT_SQL}` last in the `needsYou` filter of `listTasks`.
+- `shared/contract.ts` and `server/types.ts`: `"comment"` in the task's `attention`.
+- `client/screen.tsx`: the Needs you group `{ key: "comment", … label: "Комментарий без адресата" }` after «Stopped».
 
 ## Task base branch (PLG-89, branch `feat/task-base`)
 
