@@ -2,6 +2,7 @@
 // once: «Срочно:» + urgent wakes the product of the task's project, its «К директору: срочно» wakes the
 // director; the relay never writes to the owner.
 import { describe, expect, it } from "vitest";
+import { choosePreset } from "../server/relay/choose";
 import { parseRelayConfig, type ChainConfig, type RelayConfig } from "../server/relay/config";
 import { decide } from "../server/relay/decide";
 import { urgentRunOf, urgentRunReason } from "../server/relay/ladder";
@@ -321,5 +322,47 @@ describe("urgent: the product, then the director, at once", () => {
     const actions = decide(snap({ cfg: withBoth(), tasks: [both] }));
     expect(of(actions, "launchUrgent")).toHaveLength(1);
     expect(of(actions, "launchProduct")).toHaveLength(0);
+  });
+});
+
+// PLG-79, owner 28.12: the director has a fallback of another provider (Codex) for urgent only, when
+// Claude is out; the scheduled passes and the owner's batch stay on Claude (they do not use the preset).
+describe("urgent: the director's fallback of another provider", () => {
+  const board = () => {
+    const parsed = parseRelayConfig(JSON.stringify({
+      version: 2, homeTask: "PLG-1",
+      presets: { executor: "Dev", handoff: "Handoff", director: "Доска · Директор", directorFallback: "Доска · Директор (Codex)" },
+      directorDirectory: "/mnt/d/Source/auterva-hq",
+    }));
+    if (parsed.status !== "ok") throw new Error(parsed.status);
+    return parsed.config.chains[0]!;
+  };
+  const presets = [
+    { id: "p-dir", name: "Доска · Директор", providerId: "claude", fallbackPresetIds: ["p-dir-codex", "p-dir-glm"], environmentKind: "project-default" },
+    { id: "p-dir-codex", name: "Доска · Директор (Codex)", providerId: "codex", fallbackPresetIds: [], environmentKind: "project-default" },
+    { id: "p-dir-glm", name: "Доска · Директор (GLM)", providerId: "zai", fallbackPresetIds: [], environmentKind: "project-default" },
+  ] as Parameters<typeof choosePreset>[1]["presets"];
+  const claudeOut = (state: "out" | "probe" = "out") =>
+    new Map([["claude", { provider: "claude", refusedAt: NOW - 5 * MIN, runId: "r-x", state, until: NOW + 25 * MIN, why: "отказ" }]]);
+
+  it("Claude is free → the director on Claude", () => {
+    expect(choosePreset({ role: "director", attempt: 1 }, { chain: board(), presets })).toMatchObject({ presetName: "Доска · Директор", providerId: "claude" });
+  });
+
+  it("Claude refused with its limit → the first launch goes to the Codex director", () => {
+    const choice = choosePreset({ role: "director", attempt: 1 }, { chain: board(), presets, limits: claudeOut() });
+    expect(choice).toMatchObject({ presetName: "Доска · Директор (Codex)", providerId: "codex", why: expect.stringContaining("«Доска · Директор» пропущена") });
+  });
+
+  it("the director on Claude failed → the retry goes to the Codex director", () => {
+    expect(choosePreset({ role: "director", attempt: 2, previous: "Доска · Директор" }, { chain: board(), presets })).toMatchObject({
+      presetName: "Доска · Директор (Codex)",
+      providerId: "codex",
+      why: "повтор: запасная заготовка из relay.json",
+    });
+  });
+
+  it("Claude's window is over → one probe on Claude, not the fallback", () => {
+    expect(choosePreset({ role: "director", attempt: 1 }, { chain: board(), presets, limits: claudeOut("probe") })).toMatchObject({ presetName: "Доска · Директор", probe: "claude" });
   });
 });
