@@ -176,7 +176,7 @@ function eventOf(action: Action, state: RelayState): { type: EventType; taskId: 
     case "send":
       return { type: "send", taskId: action.nudgeTaskId ?? (action.nudgeRunId ? state.getRun(action.nudgeRunId)?.taskId ?? null : null) };
     case "archiveAgent":
-      return { type: "archive", taskId: state.getRun(action.runId)?.taskId ?? null };
+      return { type: "archive", taskId: action.taskId ?? (action.runId ? state.getRun(action.runId)?.taskId ?? null : null) };
     case "archiveCard":
       return { type: "archive", taskId: action.taskId };
     case "launchExecutor":
@@ -404,7 +404,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         if (start) state.setRunBase(run.id, baseBranch, start);
         else journal(`${current.key}: коммит старта от базы ${baseBranch} прочитать не удалось — проверяющий получит саму ветку.`, `base-start:${run.id}`, { type: "error", taskId: current.id });
       }
-      journal(`Запущен «${used.name}» (${used.providerId}) на ${current.key}${action.reason === "retry" ? " (повтор)" : action.reason === "resume" ? " (продолжение)" : ""}${action.urgent ? ", срочно" : ""}${whyText(action.why, used, preset)}.`, undefined, { type: "launch", taskId: current.id });
+      journal(`Запущен «${used.name}» (${used.providerId}) на ${current.key}${action.reason === "retry" ? " (повтор)" : action.reason === "resume" ? (action.resume?.reason === "orphan" ? " (продолжение: прошлый исполнитель упал)" : " (продолжение)") : ""}${action.urgent ? ", срочно" : ""}${whyText(action.why, used, preset)}.`, undefined, { type: "launch", taskId: current.id });
       return;
     }
     case "launchReviewer": {
@@ -676,7 +676,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       return archiveCard(action, ctx, journal);
     case "archiveAgent": {
       await paseo.agents.ref(action.agentId).archive();
-      const finished = state.getRun(action.runId);
+      const finished = action.runId ? state.getRun(action.runId) : null;
       if (finished?.reviewCopy) {
         // The reviewer's own copy: its workspace and the worktrees go away with it (§14.1).
         if (finished.workspaceId) await paseo.workspaces.archive(finished.workspaceId).catch(() => null);

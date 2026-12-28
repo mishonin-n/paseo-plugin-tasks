@@ -196,7 +196,8 @@ export async function buildSnapshot(input: SnapshotInput): Promise<ChainSnapshot
   const tasks: TaskView[] = [];
   for (const project of projects) {
     for (const task of store.tasks.listTasks({ projectId: project.id })) {
-      const withComments = openTaskIds.has(task.id) || task.status === "in_review" || task.key.toUpperCase() === homeKey;
+      // In Progress carries its comments: a task nobody works on any more is told by them (PLG-110, orphan.ts).
+      const withComments = openTaskIds.has(task.id) || task.status === "in_review" || task.status === "in_progress" || task.key.toUpperCase() === homeKey;
       tasks.push(taskView(store, task, project.prefix, withComments, ownerLabels, labelName(config, "epic")));
     }
   }
