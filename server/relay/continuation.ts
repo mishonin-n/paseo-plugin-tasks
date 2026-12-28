@@ -7,13 +7,25 @@
 // work, returned DST-46 and PLG-89 to Todo and started a retry — into the folder where the
 // continuation was working. So the relay reads that label: the continuation is the same work.
 import type { LiveAgent } from "./model";
-import { providerKey } from "./provider-limit";
-import type { TurnOutcome } from "./state";
+import { isLimitRefusal, providerKey } from "./provider-limit";
+import type { RelayRun, TurnOutcome } from "./state";
 
 /** ZeroSub's label on the new agent: the id of the agent whose session it carries on. */
 export const CONTINUED_FROM_LABEL = "zerosub.continued-from";
 
 const WORKING = new Set(["running", "initializing"]);
+
+/**
+ * How long a reviewer that stopped on its account's limit keeps its agent and its copy before they
+ * go to the archive (PLG-95): ZeroSub starts the continuation in that copy within a second or two,
+ * and a pass may come before it does.
+ */
+export const CONTINUATION_WAIT_MS = 2 * 60_000;
+
+/** A reviewer's run that stopped on its account's limit less than CONTINUATION_WAIT_MS ago: its copy stays for ZeroSub. */
+export function keptForContinuation(run: RelayRun, now: number): boolean {
+  return run.role === "reviewer" && Boolean(run.endedAt) && isLimitRefusal(run) && now - Date.parse(run.endedAt!) < CONTINUATION_WAIT_MS;
+}
 
 /** Running or starting its turn, or waiting for a permission. */
 export function isAtWork(agent: LiveAgent): boolean {

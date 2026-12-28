@@ -46,6 +46,10 @@ A session ZeroSub carries on in a new agent (PLG-94, design §19g) is the same w
 `zerosub.continued-from` (`server/relay/continuation.ts`) gives it a run of its own and a place on the card,
 so no retry starts into its folder; `relay.json` `projectLimits` keeps one agent at a time in a project
 (`decide.ts`, the queue). Tests: `test/relay-continuation.test.ts`, «PLG-94» in `test/relay-flow.test.ts`.
+A reviewer's continuation is the same check (PLG-95): its own reviewer run takes over the copy and the head
+it guards, no retry starts beside it; a reviewer stopped on its account's limit keeps its agent and copy
+`CONTINUATION_WAIT_MS` for ZeroSub. A continuation of an agent of the card the relay did not start (by hand,
+the Telegram bridge) is work on the task and is attached to the card (`attachContinuation`). Tests: «PLG-95».
 A task In Progress whose sessions are all closed or in error (their ZeroSub continuations too), with no
 open run (PLG-110, design §19h, `server/relay/orphan.ts`), goes back to Todo as a continuation (resume
 reason `orphan`): the queue carries it on in its workspace when a provider has room; the sessions still in

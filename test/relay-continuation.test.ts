@@ -510,3 +510,209 @@ describe("relay: a project's own limit (relay.json projectLimits, PLG-94)", () =
     expect(of(over, "launchExecutor").map((a) => a.taskId)).toEqual(["t-DST-47"]);
   });
 });
+
+// PLG-95: what PLG-94 left out. A reviewer's session ZeroSub carried on in its copy was a failed
+// check to the relay: a retry started on another preset beside it, two checks of one task, and the
+// continuation's verdict was read by chance. An agent of the card the relay did not start (by hand,
+// the Telegram bridge) carried on by ZeroSub did not exist for the relay: no slot, no busy task, no
+// writer of the shared folder — an executor of the relay could start in the same folder.
+describe("relay: a reviewer's session ZeroSub carried on (PLG-95)", () => {
+  // In Review since 50 minutes ago; the check started 20 minutes ago and stopped on its account's limit.
+  const reviewed = (key = "DST-46", patch: Partial<TaskView> = {}) =>
+    task(key, { status: "in_review", comments: [comment({ kind: "system", body: "Status changed to In Review by agent (a-x)", createdAt: iso(50 * MIN) })], ...patch });
+  const failedReview = (taskId: string, patch: Partial<RelayRun> = {}) =>
+    run({ role: "reviewer", taskId, workspaceId: "w-copy", headBefore: "h1", lastTurn: "failed", lastTurnAt: iso(3000), lastError: CODEX_LIMIT, ...patch });
+  const reviewerAgent = (r: RelayRun, patch: Partial<LiveAgent> = {}) =>
+    agent(r.agentId!, "error", { provider: "codex", workspaceId: "w-copy", lastError: r.lastError, updatedAt: iso(3000), ...patch });
+  const carriedReview = (r: RelayRun, patch: Partial<LiveAgent> = {}) => carried(r.agentId, { provider: "claude", workspaceId: "w-copy", ...patch });
+  // The continuation's own run, as act writes it: a reviewer run in the same copy.
+  const reviewRun = (r: RelayRun, b: LiveAgent, patch: Partial<RelayRun> = {}): RelayRun =>
+    ({ ...r, id: `r-of-${r.id}`, agentId: b.id, provider: "claude", reason: `continuation:${r.id}`, startedAt: b.createdAt!, lastTurn: null, lastTurnAt: null, lastError: null, ...patch });
+  const closedFailed = (r: RelayRun, msAgo: number) => ({ ...r, endedAt: iso(msAgo), outcome: "failed" as const, detail: r.lastError });
+
+  it("the check stopped on the account's limit and ZeroSub carried it on: the run closes failed, the continuation gets a reviewer run — no second check, its copy kept", () => {
+    const r = failedReview("t-DST-46");
+    const t = reviewed();
+    const b = carriedReview(r);
+    const actions = decide(snap({ tasks: [t], openRuns: [r], live: live(reviewerAgent(r), b) }));
+    expect(of(actions, "closeRun")).toEqual([expect.objectContaining({ runId: r.id, outcome: "failed", detail: CODEX_LIMIT })]);
+    expect(of(actions, "adoptContinuation")).toEqual([
+      expect.objectContaining({ role: "reviewer", taskId: t.id, agentId: b.id, ofRunId: r.id, attempt: 1, presetName: "Review Codex", workspaceId: "w-copy", turn: null }),
+    ]);
+    expect(of(actions, "launchReviewer")).toEqual([]);
+    // The copy is the continuation's workplace: no archive of the agent and its copy.
+    expect(of(actions, "archiveAgent")).toEqual([]);
+    expect(of(actions, "setStatus")).toEqual([]);
+    expect(summaryOf(actions).working).toBe(1);
+  });
+
+  it("without a continuation it is as before: the check failed, a retry on the next pass; on a limit the agent and its copy wait a while for ZeroSub, then go", () => {
+    const r = failedReview("t-DST-46");
+    const t = reviewed();
+    const now = decide(snap({ tasks: [t], openRuns: [r], live: live(reviewerAgent(r)) }));
+    expect(of(now, "closeRun")).toEqual([expect.objectContaining({ runId: r.id, outcome: "failed" })]);
+    expect(of(now, "adoptContinuation")).toEqual([]);
+    expect(of(now, "archiveAgent")).toEqual([]); // kept for ZeroSub
+    // The next pass, a minute later: the retry starts; the agent still waits.
+    const closed = closedFailed(r, MIN);
+    const next = decide(snap({ tasks: [t], taskRuns: new Map([[t.id, [closed]]]), runsToday: [closed], live: live(reviewerAgent(r)) }));
+    expect(of(next, "launchReviewer")).toEqual([expect.objectContaining({ taskId: t.id, attempt: 2 })]);
+    expect(of(next, "archiveAgent")).toEqual([]);
+    // Three minutes on and no continuation: the agent and its copy go to the archive.
+    const late = { ...closed, endedAt: iso(3 * MIN) };
+    const after = decide(snap({ tasks: [t], taskRuns: new Map([[t.id, [late]]]), runsToday: [late], live: live(reviewerAgent(r)) }));
+    expect(of(after, "archiveAgent")).toEqual([expect.objectContaining({ runId: r.id, agentId: r.agentId, archiveOwnWorkspace: false })]);
+    // A crash, not a limit: ZeroSub does not carry it on — archived at once, as before.
+    const crash = failedReview("t-DST-46", { lastError: CRASH });
+    expect(of(decide(snap({ tasks: [t], openRuns: [crash], live: live(reviewerAgent(crash)) })), "archiveAgent")).toEqual([expect.objectContaining({ runId: crash.id })]);
+  });
+
+  it("while the continuation checks: its run is open, no retry, the project's place is taken; its verdict closes the check the usual way", () => {
+    const r = failedReview("t-DST-46");
+    const b = carriedReview(r);
+    const run2 = reviewRun(r, b);
+    const history = new Map([[ "t-DST-46", [closedFailed(r, 2000)] ]]);
+    const t = reviewed("DST-46", { threads: [attached(b)] });
+    const cfg = boardFile({ projectLimits: { DST: { executors: 1 } }, maxAgents: 9 });
+    const during = decide(snap({ cfg, tasks: [t, task("DST-47")], openRuns: [run2], taskRuns: history, live: live(reviewerAgent(r), b) }));
+    expect(of(during, "closeRun")).toEqual([]);
+    expect(of(during, "launchReviewer")).toEqual([]);
+    expect(of(during, "launchExecutor")).toEqual([]); // DST holds one at a time: the check is it
+    expect(summaryOf(during).working).toBe(1);
+
+    // Its verdict, signed by its own id: accepted — Done, the continuation and its copy archived.
+    const accepted = comment({ kind: "agent", threadId: b.id, createdAt: iso(1000), body: "Проверил.\nВердикт: принято" });
+    const idle = { ...b, status: "idle" };
+    const done = decide(snap({ tasks: [{ ...t, comments: [...t.comments, accepted] }], openRuns: [{ ...run2, lastTurn: "completed", lastTurnAt: iso(30_000) }], taskRuns: history, live: live(idle) }));
+    expect(of(done, "closeRun")).toEqual([expect.objectContaining({ runId: run2.id, outcome: "accepted", reportCommentId: accepted.id })]);
+    expect(of(done, "setStatus")).toEqual([expect.objectContaining({ taskId: t.id, status: "done" })]);
+    expect(of(done, "archiveAgent")).toEqual([expect.objectContaining({ runId: run2.id, agentId: b.id })]);
+
+    // A Codex continuation over MCP writes unsigned («cli»): read the same way, «вернуть» — Todo with rework.
+    const returned = comment({ kind: "user", authorName: "cli", threadId: null, createdAt: iso(1000), body: "Вердикт: вернуть\n- тест падает" });
+    const back = decide(snap({ tasks: [{ ...t, comments: [...t.comments, returned] }], openRuns: [{ ...run2, lastTurn: "completed", lastTurnAt: iso(30_000) }], taskRuns: history, live: live(idle) }));
+    expect(of(back, "closeRun")).toEqual([expect.objectContaining({ runId: run2.id, outcome: "returned" })]);
+    expect(of(back, "setStatus")).toEqual([expect.objectContaining({ taskId: t.id, status: "todo", addLabels: ["rework"] })]);
+  });
+
+  it("the continuation failed too: the usual way — the check failed, one retry on the next pass", () => {
+    const r = failedReview("t-DST-46");
+    const b = carriedReview(r, { status: "error", lastError: CRASH });
+    const run2 = reviewRun(r, b, { lastTurn: "failed", lastTurnAt: iso(10_000), lastError: CRASH });
+    const t = reviewed("DST-46", { threads: [attached(b)] });
+    const history = [closedFailed(r, 60_000)];
+    const actions = decide(snap({ tasks: [t], openRuns: [run2], taskRuns: new Map([[t.id, history]]), runsToday: history, live: live(b) }));
+    expect(of(actions, "closeRun")).toEqual([expect.objectContaining({ runId: run2.id, outcome: "failed", detail: CRASH })]);
+    expect(of(actions, "adoptContinuation")).toEqual([]);
+    const all = [...history, { ...run2, endedAt: iso(5000), outcome: "failed" as const, detail: CRASH }];
+    const next = decide(snap({ tasks: [t], taskRuns: new Map([[t.id, all]]), runsToday: all, live: new Map() }));
+    expect(of(next, "launchReviewer")).toEqual([expect.objectContaining({ taskId: t.id })]);
+  });
+
+  it("the pass came before the continuation: the failed check is closed, the task In Review — the continuation gets the run, the queue no second check", () => {
+    const r = closedFailed(failedReview("t-DST-46"), 4000);
+    const t = reviewed();
+    const b = carriedReview(r, { createdAt: iso(3000) });
+    const seen = (agents: LiveAgent[]) => snap({ tasks: [t], taskRuns: new Map([[t.id, [r]]]), runsToday: [r], live: live(reviewerAgent(r), ...agents) });
+    const actions = decide(seen([b]));
+    expect(of(actions, "adoptContinuation")).toEqual([expect.objectContaining({ role: "reviewer", taskId: t.id, agentId: b.id, ofRunId: r.id, workspaceId: "w-copy" })]);
+    expect(of(actions, "launchReviewer")).toEqual([]);
+    expect(of(actions, "archiveAgent")).toEqual([]);
+    expect(summaryOf(actions).working).toBe(1);
+    // A continuation that failed before it was seen is no check: the retry goes as before.
+    const dead = carriedReview(r, { status: "error", lastError: CRASH });
+    const retried = decide(seen([dead]));
+    expect(of(retried, "adoptContinuation")).toEqual([]);
+    expect(of(retried, "launchReviewer")).toEqual([expect.objectContaining({ taskId: t.id, attempt: 2 })]);
+  });
+
+  it("a continuation beside the retry the relay already started is two checks of one task: counted at work, said once, nothing new starts", () => {
+    const r = closedFailed(failedReview("t-DST-46"), 50 * MIN);
+    const retry = run({ role: "reviewer", taskId: "t-DST-46", attempt: 2, presetName: "Review Claude", provider: "claude", startedAt: iso(40 * MIN) });
+    const t = reviewed();
+    const b = carriedReview(r, { createdAt: iso(30 * MIN) });
+    const actions = decide(snap({ tasks: [t], openRuns: [retry], taskRuns: new Map([[t.id, [r]]]), live: live(agent(retry.agentId!, "running"), b) }));
+    expect(of(actions, "adoptContinuation")).toEqual([]);
+    expect(of(actions, "launchReviewer")).toEqual([]);
+    expect(summaryOf(actions).working).toBe(2);
+    expect(of(actions, "journal").filter((j) => j.onceKey === `stray:${b.id}`)).toEqual([
+      expect.objectContaining({ event: "error", taskId: t.id, text: `${t.key}: продолжение сбойной сессии (${agentLabel(b)}) работает вместе с проверяющим эстафеты — две проверки одной задачи; нового запуска нет.` }),
+    ]);
+  });
+});
+
+describe("relay: an agent the relay did not start, carried on by ZeroSub (PLG-95)", () => {
+  // Started by hand (or by the Telegram bridge on the owner's answer) and attached to the task; it
+  // stopped on its account's limit, and ZeroSub carried it on in a new agent not attached to the task.
+  const byHand = (id: string, liveStatus = "error") => ({ threadId: id, liveStatus, workspaceId: "w-src", presetName: null, attachedAt: iso(30 * MIN) });
+  const handAgent = (id: string) => agent(id, "error", { workspaceId: "w-src", lastError: CREDIT, updatedAt: iso(3000) });
+  const wide = (cfg: RelayConfig) => ({ ...cfg, maxAgents: 9, chains: [{ ...(cfg.chains[0] as ChainConfig), concurrency: 9 }] }) as RelayConfig;
+
+  it("its continuation is work on the task: the task is busy (no executor of the relay on it), a slot, attached to the card, said once", () => {
+    const t = task("PLG-5", { threads: [byHand("h1")] });
+    const b = carried("h1", { workspaceId: "w-src" });
+    const actions = decide(snap({ cfg: wide(boardFile()), tasks: [t, task("PRO-2")], live: live(handAgent("h1"), b) }));
+    // The task itself is not given to an executor; another project's task is.
+    expect(of(actions, "launchExecutor").map((a) => a.taskId)).toEqual(["t-PRO-2"]);
+    expect(of(actions, "attachContinuation")).toEqual([{ kind: "attachContinuation", taskId: t.id, agentId: b.id, ofAgentId: "h1" }]);
+    expect(of(actions, "journal").filter((j) => j.onceKey === `manual-continuation:${b.id}`)).toEqual([
+      expect.objectContaining({
+        event: "note",
+        taskId: t.id,
+        text: `PLG-5: продолжение сбойной сессии — ${agentLabel(b)} продолжает агента h1, запущенного не эстафетой; считаю работой по задаче, второго исполнителя нет.`,
+      }),
+    ]);
+    expect(summaryOf(actions).working).toBe(2); // the continuation and the PRO-2 launch
+    // concurrency 1: the continuation holds the only slot.
+    const narrow = { ...boardFile(), chains: [{ ...(boardFile().chains[0] as ChainConfig), concurrency: 1 }] } as RelayConfig;
+    expect(of(decide(snap({ cfg: narrow, tasks: [t, task("PRO-2")], live: live(handAgent("h1"), b) })), "launchExecutor")).toEqual([]);
+    // In progress by hand, the same.
+    const inWork = decide(snap({ cfg: wide(boardFile()), tasks: [{ ...t, status: "in_progress" }], live: live(b) }));
+    expect(of(inWork, "attachContinuation")).toHaveLength(1);
+    expect(summaryOf(inWork).working).toBe(1);
+  });
+
+  it("it writes in the project's shared folder and takes a place of the project's own limit", () => {
+    // PLG works in its shared folder: the next PLG executor waits, PRO does not.
+    const plg = task("PLG-5", { status: "in_progress", threads: [byHand("h1")] });
+    const b = carried("h1", { workspaceId: "w-src" });
+    const folder = decide(snap({ cfg: wide(boardFile()), tasks: [plg, task("PLG-6"), task("PRO-2")], live: live(b) }));
+    expect(of(folder, "launchExecutor").map((a) => a.taskId)).toEqual(["t-PRO-2"]);
+    expect(text(folder).some((line) => line.startsWith("PLG: работа в общей папке проекта, PLG-6 ждёт"))).toBe(true);
+    // DST in worktrees with its own limit 1: the next DST task waits.
+    const dst = task("DST-46", { status: "in_progress", threads: [byHand("h2")] });
+    const c = carried("h2", { workspaceId: "w-src" });
+    const limited = decide(snap({ cfg: wide(boardFile({ projectLimits: { DST: { executors: 1 } } })), tasks: [dst, task("DST-47")], live: live(c) }));
+    expect(of(limited, "launchExecutor")).toEqual([]);
+    expect(text(limited).some((line) => line.startsWith("DST: лимит проекта — одновременно не больше 1 исполнителя, DST-47 ждёт"))).toBe(true);
+  });
+
+  it("the next pass: attached, it is a session of the card — counted once, not attached again; a continuation of it in turn too", () => {
+    const b = carried("h1", { workspaceId: "w-src" });
+    const t = task("PLG-5", { status: "in_progress", threads: [byHand("h1"), attached(b)] });
+    const actions = decide(snap({ cfg: wide(boardFile()), tasks: [t, task("PLG-6")], live: live(b) }));
+    expect(of(actions, "attachContinuation")).toEqual([]);
+    expect(of(actions, "launchExecutor")).toEqual([]); // PLG-6 waits for the shared folder
+    expect(summaryOf(actions).working).toBe(1);
+    // It ran out too and ZeroSub carried it on again: that one is the task's work as well.
+    const c = carried(b.id, { workspaceId: "w-src" });
+    const again = decide(snap({ cfg: wide(boardFile()), tasks: [t], live: live({ ...b, status: "error" }, c) }));
+    expect(of(again, "attachContinuation")).toEqual([expect.objectContaining({ taskId: t.id, agentId: c.id })]);
+    expect(summaryOf(again).working).toBe(1);
+  });
+
+  it("not at work is no work: a continuation that ended its turn is not counted; and a relay run's continuation stays its run's", () => {
+    const t = task("PLG-5", { threads: [byHand("h1")] });
+    const idle = carried("h1", { workspaceId: "w-src", status: "idle" });
+    const actions = decide(snap({ cfg: wide(boardFile()), tasks: [t], live: live(idle) }));
+    expect(of(actions, "attachContinuation")).toEqual([]);
+    expect(of(actions, "launchExecutor").map((a) => a.taskId)).toEqual(["t-PLG-5"]);
+    // The relay's executor is a thread of the card too: its continuation is adopted as its run (PLG-94), not attached.
+    const r = failed("t-DST-46");
+    const b = carried(r.agentId, { workspaceId: r.workspaceId });
+    const own = decide(snap({ tasks: [task("DST-46", { status: "in_progress", threads: [byHand(r.agentId!)] })], openRuns: [r], live: live(failedAgent(r), b) }));
+    expect(of(own, "adoptContinuation")).toHaveLength(1);
+    expect(of(own, "attachContinuation")).toEqual([]);
+    expect(summaryOf(own).working).toBe(1);
+  });
+});

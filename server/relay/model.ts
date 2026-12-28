@@ -132,12 +132,14 @@ export type Action =
   | { kind: "launchUrgent"; stage: "product" | "director"; taskId: string; prefix: string; presetName: string; why: string; attempt: number }
   // The lead of an epic (PLG-85): the product of the epic's project on the epic, for its plan or slicing.
   | { kind: "launchLead"; taskId: string; prefix: string; phase: "plan" | "slice"; presetName: string; why: string; attempt: number }
-  // ZeroSub carried a failed executor's session on in a new agent (PLG-94): that agent gets a run of
-  // its own (the failed one keeps its facts) and is attached to the task like an agent the relay
+  // ZeroSub carried a failed executor's or reviewer's session on in a new agent (PLG-94, PLG-95): that
+  // agent gets a run of its own in the same role (the failed one keeps its facts; a reviewer's copy and
+  // the head it guards pass to the new run) and is attached to the task like an agent the relay
   // started. `turn`: what the continuation's last turn did, read from the agent (no run kept it).
   // `back`: the task was already returned to Todo with its retry — it goes back In Progress, the retry waits.
   | {
       kind: "adoptContinuation";
+      role: "executor" | "reviewer";
       taskId: string;
       agentId: string;
       ofRunId: string;
@@ -147,6 +149,9 @@ export type Action =
       turn: { lastTurn: TurnOutcome; lastTurnAt: string | null; lastError: string | null } | null;
       back?: boolean;
     }
+  // ZeroSub carried on the session of an agent of the card the relay did not start (by hand, the
+  // Telegram bridge; PLG-95): the continuation becomes a session of the card too — work on the task.
+  | { kind: "attachContinuation"; taskId: string; agentId: string; ofAgentId: string }
   | { kind: "send"; agentId: string; text: string; onceKey: string; nudgeTaskId?: string; nudgeRunId?: string; nudgeTurns?: number }
   // channel "decision": the owner must decide, sent batched; "digest": automation trouble, daily digest.
   // holdMinutes: counts only while re-emitted for that long (a permission still hanging).

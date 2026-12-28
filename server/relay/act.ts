@@ -121,7 +121,9 @@ function describe(action: Action, snapshot: ChainSnapshot): string {
     case "launchUrgent":
       return `срочно: запустить ${action.stage === "director" ? "директора" : `продакта ${action.prefix}`} «${action.presetName}» на ${key(action.taskId)} (${action.why})`;
     case "adoptContinuation":
-      return `${key(action.taskId)}: продолжение сбойной сессии — агент ${action.agentId.slice(0, 8)} получает свой запуск и привязывается к задаче`;
+      return `${key(action.taskId)}: продолжение сбойной сессии ${action.role === "reviewer" ? "проверяющего" : "исполнителя"} — агент ${action.agentId.slice(0, 8)} получает свой запуск и привязывается к задаче`;
+    case "attachContinuation":
+      return `${key(action.taskId)}: продолжение сбойной сессии агента ${action.ofAgentId.slice(0, 8)} (не эстафеты) — агент ${action.agentId.slice(0, 8)} привязывается к задаче`;
     case "send":
       return `написать агенту ${action.agentId}: ${action.text.slice(0, 80)}`;
     case "notify":
@@ -672,6 +674,8 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
     }
     case "adoptContinuation":
       return adoptContinuation(action, ctx, journal);
+    case "attachContinuation":
+      return attachContinuation(action, ctx, journal);
     case "archiveCard":
       return archiveCard(action, ctx, journal);
     case "archiveAgent": {
@@ -711,15 +715,19 @@ function projectLimitsText(chain: ChainConfig): string {
 // continuation gets a run of its own and becomes a session of the card, like an agent the relay
 // started — seen on the card, nudged by Tasks when it falls silent, gone with the card. The failed
 // run keeps its facts; the task does not go back to Todo with a retry into the same folder.
+// A reviewer's continuation (PLG-95) works in the failed reviewer's copy: the copy and the head
+// that guards it pass to the new run, so the copy goes away with the check and not before it.
 async function adoptContinuation(action: Extract<Action, { kind: "adoptContinuation" }>, ctx: ActContext, journal: Journal): Promise<boolean | void> {
   const { store, domain, paseo, state, chain, snapshot } = ctx;
   const current = store.tasks.getTask(action.taskId);
   const agent = snapshot.live.get(action.agentId);
   // Gone before the pass got to it: the next pass looks again.
   if (!current || !agent) return false;
+  const reviewer = action.role === "reviewer";
+  const before = state.getRun(action.ofRunId);
   const run = state.insertRun({
     chainId: chain.id,
-    role: "executor",
+    role: reviewer ? "reviewer" : "executor",
     taskId: current.id,
     agentId: agent.id,
     workspaceId: action.workspaceId,
@@ -730,8 +738,13 @@ async function adoptContinuation(action: Extract<Action, { kind: "adoptContinuat
     // The work began when ZeroSub started the agent, before the relay knew of it: what it wrote
     // in the task since then is its report's to take.
     ...(agent.createdAt ? { startedAt: agent.createdAt } : {}),
+    ...(reviewer ? { headBefore: before?.headBefore ?? null, headRef: before?.headRef ?? null } : {}),
   });
   if (action.turn) state.setRunTurn(run.id, action.turn);
+  if (reviewer && before?.reviewCopy) {
+    state.setReviewCopy(run.id, before.reviewCopy);
+    state.setReviewCopy(before.id, null);
+  }
   try {
     await domain.taskThreadsAttach({ taskId: current.id, threadId: agent.id }, paseo);
   } catch (error) {
@@ -739,12 +752,30 @@ async function adoptContinuation(action: Extract<Action, { kind: "adoptContinuat
   }
   // The task was back in Todo with its retry when the continuation showed: the retry has nothing left to do.
   if (action.back) state.takeResume(current.id);
-  const from = state.getRun(action.ofRunId)?.agentId?.slice(0, 8) ?? "?";
+  const from = before?.agentId?.slice(0, 8) ?? "?";
   journal(
-    `${current.key}: продолжение сбойной сессии — ${agentLabel(agent)} продолжает исполнителя ${from} в том же рабочем месте; задача ${action.back ? "снова в работе" : "не возвращается в Todo"}, повтор не запускается.`,
+    reviewer
+      ? `${current.key}: продолжение сбойной сессии — ${agentLabel(agent)} продолжает проверяющего ${from} в его копии; это та же проверка, вердикт — от продолжения, повтор не запускается.`
+      : `${current.key}: продолжение сбойной сессии — ${agentLabel(agent)} продолжает исполнителя ${from} в том же рабочем месте; задача ${action.back ? "снова в работе" : "не возвращается в Todo"}, повтор не запускается.`,
     undefined,
     { type: "launch", taskId: current.id },
   );
+  return;
+}
+
+// ZeroSub carried on an agent of the card the relay did not start (PLG-95): the continuation becomes
+// a session of the card, so it is counted as work on the task like the agent it carries on. No run:
+// the relay did not start that work and does not read its report.
+async function attachContinuation(action: Extract<Action, { kind: "attachContinuation" }>, ctx: ActContext, journal: Journal): Promise<boolean | void> {
+  const { store, domain, paseo, snapshot } = ctx;
+  const current = store.tasks.getTask(action.taskId);
+  const agent = snapshot.live.get(action.agentId);
+  if (!current || !agent) return false;
+  try {
+    await domain.taskThreadsAttach({ taskId: current.id, threadId: agent.id }, paseo);
+  } catch (error) {
+    journal(`${current.key}: продолжение (${agentLabel(agent)}) не привязалось к задаче — ${(error as Error).message}`, undefined, { type: "error", taskId: current.id });
+  }
   return;
 }
 

@@ -3,7 +3,7 @@
 import { STATUS_LABELS, TASK_PRIORITIES, type TaskStatus } from "../../shared/constants";
 import { choosePreset, type PresetRequest } from "./choose";
 import { labelName, projectLimit, type LabelKey } from "./config";
-import { agentLabel, continuationOf, continuationsOf, isAtWork, turnOf } from "./continuation";
+import { agentLabel, continuationOf, continuationsOf, isAtWork, keptForContinuation, turnOf } from "./continuation";
 import { orphanOf, sessionsText } from "./orphan";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "./model";
 import { isOwnerComment, isQuestionComment, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, leadQuestion, PLAN_OWNER_ZONE_LINE, leadRunOf, ownerAnswers, planDecision, openQuestion, productRunOf, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type UrgentStage } from "./ladder";
@@ -230,6 +230,7 @@ export function decide(s: ChainSnapshot): Action[] {
     carriedOn.push({ task, agent });
     actions.push({
       kind: "adoptContinuation",
+      role: ofRun.role === "reviewer" ? "reviewer" : "executor",
       taskId: task.id,
       agentId: agent.id,
       ofRunId: ofRun.id,
@@ -424,13 +425,31 @@ export function decide(s: ChainSnapshot): Action[] {
     }
     const fail = (why: string) => {
       close(run, "failed", { detail: why });
-      if (agent) archive(run, false);
       // One retry on the next preset, through the queue (limits apply); after two the queue waits for tomorrow.
       const quota = limitRefusal(run, task);
+      // Stopped on its account's limit: ZeroSub may carry the check on in this agent's copy a moment
+      // later (PLG-95). The agent and the copy wait CONTINUATION_WAIT_MS; then they go to the archive.
+      if (agent && !quota) archive(run, false);
       // A refusal for the provider's limit is not a failed check of the task (PLG-80).
       if (!quota) failedNow.add(task.id);
       journal(`${task.key}: проверка не удалась (${why}).`, `review-failed:${run.id}`, quota ? "note" : "error", task.id);
     };
+    // ZeroSub carried the reviewer's session on in a new agent in its copy (PLG-95): the same check
+    // goes on there. The run closes with its own facts (the provider's refusal among them) and the
+    // continuation gets a reviewer run of its own — no second check of the task beside it; its verdict
+    // is read from its own comments.
+    const stopped = run.lastTurn === "failed" || agent?.status === "error" || !agent;
+    const carried = stopped && run.lastTurn !== "canceled" ? continuationOf(s.live, run.agentId) : null;
+    if (carried) {
+      if (run.lastTurn === "failed" || agent?.status === "error") {
+        close(run, "failed", { detail: run.lastError ?? "ошибка хода" });
+        limitRefusal(run, task);
+      } else {
+        close(run, "failed", { detail: "сессия закрыта — проверку продолжает другой агент" });
+      }
+      adoptContinuation(run, task, carried);
+      return;
+    }
     if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
     if (!agent) return fail("сессия проверяющего закрыта без вердикта");
     holdSlot(run, task);
@@ -715,34 +734,61 @@ export function decide(s: ChainSnapshot): Action[] {
   const isSessionOf = (task: TaskView, agent: LiveAgent) => runAgents.has(agent.id) || task.threads.some((t) => t.threadId === agent.id);
   for (const task of tasks) {
     if (["done", "canceled"].includes(task.status) || touched.has(task.id)) continue;
-    const executors = allRuns(task.id).filter((r) => r.role === "executor");
-    const latest = executors.at(-1);
-    if (!latest?.agentId) continue;
+    const byStart = (a: RelayRun, b: RelayRun) => a.startedAt.localeCompare(b.startedAt);
+    const executors = allRuns(task.id).filter((r) => r.role === "executor").sort(byStart);
+    const reviews = allRuns(task.id).filter((r) => r.role === "reviewer").sort(byStart);
     const open = executors.some((r) => !r.endedAt);
-    const carried = continuationOf(s.live, latest.agentId);
-    if (carried && !isSessionOf(task, carried) && carried.status !== "error" && task.status === "todo" && !open) {
+    const reviewOpen = reviews.some((r) => !r.endedAt);
+    const latest = executors.at(-1);
+    const carried = latest?.agentId ? continuationOf(s.live, latest.agentId) : null;
+    if (latest && carried && !isSessionOf(task, carried) && carried.status !== "error" && task.status === "todo" && !open) {
       adoptContinuation(latest, task, carried, true);
       // A task waiting for people (question, owner) keeps its status: the labels keep the queue away.
       if (isReadyTodo(task)) setStatus(task, { status: "in_progress" });
       continue;
     }
+    // The same for a check (PLG-95): the pass that saw the reviewer fail came before ZeroSub carried it
+    // on. The task is still In Review; the continuation gets the run, the queue no second check.
+    const lastReview = reviews.at(-1);
+    const checkGoesOn =
+      task.status === "in_review" && lastReview?.agentId && lastReview.outcome === "failed" && lastReview.startedAt >= inReviewSince(task) && !reviewOpen
+        ? continuationOf(s.live, lastReview.agentId)
+        : null;
+    if (lastReview && checkGoesOn && !isSessionOf(task, checkGoesOn) && checkGoesOn.status !== "error") {
+      adoptContinuation(lastReview, task, checkGoesOn);
+      continue;
+    }
     const seen = new Set<string>();
-    for (const run of executors) {
+    for (const run of [...executors, ...reviews]) {
       for (const stray of continuationsOf(s.live, run.agentId)) {
         // A continuation of a continuation hangs under both runs: it is one agent all the same.
         if (seen.has(stray.id) || isSessionOf(task, stray) || !isAtWork(stray)) continue;
         seen.add(stray.id);
         strays.push({ task, agent: stray });
+        const beside = open
+          ? "исполнителем эстафеты — два агента в одном рабочем месте"
+          : reviewOpen
+            ? "проверяющим эстафеты — две проверки одной задачи"
+            : null;
         journal(
-          open
-            ? `${task.key}: продолжение сбойной сессии (${agentLabel(stray)}) работает вместе с исполнителем эстафеты — два агента в одном рабочем месте; нового запуска нет.`
+          beside
+            ? `${task.key}: продолжение сбойной сессии (${agentLabel(stray)}) работает вместе с ${beside}; нового запуска нет.`
             : `${task.key}: продолжение сбойной сессии (${agentLabel(stray)}) работает, а задача в статусе ${STATUS_LABELS[task.status]} — считаю работой по задаче, ничего не запускаю.`,
           `stray:${stray.id}`,
-          open ? "error" : "note",
+          beside ? "error" : "note",
           task.id,
         );
       }
     }
+  }
+
+  // A reviewer that stopped on its account's limit kept its agent and its copy for ZeroSub (PLG-95,
+  // onReviewer fail). No continuation came in CONTINUATION_WAIT_MS: they go to the archive now.
+  for (const run of recentRuns) {
+    if (run.role !== "reviewer" || !run.endedAt || !run.agentId || closed.has(run.id) || !isLimitRefusal(run) || keptForContinuation(run, now)) continue;
+    // Still in error: one woken since (the duty's «продолжай») is at work and stays.
+    if (s.live.get(run.agentId)?.status !== "error" || continuationsOf(s.live, run.agentId).length > 0) continue;
+    archive(run, false);
   }
 
   // ── In Progress with nobody alive (PLG-110, orphan.ts) ───────────────
@@ -1121,21 +1167,45 @@ export function decide(s: ChainSnapshot): Action[] {
   const launchedIn = new Map<string, number>();
   const relayAgents = new Set(s.openRuns.map((r) => r.agentId).filter(Boolean));
   const counted = new Set<string>();
+  // Continuations the relay's own runs account for (PLG-94): not taken for an agent's started by hand.
+  const ofRuns = new Set([...carriedOn, ...strays].map((c) => c.agent.id));
+  const atWorkOn = (task: TaskView) => {
+    chainWorking += 1;
+    busy.add(task.id);
+    // Someone at work outside review may be writing in the project's folder.
+    if (task.status !== "in_review") foreignWriters.set(task.prefix.toUpperCase(), (foreignWriters.get(task.prefix.toUpperCase()) ?? 0) + 1);
+  };
   for (const task of tasks) {
     if (task.status === "done" || task.status === "canceled") continue;
     for (const thread of task.threads) {
       const agent = s.live.get(thread.threadId);
-      if (!agent || relayAgents.has(agent.id) || counted.has(agent.id)) continue;
-      if (WORKING.has(agent.status) || agent.pendingPermissionIds.length > 0) {
+      if (agent && !relayAgents.has(agent.id) && !counted.has(agent.id) && isAtWork(agent)) {
         counted.add(agent.id);
-        chainWorking += 1;
-        busy.add(task.id);
-        // Someone at work outside review may be writing in the project's folder.
-        if (task.status !== "in_review") foreignWriters.set(task.prefix.toUpperCase(), (foreignWriters.get(task.prefix.toUpperCase()) ?? 0) + 1);
+        atWorkOn(task);
         // A blocked task started by hand: not stopped, only noted (§13).
         if (blockedInTodo(task) || (task.status === "in_progress" && has(task, "waiting"))) {
           journal(`${task.key} запущена вручную, хотя ждёт другую задачу.`, `manual-blocked:${task.id}:${agent.id}`, "note", task.id);
         }
+      }
+      // An agent of the card the relay did not start (by hand, the Telegram bridge on the owner's
+      // answer) that ZeroSub carried on (PLG-95): the continuation is that agent's work on the task —
+      // a slot, the task busy, a writer of the project's folder, a place of the project's limit. It
+      // becomes a session of the card, so the next passes count it like the agent it carries on.
+      // A session of a relay run is its run's (PLG-94), wherever it is attached.
+      if (runAgents.has(thread.threadId)) continue;
+      for (const next of continuationsOf(s.live, thread.threadId)) {
+        if (!isAtWork(next) || counted.has(next.id) || relayAgents.has(next.id) || runAgents.has(next.id) || ofRuns.has(next.id)) continue;
+        if (task.threads.some((t) => t.threadId === next.id)) continue; // attached: counted as a session of the card
+        counted.add(next.id);
+        atWorkOn(task);
+        touched.add(task.id);
+        actions.push({ kind: "attachContinuation", taskId: task.id, agentId: next.id, ofAgentId: thread.threadId });
+        journal(
+          `${task.key}: продолжение сбойной сессии — ${agentLabel(next)} продолжает агента ${thread.threadId}, запущенного не эстафетой; считаю работой по задаче, второго исполнителя нет.`,
+          `manual-continuation:${next.id}`,
+          "note",
+          task.id,
+        );
       }
     }
   }
