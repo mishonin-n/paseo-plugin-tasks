@@ -313,6 +313,11 @@ export function createRelayState(db: PluginDatabase) {
     return db.prepare<[string], RunRow>("SELECT * FROM relay_runs WHERE task_id = ? ORDER BY started_at").all(taskId).map(fromRow);
   }
 
+  // The relay's runs of one agent (PLG-111: is a comment's addressee a session of a closed run?).
+  function listRunsOfAgent(agentId: string): RelayRun[] {
+    return db.prepare<[string], RunRow>("SELECT * FROM relay_runs WHERE agent_id = ? ORDER BY started_at").all(agentId).map(fromRow);
+  }
+
   // Closed runs whose report the next handoff has not read yet.
   function listUnhandedReports(chainId: string): RelayRun[] {
     return db
@@ -531,6 +536,7 @@ export function createRelayState(db: PluginDatabase) {
     listOpenRuns,
     listRunsSince,
     listRunsForTask,
+    listRunsOfAgent,
     listUnhandedReports,
     markHandedOff,
     moveHandedOff,

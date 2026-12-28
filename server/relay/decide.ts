@@ -21,6 +21,10 @@ const WORKING = new Set(["running", "initializing"]);
 const URGENT_STUCK_MS = 5 * 60_000;
 // A question from below starts with «Вопрос:» (owner-zones).
 const MINUTE = 60_000;
+// Run details of an executor that stopped to wait (PLG-111): for another task (Todo + waiting) — carried
+// on as a continuation once unblocked; for people (On Hold without a question).
+export const WAITS_FOR_TASK = "ждёт другую задачу";
+export const WAITS_FOR_PEOPLE = "ждёт людей (On Hold)";
 // A lead's «Вопрос:» and its label may land a little after the relay saw the turn end (PLG-85).
 const LEAD_QUESTION_SLACK = 5 * MINUTE;
 
@@ -293,11 +297,12 @@ export function decide(s: ChainSnapshot): Action[] {
         return close(run, "canceled", { detail: "задачу отменили" });
       case "on_hold":
         if (stillAtWork()) return;
-        return close(run, has(task, "question") ? "question" : "waiting", report());
+        return close(run, has(task, "question") ? "question" : "waiting", has(task, "question") ? report() : { ...report(), detail: WAITS_FOR_PEOPLE });
       case "todo":
         if (stillAtWork()) return;
         // Waits for another task (§15): blocked tasks stay in Todo; stage 1 marks them with `waiting`.
-        if (blockedInTodo(task)) return close(run, "waiting", report());
+        // Once unblocked, the queue carries it on as a continuation (PLG-111, «Waited for another task»).
+        if (blockedInTodo(task)) return close(run, "waiting", { ...report(), detail: WAITS_FOR_TASK });
         return close(run, "canceled", { detail: `задачу вернули в ${STATUS_LABELS[task.status]}` });
       case "backlog":
         if (stillAtWork()) return;
@@ -741,6 +746,24 @@ export function decide(s: ChainSnapshot): Action[] {
   // It goes back to Todo as a continuation — the queue carries it on in the same workspace by the
   // usual rules (a provider with room, the project's limit, the day's runs). The sessions still in
   // error are archived, so that the duty's «лимит сброшен, продолжай» does not wake one beside it.
+  // ── Waited for another task (PLG-111, §19i) ─────────────────────────
+  // The executor stopped with «Ждёт KEY» (Todo + waiting) and its run closed. When the label is off
+  // (the handoff or the product took it off), the task is the same work carried on: a continuation
+  // in the executor's workspace with its report, given out by the queue — not a fresh start, and not
+  // the old session woken by a comment (comment-route.ts). Runs closed before PLG-111 have no detail.
+  const resumed = new Set(s.resumes.map((r) => r.taskId));
+  for (const task of tasks) {
+    if (task.status !== "todo" || touched.has(task.id) || !inChain(task) || has(task, "epic") || blockedInTodo(task) || resumed.has(task.id)) continue;
+    const runs = allRuns(task.id);
+    if (runs.some((r) => r.endedAt === null)) continue;
+    const last = runs.filter((r) => r.role === "executor").sort((a, b) => a.startedAt.localeCompare(b.startedAt)).at(-1);
+    if (!last || last.outcome !== "waiting" || (last.detail !== null && last.detail !== WAITS_FOR_TASK)) continue;
+    actions.push({ kind: "putResume", resume: { taskId: task.id, reason: "waiting", workspaceId: last.workspaceId ?? executorWorkspace(task.id), reportCommentId: last.reportCommentId ?? executorReport(task.id), note: null } });
+    journal(`${task.key}: дождались блокирующих задач — продолжение прошлого исполнителя в том же рабочем месте, в работу по очереди.`, `waited:${last.id}`, "note", task.id);
+    // The queue gives it out on the next pass, with its resume row.
+    touched.add(task.id);
+  }
+
   for (const task of tasks) {
     if (task.status !== "in_progress" || touched.has(task.id) || !inChain(task) || has(task, "epic") || has(task, "ask-lead")) continue;
     const orphan = orphanOf({
