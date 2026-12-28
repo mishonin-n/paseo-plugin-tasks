@@ -51,6 +51,12 @@ open run (PLG-110, design §19h, `server/relay/orphan.ts`), goes back to Todo as
 reason `orphan`): the queue carries it on in its workspace when a provider has room; the sessions still in
 error are archived. In Progress comes with its comments in the snapshot for this. Tests:
 `test/relay-orphan.test.ts`, «PLG-110» in `test/relay-flow.test.ts`.
+A notified comment wakes only an agent the relay runs (PLG-111, design §19i, `server/relay/comment-route.ts`):
+`startRelay` wraps `domain.createComment` (installed before `watchDomain`, upstream `deliverCommentToLatestAgent`
+is not edited). When the agent upstream would wake is a session of a closed relay run, the comment goes to the
+agent of the task's open run, or nowhere (a `note` in the feed). A task whose executor stopped with «Ждёт»
+(run detail `ждёт другую задачу`) goes to the queue as a continuation (resume reason `waiting`) once unblocked.
+Tests: `test/relay-comment-route.test.ts`, «PLG-111» in `test/relay-flow.test.ts`.
 Lists of questions (PLG-49, design §19e): `server/relay/ladder.ts` reads the answers of the
 director and the product; a «Вопрос:» wakes the product of the task's project (run role `product`,
 preset `presets.product`); notifications go by channel through relay.json `notify`.

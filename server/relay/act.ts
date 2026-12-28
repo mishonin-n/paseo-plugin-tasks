@@ -404,7 +404,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         if (start) state.setRunBase(run.id, baseBranch, start);
         else journal(`${current.key}: коммит старта от базы ${baseBranch} прочитать не удалось — проверяющий получит саму ветку.`, `base-start:${run.id}`, { type: "error", taskId: current.id });
       }
-      journal(`Запущен «${used.name}» (${used.providerId}) на ${current.key}${action.reason === "retry" ? " (повтор)" : action.reason === "resume" ? (action.resume?.reason === "orphan" ? " (продолжение: прошлый исполнитель упал)" : " (продолжение)") : ""}${action.urgent ? ", срочно" : ""}${whyText(action.why, used, preset)}.`, undefined, { type: "launch", taskId: current.id });
+      journal(`Запущен «${used.name}» (${used.providerId}) на ${current.key}${action.reason === "retry" ? " (повтор)" : action.reason === "resume" ? (action.resume?.reason === "orphan" ? " (продолжение: прошлый исполнитель упал)" : action.resume?.reason === "waiting" ? " (продолжение: дождались блокирующих задач)" : " (продолжение)") : ""}${action.urgent ? ", срочно" : ""}${whyText(action.why, used, preset)}.`, undefined, { type: "launch", taskId: current.id });
       return;
     }
     case "launchReviewer": {

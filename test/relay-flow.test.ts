@@ -756,6 +756,179 @@ describe("relay flow", () => {
     expect(relay!.state.listResumes()).toEqual([]);
   });
 
+  it("PLG-111: the executor stopped with «Ждёт», the product comments with --notify and takes waiting off — the old session is not woken; the queue gives the task out as a continuation in its workspace", async () => {
+    const { project, make } = board();
+    const work = make("Work", "todo", "high");
+    const next = make("Next");
+    const waitingLabel = store.tasks.createLabel({ projectId: project.id, name: "waiting", color: "gray" });
+    await writeConfig({ concurrency: 2, projectLimits: { PLG: { executors: 1 } } }, { maxAgents: 4 });
+    start();
+    const endHandoffs = async () => {
+      for (const h of fake.created.filter((c) => c.prompt.includes("Ты передающий"))) {
+        if (fake.agents.get(h.agentId)?.status === "running") await turnEnds(h.agentId, "Очередь ясна.\nПервой: нет");
+      }
+    };
+
+    await relay!.reconcileNow();
+    const old = fake.created.find((c) => executorsOn(work.key, c))!;
+    expect(old).toBeDefined();
+    // As DST-47 at 10:21: «Ждёт …», Todo + waiting, the turn ends.
+    await agentSays(old.agentId, work.id, `Ждёт ${next.key}: нужен общий интерфейс из ${next.key}.`);
+    domain.updateTask({ taskId: work.id, status: "todo", labelIds: [waitingLabel.id], authorName: `agent (${old.agentId})` });
+    await turnEnds(old.agentId);
+    await relay!.reconcileNow();
+    const closedRun = relay!.state.listRunsForTask(work.id).find((r) => r.agentId === old.agentId)!;
+    expect(closedRun).toMatchObject({ outcome: "waiting", detail: "ждёт другую задачу" });
+    await endHandoffs();
+    await relay!.reconcileNow();
+    // The place of the project goes to Next.
+    const nextExec = fake.created.find((c) => executorsOn(next.key, c))!;
+    expect(nextExec).toBeDefined();
+
+    // As 14:05: the product (an agent outside the relay's runs on this task) comments with --notify and takes waiting off.
+    const sentBefore = fake.sent.length;
+    const { comment } = await domain.createComment(
+      { taskId: work.id, body: "Продакт: начинай от integration/android, метку waiting снимаю.", notify: true, kind: "agent", authorName: "agent (product)", threadId: "product", awaitDelivery: true },
+      fake.paseo as never,
+    );
+    domain.updateTask({ taskId: work.id, labelIds: [], authorName: "agent (product)" });
+    // Nobody is woken: not the old session, not anyone else.
+    expect(fake.sent.slice(sentBefore)).toEqual([]);
+    expect(store.tasks.listComments(work.id).find((c) => c.id === comment.id)?.notifiedCount).toBe(0);
+    const held = relay!.state.listEvents({ type: "note" }).find((e) => e.text.includes("не передан агенту"))!;
+    expect(held).toMatchObject({ taskId: work.id, taskKey: work.key });
+    expect(held.text).toContain(`комментарий от agent (product) не передан агенту ${old.agentId} — его запуск (исполнитель) закрыт`);
+
+    await relay!.reconcileNow();
+    const wait = store.tasks.listComments(work.id).find((c) => c.body.startsWith("Ждёт"))!;
+    expect(relay!.state.listResumes()).toEqual([expect.objectContaining({ taskId: work.id, reason: "waiting", workspaceId: old.workspaceId, reportCommentId: wait.id })]);
+    expect(relay!.state.listEvents({ type: "note" }).some((e) => e.taskKey === work.key && e.text.startsWith(`${work.key}: дождались блокирующих задач`))).toBe(true);
+    // The limit of one is Next's: the task waits in Todo for its turn, nobody works on it outside the relay.
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(work.id)?.status).toBe("todo");
+    expect(fake.created.filter((c) => executorsOn(work.key, c))).toHaveLength(1);
+
+    // Next is done: the queue gives the task out — a continuation in the old workspace.
+    await agentSays(nextExec.agentId, next.id, "Сделано.\nПредлагаю следующим: нет");
+    domain.updateTask({ taskId: next.id, status: "in_review", authorName: `agent (${nextExec.agentId})` });
+    await turnEnds(nextExec.agentId);
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    const reviewer = fake.created.find((c) => c.prompt.includes("Ты проверяющий") && c.prompt.includes(`Задача ${next.key},`))!;
+    await agentSays(reviewer.agentId, next.id, "Всё сходится.\nВердикт: принято");
+    await turnEnds(reviewer.agentId);
+    await endHandoffs();
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(next.id)?.status).toBe("done");
+    const carried = fake.created.filter((c) => executorsOn(work.key, c)).slice(1);
+    expect(carried).toHaveLength(1);
+    expect(carried[0]!.agentId).not.toBe(old.agentId);
+    expect(carried[0]!.workspaceId).toBe(old.workspaceId);
+    expect(carried[0]!.prompt).toContain("Продолжение: дождались блокирующих задач.");
+    expect(carried[0]!.prompt).toContain(`Отчёт прошлого исполнителя — комментарий ${wait.id}`);
+    expect(relay!.state.listEvents({ type: "launch" }).some((e) => e.text === `Запущен «Dev» (claude) на ${work.key} (продолжение: дождались блокирующих задач) — заготовка проекта PLG.`)).toBe(true);
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+    expect(relay!.state.listResumes()).toEqual([]);
+
+    // The old session was never woken.
+    expect(fake.sent.filter(([id]) => id === old.agentId)).toEqual([]);
+  });
+
+  it("PLG-111: a comment for an agent of a closed run goes to the one at work on the task — after «вернуть», not to the reviewer but to the continuation", async () => {
+    const { make } = board();
+    const work = make("Work");
+    await writeConfig();
+    start();
+    await relay!.reconcileNow();
+    const executor = fake.created[0]!;
+    await agentSays(executor.agentId, work.id, "Готово.\nПредлагаю следующим: нет");
+    domain.updateTask({ taskId: work.id, status: "in_review", authorName: `agent (${executor.agentId})` });
+    await turnEnds(executor.agentId);
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    const reviewer = fake.created.find((c) => c.provider.startsWith("codex"))!;
+    await agentSays(reviewer.agentId, work.id, "- нет теста на пустой ввод\nВердикт: вернуть");
+    await turnEnds(reviewer.agentId);
+    await relay!.reconcileNow();
+    const handoff = fake.created.find((c) => c.agentId !== executor.agentId && c.agentId !== reviewer.agentId)!;
+    await turnEnds(handoff.agentId, "Первой: нет");
+    // Between the verdict and the continuation nobody of the relay works on the task: the comment waits in the task.
+    const early = await domain.createComment({ taskId: work.id, body: "Владелец: и про пустой ввод в README.", notify: true, kind: "user", authorName: "You", awaitDelivery: true }, fake.paseo as never);
+    expect(fake.sent).toEqual([]);
+    expect(store.tasks.listComments(work.id).find((c) => c.id === early.comment.id)?.notifiedCount).toBe(0);
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    const again = fake.created.at(-1)!;
+    expect(again.prompt).toContain("Продолжение: проверяющий вернул задачу на доработку.");
+    // The continuation is at work: the next comment (latest agent comment — the reviewer's) goes to it.
+    const late = await domain.createComment({ taskId: work.id, body: "Владелец: ещё одно уточнение.", notify: true, kind: "user", authorName: "You", awaitDelivery: true }, fake.paseo as never);
+    expect(fake.sent.filter(([id]) => id === reviewer.agentId || id === executor.agentId)).toEqual([]);
+    expect(fake.sent.filter(([id, text]) => id === again.agentId && text.startsWith(`New comment on task ${work.key} from You: Владелец: ещё одно уточнение.`))).toHaveLength(1);
+    expect(store.tasks.listComments(work.id).find((c) => c.id === late.comment.id)?.notifiedCount).toBe(1);
+    expect(relay!.state.listEvents({ type: "note" }).some((e) => e.text.includes(`передан агенту ${again.agentId}, который сейчас работает на задаче (исполнитель), а не агенту ${reviewer.agentId} закрытого запуска (проверяющий`))).toBe(true);
+  });
+
+  it("PLG-111: a task that waited is carried on once unblocked — runs closed before the fix too; not one waiting for people, not one still blocked", async () => {
+    const { project, make } = board();
+    const waitingLabel = store.tasks.createLabel({ projectId: project.id, name: "waiting", color: "gray" });
+    const legacy = make("Legacy");
+    const people = make("People");
+    const blocked = make("Blocked");
+    domain.updateTask({ taskId: blocked.id, labelIds: [waitingLabel.id], authorName: "agent (x)" });
+    // Live on 28.12: the DST-47 run closed «waiting» with no detail; On Hold without a question now says so.
+    await writeConfig({ concurrency: 0 });
+    start();
+    const closeAs = (taskId: string, agentId: string, detail?: string) => {
+      const r = relay!.state.insertRun({ chainId: "factory", role: "executor", taskId, agentId, workspaceId: `ws-${agentId}` });
+      relay!.state.closeRun(r.id, "waiting", { ...(detail ? { detail } : {}), reportCommentId: `c-${agentId}` });
+    };
+    closeAs(legacy.id, "a-legacy");
+    closeAs(people.id, "a-people", "ждёт людей (On Hold)");
+    closeAs(blocked.id, "a-blocked", "ждёт другую задачу");
+    await relay!.reconcileNow();
+    expect(relay!.state.listResumes()).toEqual([expect.objectContaining({ taskId: legacy.id, reason: "waiting", workspaceId: "ws-a-legacy", reportCommentId: "c-a-legacy" })]);
+    // Once: the next pass sees the resume row.
+    await relay!.reconcileNow();
+    expect(relay!.state.listEvents({ type: "note" }).filter((e) => e.text.startsWith(`${legacy.key}: дождались`))).toHaveLength(1);
+    // Unblocked later: then.
+    domain.updateTask({ taskId: blocked.id, labelIds: [], authorName: "agent (pm)" });
+    await relay!.reconcileNow();
+    expect(relay!.state.listResumes().map((r) => r.taskId).sort()).toEqual([legacy.id, blocked.id].sort());
+  });
+
+  it("PLG-111: a comment still wakes an agent the relay never ran, and anyone at all when the chain is a dry run", async () => {
+    const { make } = board();
+    const work = make("Work");
+    const dev = store.tasks.listPresets().find((p) => p.name === "Dev")!;
+    await writeConfig();
+    start();
+    // Started by hand: upstream delivers to it.
+    const manual = await domain.delegate({ taskId: work.id, presetId: dev.id }, fake.paseo as never);
+    await agentSays(manual.threadId, work.id, "Промежуточно.");
+    const first = await domain.createComment({ taskId: work.id, body: "Уточнение.", notify: true, kind: "user", authorName: "You", awaitDelivery: true }, fake.paseo as never);
+    expect(fake.sent.filter(([id]) => id === manual.threadId)).toHaveLength(1);
+    expect(store.tasks.listComments(work.id).find((c) => c.id === first.comment.id)?.notifiedCount).toBe(1);
+
+    // A closed run of the relay on a dry-run chain: the relay only writes what it would do — upstream as is.
+    const other = make("Other");
+    await agentSays("agent-old", other.id, "Ждёт PLG-2: причина.");
+    const run = relay!.state.insertRun({ chainId: "factory", role: "executor", taskId: other.id, agentId: "agent-old" });
+    relay!.state.closeRun(run.id, "waiting", { detail: "ждёт другую задачу" });
+    await writeConfig({ mode: "dry-run" });
+    await domain.createComment({ taskId: other.id, body: "Можно.", notify: true, kind: "user", authorName: "You", awaitDelivery: true }, fake.paseo as never);
+    expect(fake.sent.filter(([id]) => id === "agent-old")).toHaveLength(1);
+    // Live again: the same comment is held.
+    await writeConfig();
+    await domain.createComment({ taskId: other.id, body: "Можно.", notify: true, kind: "user", authorName: "You", awaitDelivery: true }, fake.paseo as never);
+    expect(fake.sent.filter(([id]) => id === "agent-old")).toHaveLength(1);
+    // Stopped: the wrapper is gone.
+    relay!.stop();
+    relay = null;
+    await domain.createComment({ taskId: other.id, body: "Можно.", notify: true, kind: "user", authorName: "You", awaitDelivery: true }, fake.paseo as never);
+    expect(fake.sent.filter(([id]) => id === "agent-old")).toHaveLength(2);
+  });
+
   it("one workspace per card: a manual delegate reuses the task's live workspace, a new one only without it", async () => {
     const { make } = board();
     const work = make("Work");

@@ -12,6 +12,7 @@ import { registerActiveRelay, relayStatus, setRelayPaused, type PassSummary } fr
 import { relayEventsRpc, relaySetPausedRpc, relayStatusRpc } from "../../shared/relay-contract";
 import { relayEventsPage } from "./feed";
 import { decide } from "./decide";
+import { guardCommentDelivery } from "./comment-route";
 import { adoptOrphanRuns, buildSnapshot, chainProjects, confirmRunAgents, loadLiveAgents } from "./snapshot";
 import { createRelayState, type RelayState, type TurnOutcome } from "./state";
 import { buildQuotaSnapshot, readPaseoUsageList, writeQuotaFile, zerosubInstall } from "./quota";
@@ -268,6 +269,8 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
     }, delayMs);
   }
 
+  // A comment wakes only an agent the relay runs (PLG-111, §19i); installed first, so the watch wraps it.
+  const unguard = guardCommentDelivery({ store: deps.store, domain: deps.domain, state, getPaseo: deps.getPaseo, log });
   const unwatch = watchDomain(deps.domain, () => schedule());
   const unsubscribe = [
     server.on("agent.turn_ended", ({ agent, outcome, timeline }) => {
@@ -307,6 +310,7 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
       if (timer) clearTimeout(timer);
       clearInterval(interval);
       unwatch();
+      unguard();
       for (const off of unsubscribe) {
         if (typeof off === "function") off();
       }
