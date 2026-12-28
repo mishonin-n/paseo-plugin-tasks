@@ -756,6 +756,147 @@ describe("relay flow", () => {
     expect(relay!.state.listResumes()).toEqual([]);
   });
 
+  // PLG-95: a reviewer's session ZeroSub carried on in the reviewer's own copy.
+  const CODEX_OUT = "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro) or try again at Dec 30th, 2026 12:04 AM.";
+  const reviewedInCopy = async () => {
+    const sh = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+    await writeFile(join(tempDir, ".gitignore"), "review-copies/\n*.db*\nrelay.json\n");
+    sh(tempDir, "init", "-q");
+    await writeFile(join(tempDir, "README.md"), "v1");
+    sh(tempDir, "add", "README.md");
+    sh(tempDir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "v1");
+    const { make } = board();
+    const work = make("Work");
+    await writeConfig();
+    start({ now: () => Date.now() + shift });
+    await relay!.reconcileNow();
+    const executor = fake.created[0]!;
+    await agentSays(executor.agentId, work.id, "Сделано.\nПредлагаю следующим: нет");
+    domain.updateTask({ taskId: work.id, status: "in_review", authorName: `agent (${executor.agentId})` });
+    await turnEnds(executor.agentId);
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    const reviewer = fake.created.find((c) => c.prompt.includes("Ты проверяющий"))!;
+    const copyDir = fake.workspaces.get(reviewer.workspaceId)!.dir;
+    expect(copyDir.startsWith(join(tempDir, "review-copies"))).toBe(true);
+    const failedRun = relay!.state.listOpenRuns().find((r) => r.role === "reviewer")!;
+    expect(failedRun.reviewCopy).not.toBeNull();
+    return { work, reviewer, copyDir, failedRun };
+  };
+  const reviewersOf = () => fake.created.filter((c) => c.prompt.includes("Ты проверяющий"));
+  let shift = 0;
+  beforeEach(() => {
+    shift = 0;
+  });
+
+  it("PLG-95: the check stopped on the account's limit and ZeroSub carried it on in the reviewer's copy — no second check, the copy passes to the continuation's run, its verdict closes the task", async () => {
+    const { work, reviewer, copyDir, failedRun } = await reviewedInCopy();
+    await turnEnds(reviewer.agentId, null, "failed", CODEX_OUT);
+    const continuation = zeroSubContinues(reviewer, work.key, work.title);
+    continuation.provider = "claude";
+
+    await relay!.reconcileNow();
+    expect(reviewersOf()).toHaveLength(1); // no retry beside it
+    const runs = relay!.state.listRunsForTask(work.id).filter((r) => r.role === "reviewer");
+    expect(runs.map((r) => [r.agentId, r.outcome, r.reason])).toEqual([
+      [reviewer.agentId, "failed", null],
+      [continuation.id, null, `continuation:${failedRun.id}`],
+    ]);
+    // The copy and the head that guards it are the continuation's run's now.
+    expect(runs[1]).toMatchObject({ workspaceId: reviewer.workspaceId, provider: "claude", attempt: 1, headBefore: failedRun.headBefore, headRef: failedRun.headRef, reviewCopy: failedRun.reviewCopy });
+    expect(runs[0]!.reviewCopy).toBeNull();
+    expect(existsSync(copyDir)).toBe(true);
+    expect(fake.archivedAgents).not.toContain(reviewer.agentId);
+    expect(fake.archivedWorkspaces).not.toContain(reviewer.workspaceId);
+    expect(store.tasks.listTaskThreads(work.id).map((t) => t.threadId)).toContain(continuation.id);
+    expect(relay!.state.listEvents({ type: "launch" }).find((e) => e.text.includes("продолжение сбойной сессии"))).toMatchObject({
+      taskId: work.id,
+      text: `${work.key}: продолжение сбойной сессии — агент ${continuation.id} (claude) продолжает проверяющего ${reviewer.agentId.slice(0, 8)} в его копии; это та же проверка, вердикт — от продолжения, повтор не запускается.`,
+    });
+
+    // The next passes while it checks: nothing new, the copy stays.
+    await relay!.reconcileNow();
+    expect(reviewersOf()).toHaveLength(1);
+    expect(existsSync(copyDir)).toBe(true);
+
+    // Its verdict: the usual way — Done, the continuation and the copy go.
+    await agentSays(continuation.id, work.id, "Проверил в копии, тесты зелёные.\nВердикт: принято");
+    await turnEnds(continuation.id);
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(work.id)?.status).toBe("done");
+    expect(relay!.state.listRunsForTask(work.id).at(-1)).toMatchObject({ agentId: continuation.id, outcome: "accepted" });
+    expect(fake.archivedAgents).toContain(continuation.id);
+    expect(existsSync(copyDir)).toBe(false);
+    expect(reviewersOf()).toHaveLength(1);
+  });
+
+  it("PLG-95: the pass came before the continuation — the failed check keeps its agent and copy for ZeroSub, the continuation then gets the run and keeps the copy", async () => {
+    const { work, reviewer, copyDir, failedRun } = await reviewedInCopy();
+    await turnEnds(reviewer.agentId, null, "failed", CODEX_OUT);
+    await relay!.reconcileNow(); // only the failure is seen
+    expect(relay!.state.getRun(failedRun.id)).toMatchObject({ outcome: "failed" });
+    expect(fake.archivedAgents).not.toContain(reviewer.agentId);
+    expect(existsSync(copyDir)).toBe(true);
+    const continuation = zeroSubContinues(reviewer, work.key, work.title);
+    await relay!.reconcileNow(); // a pass start cleans copies left over: this one waits; then the continuation is seen
+    expect(existsSync(copyDir)).toBe(true);
+    expect(reviewersOf()).toHaveLength(1);
+    expect(relay!.state.listOpenRuns().find((r) => r.taskId === work.id)).toMatchObject({ role: "reviewer", agentId: continuation.id, reviewCopy: failedRun.reviewCopy });
+    expect(relay!.state.getRun(failedRun.id)!.reviewCopy).toBeNull();
+    // Long after: the copy is the open run's, nothing cleans it.
+    shift = 10 * 60_000;
+    await relay!.reconcileNow();
+    expect(existsSync(copyDir)).toBe(true);
+    expect(reviewersOf()).toHaveLength(1);
+  });
+
+  it("PLG-95: no continuation came — after the wait the failed reviewer and its copy go to the archive", async () => {
+    const { reviewer, copyDir } = await reviewedInCopy();
+    await turnEnds(reviewer.agentId, null, "failed", CODEX_OUT);
+    fake.agents.get(reviewer.agentId)!.status = "error";
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(existsSync(copyDir)).toBe(true);
+    expect(fake.archivedAgents).not.toContain(reviewer.agentId);
+    shift = 3 * 60_000;
+    await relay!.reconcileNow();
+    expect(existsSync(copyDir)).toBe(false);
+    expect(fake.archivedWorkspaces).toContain(reviewer.workspaceId);
+    expect(fake.archivedAgents).toContain(reviewer.agentId);
+  });
+
+  it("PLG-95: an agent started by hand on the task stopped on its limit and ZeroSub carried it on — the task is busy, no executor of the relay starts on it, the continuation is a session of the card", async () => {
+    const { make } = board();
+    const work = make("Work");
+    const other = make("Other");
+    await writeConfig({ concurrency: 3 }, { maxAgents: 4 });
+    start();
+    // By hand (or the Telegram bridge on the owner's answer): attached to the task, no run of the relay.
+    const dev = store.tasks.listPresets().find((p) => p.name === "Dev")!;
+    const manual = await domain.delegate({ taskId: work.id, presetId: dev.id }, fake.paseo as never);
+    // The owner put the task back in Todo; the session ran out on its account and ZeroSub carried it on.
+    store.tasks.updateTask(work.id, { status: "todo" });
+    Object.assign(fake.agents.get(manual.threadId)!, { status: "error", lastError: CREDIT });
+    const continuation = zeroSubContinues({ agentId: manual.threadId, workspaceId: manual.workspaceId! }, work.key, work.title);
+
+    await relay!.reconcileNow();
+    // Work is not given out twice; PLG works in its shared folder, so Other waits for the writer too.
+    expect(fake.created.filter((c) => executorsOn(work.key, c))).toHaveLength(0);
+    expect(fake.created.filter((c) => executorsOn(other.key, c))).toHaveLength(0);
+    expect(store.tasks.listTaskThreads(work.id).map((t) => t.threadId)).toEqual(expect.arrayContaining([manual.threadId, continuation.id]));
+    expect(relay!.state.listEvents({ type: "note" }).filter((e) => e.text.includes("запущенного не эстафетой"))).toEqual([
+      expect.objectContaining({ taskId: work.id, text: `${work.key}: продолжение сбойной сессии — агент ${continuation.id} (codex) продолжает агента ${manual.threadId}, запущенного не эстафетой; считаю работой по задаче, второго исполнителя нет.` }),
+    ]);
+    // The next pass: a session of the card, at work — the same, said once.
+    await relay!.reconcileNow();
+    expect(fake.created.filter((c) => executorsOn(work.key, c) || executorsOn(other.key, c))).toHaveLength(0);
+    expect(relay!.state.listEvents({ type: "note" }).filter((e) => e.text.includes("запущенного не эстафетой"))).toHaveLength(1);
+    // It ended its turn: the folder is free, the queue goes on as usual.
+    continuation.status = "idle";
+    await relay!.reconcileNow();
+    expect(fake.created.filter((c) => executorsOn(work.key, c) || executorsOn(other.key, c))).toHaveLength(1);
+  });
+
   it("PLG-111: the executor stopped with «Ждёт», the product comments with --notify and takes waiting off — the old session is not woken; the queue gives the task out as a continuation in its workspace", async () => {
     const { project, make } = board();
     const work = make("Work", "todo", "high");

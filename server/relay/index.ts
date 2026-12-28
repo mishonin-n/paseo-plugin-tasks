@@ -8,6 +8,7 @@ import { upperAnswers } from "./ladder";
 import { flushOutbox, NOTIFY_QUEUED, type Channel } from "./outbox";
 import { notifyRoute, readRelayConfig, labelName, type RelayConfig } from "./config";
 import { resolveBoard } from "./board";
+import { keptForContinuation } from "./continuation";
 import { registerActiveRelay, relayStatus, setRelayPaused, type PassSummary } from "./control";
 import { relayEventsRpc, relaySetPausedRpc, relayStatusRpc } from "../../shared/relay-contract";
 import { relayEventsPage } from "./feed";
@@ -155,7 +156,10 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
     if (!paseo) return false;
     adoptOrphanRuns(deps.store, state);
     // Reviewer copies left by runs that ended without the usual archive (launch error, restart).
+    // A reviewer stopped on its account's limit keeps its copy a while: ZeroSub may carry the check
+    // on there, and the continuation's run takes the copy over (PLG-95).
     for (const run of state.listLeftoverReviewCopies()) {
+      if (keptForContinuation(run, now())) continue;
       if (run.workspaceId) await paseo.workspaces.archive(run.workspaceId).catch(() => null);
       await cleanReviewCopy(state, run);
     }
