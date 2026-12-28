@@ -5,7 +5,7 @@ import { parseRelayConfig, stripJsonComments, type ChainConfig, type RelayConfig
 import { choosePreset } from "../server/relay/choose";
 import { buildQueue, decide, executorDayLimit, pickReviewPreset, type DeferredItem } from "../server/relay/decide";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "../server/relay/model";
-import { handoffInstructions, handoffWakeText, isOwnerYes, ownerAnswerFor, ownerReplyText, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "../server/relay/prompts";
+import { HANDOFF_PLAN_REASON, handoffInstructions, handoffWakeText, isOwnerYes, ownerAnswerFor, ownerReplyText, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "../server/relay/prompts";
 import type { RelayRun, ResumeRow } from "../server/relay/state";
 import { dayKey, inWorkHours } from "../server/relay/time";
 
@@ -461,6 +461,16 @@ describe("relay: handoff", () => {
     const actions = decide(snap({ cfg: config({ planFile: "/tmp/PLAN.md" }), planMtime: 42 }));
     expect(of(actions, "launchHandoff")[0]!.planMtime).toBe(42);
   });
+
+  it("PLG-70: the retry of a handoff woken by the plan still says the plan changed", () => {
+    const failed = run({ role: "handoff", taskId: "t-PLG-1", outcome: "failed", endedAt: iso(MIN), reason: HANDOFF_PLAN_REASON });
+    const seen = { chainId: "factory", asleepSince: null, firstTaskId: null, planMtimeSeen: 42, lastJournal: null, refillSeen: null, ownerSeen: "2026-01-01T00:00:00.000Z", paused: null, pausedAt: null, pausedBy: null };
+    const cfg = config({ planFile: "/tmp/PLAN.md" });
+    const retry = of(decide(snap({ cfg, planMtime: 42, state: seen, taskRuns: new Map([["t-PLG-1", [failed]]]) })), "launchHandoff")[0]!;
+    expect(retry).toMatchObject({ attempt: 2, retryOfRunId: failed.id, planChanged: true });
+    const other = { ...failed, reason: null };
+    expect(of(decide(snap({ cfg, planMtime: 42, state: seen, taskRuns: new Map([["t-PLG-1", [other]]]) })), "launchHandoff")[0]!.planChanged).toBeUndefined();
+  });
 });
 
 describe("relay: review in In Review (§14)", () => {
@@ -852,6 +862,24 @@ describe("relay: fewer handoff launches (PLG-30)", () => {
     const actions = decide(s);
     expect(of(actions, "launchHandoff")).toHaveLength(0);
     expect(of(actions, "journal").some((j) => j.text.startsWith("Передающий не нужен: его выбор PLG-5"))).toBe(true);
+  });
+
+  it("PLG-70: the handoff is told why it was launched, each reason on its own line", () => {
+    const base = { chain: "factory", skill: "ahq-pm", planFile: "/hq/goals.md", projects: ["PLG"], limits: "", board: [], reports: [], queue: [], journal: [] };
+    const reasons = (text: string) => text.split("\n\n").find((part) => part.startsWith("Причина запуска:"))!;
+    const plan = handoffInstructions({ ...base, planChanged: true });
+    expect(reasons(plan)).toBe("Причина запуска:\n- Общий план изменился с прошлого запуска — прочитай его (/hq/goals.md) и паспорта проектов заново, до разбора доски: приоритеты могли смениться.");
+    // The reason comes before the board, so it is read first.
+    expect(plan.indexOf("Причина запуска:")).toBeLessThan(plan.indexOf("Доска ("));
+    const reports = handoffInstructions({ ...base, reports: [{ key: "PLG-5", outcome: "review", body: "Сделано." }, { key: "PLG-6", outcome: "question", body: "Вопрос." }] });
+    expect(reasons(reports)).toBe("Причина запуска:\n- Пришли отчёты: PLG-5, PLG-6 (ниже).");
+    expect(reasons(reports)).not.toContain("план");
+    expect(reasons(handoffInstructions({ ...base, refill: { todo: 1, min: 3 } }))).toBe("Причина запуска:\n- Пополнение Todo: в Todo 1 из 3 (ниже).");
+    expect(reasons(handoffInstructions({ ...base, inbox: ["INB-1 · Идея"] }))).toBe("Причина запуска:\n- Входящие: 1 (ниже).");
+    expect(reasons(handoffInstructions({ ...base, ownerReplies: [{ key: "PLG-9", status: "on_hold", body: "да" }] }))).toBe("Причина запуска:\n- Ответил владелец: PLG-9 (ниже).");
+    expect(reasons(handoffInstructions({ ...base, retry: true }))).toBe("Причина запуска:\n- Повтор: прошлый запуск передающего не удался, сделай его шаг заново.");
+    const all = handoffInstructions({ ...base, planChanged: true, reports: [{ key: "PLG-5", outcome: "review", body: "" }], refill: { todo: 0, min: 3 } });
+    expect(reasons(all).split("\n").map((line) => line.split(":")[0])).toEqual(["Причина запуска", "- Общий план изменился с прошлого запуска — прочитай его (/hq/goals.md) и паспорта проектов заново, до разбора доски", "- Пришли отчёты", "- Пополнение Todo"]);
   });
 
   it("the handoff is told its waiting choice and that In Progress is not a choice", () => {

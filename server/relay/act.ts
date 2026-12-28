@@ -15,7 +15,7 @@ import { describeWorkspace } from "../fork/workspace";
 import type { Preset } from "../types";
 import { labelName, type ChainConfig, type LabelKey, type RelayConfig } from "./config";
 import type { Action, ChainSnapshot } from "./model";
-import { executorInstructions, handoffInstructions, handoffWakeText, leadInstructions, productInstructions, reviewerInstructions, urgentDirectorInstructions, urgentProductInstructions, urgentToDirector } from "./prompts";
+import { HANDOFF_PLAN_REASON, executorInstructions, handoffInstructions, handoffWakeText, leadInstructions, productInstructions, reviewerInstructions, urgentDirectorInstructions, urgentProductInstructions, urgentToDirector } from "./prompts";
 import { STATUS_LABELS } from "../../shared/constants";
 import { RELAY_ACTOR, type EventType, type RelayRun, type RelayState } from "./state";
 import { buildQueue, executorDayLimit } from "./decide";
@@ -500,7 +500,8 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       if (!home) return;
       const preset = presetByName(action.presetName);
       if (!preset) throw new Error(`заготовка «${action.presetName}» не найдена`);
-      const run = state.insertRun({ chainId: chain.id, role: "handoff", taskId: home.id, presetName: preset.name, provider: preset.providerId, attempt: action.attempt });
+      // The run remembers a changed plan, so its retry still says so (PLG-70): planMtimeSeen moves now.
+      const run = state.insertRun({ chainId: chain.id, role: "handoff", taskId: home.id, presetName: preset.name, provider: preset.providerId, attempt: action.attempt, ...(action.planChanged ? { reason: HANDOFF_PLAN_REASON } : {}) });
       if (action.retryOfRunId) state.moveHandedOff(action.retryOfRunId, run.id);
       state.markHandedOff(action.reportRunIds, run.id);
       if (action.planMtime !== null) state.updateChainState(chain.id, { planMtimeSeen: action.planMtime });
@@ -532,6 +533,8 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         inbox: (action.inbox ?? []).map((id) => snapshot.tasks.find((t) => t.id === id)).filter((t): t is NonNullable<typeof t> => Boolean(t)).map((t) => `${t.key} · ${t.title}`),
         // A choice the queue will not start today is not «waiting» (PLG-30).
         pendingFirst: snapshot.tasks.find((t) => t.id === snapshot.state.firstTaskId && t.status === "todo" && executorDayLimit(snapshot, t.id) === null)?.key ?? null,
+        planChanged: action.planChanged === true,
+        retry: Boolean(action.retryOfRunId),
       });
       let started: { threadId: string; workspaceId: string | null };
       const homeStatus = store.tasks.getTask(home.id)?.status;

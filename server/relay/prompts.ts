@@ -245,6 +245,28 @@ export interface HandoffPromptInput {
   ownerReplies?: readonly { key: string; status: string; body: string }[];
   // The last «Первой» that still waits in Todo for a free slot (PLG-30).
   pendingFirst?: string | null;
+  // The plan file changed since the last handoff (PLG-70: the handoff is told to read it again).
+  planChanged?: boolean;
+  // The first attempt of this handoff failed; this is its retry.
+  retry?: boolean;
+}
+
+// The reason of a handoff run woken by a changed plan (relay_runs.reason), read back by its retry.
+export const HANDOFF_PLAN_REASON = "handoff:plan";
+
+// Why the handoff was launched (PLG-70): 27.12 a handoff woken by a changed plan was not told so and
+// did not open the plan. Each reason the code woke it for is named, the changed plan first.
+export function handoffReasons(input: HandoffPromptInput): string[] {
+  return [
+    input.planChanged
+      ? `Общий план изменился с прошлого запуска — прочитай его (${input.planFile ?? "(не задан)"}) и паспорта проектов заново, до разбора доски: приоритеты могли смениться.`
+      : null,
+    input.reports.length > 0 ? `Пришли отчёты: ${input.reports.map((r) => r.key).join(", ")} (ниже).` : null,
+    input.refill ? `Пополнение Todo: в Todo ${input.refill.todo} из ${input.refill.min} (ниже).` : null,
+    input.inbox && input.inbox.length > 0 ? `Входящие: ${input.inbox.length} (ниже).` : null,
+    input.ownerReplies && input.ownerReplies.length > 0 ? `Ответил владелец: ${input.ownerReplies.map((r) => r.key).join(", ")} (ниже).` : null,
+    input.retry ? "Повтор: прошлый запуск передающего не удался, сделай его шаг заново." : null,
+  ].filter((line): line is string => line !== null);
 }
 
 // Todo tasks the queue will not start today are not counted for todoMin (PLG-135).
@@ -257,6 +279,7 @@ export function handoffInstructions(input: HandoffPromptInput): string {
   return [
     `Ты передающий эстафеты «${input.chain}». Работай по навыку \`${input.skill}\`.`,
     `Общий план: ${input.planFile ?? "(не задан)"}. Проекты: ${input.projects.join(", ")}. ${input.limits}`,
+    section("Причина запуска", handoffReasons(input)),
     section("Доска (ключ · статус · приоритет · метки · заголовок)", input.board),
     section("Очередь, как её посчитал код", input.queue),
     ...(input.pendingFirst
