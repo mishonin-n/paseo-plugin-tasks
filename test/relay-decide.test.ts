@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 import { parseRelayConfig, stripJsonComments, type ChainConfig, type RelayConfig } from "../server/relay/config";
 import { choosePreset } from "../server/relay/choose";
-import { buildQueue, decide, executorDayLimit, pickReviewPreset, type DeferredItem } from "../server/relay/decide";
+import { buildQueue, decide, executorDayLimit, pickReviewPreset, WAITS_FOR_PEOPLE, WAITS_FOR_TASK, type DeferredItem } from "../server/relay/decide";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "../server/relay/model";
 import { handoffInstructions, handoffWakeText, isOwnerYes, ownerAnswerFor, ownerReplyText, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "../server/relay/prompts";
 import type { RelayRun, ResumeRow } from "../server/relay/state";
@@ -1733,5 +1733,51 @@ describe("relay: todoMin does not count Todo tasks the queue will not start toda
     expect(prompt).toContain("Пополнение: в Todo 0 из 3 (todoMin); не считаются DST-47, FVP-14 — сегодня их не запустить");
     const plain = handoffInstructions({ chain: "factory", skill: "ahq-pm", planFile: null, projects: ["PLG"], limits: "", board: [], reports: [], queue: [], journal: [], refill: { todo: 1, min: 3 } });
     expect(plain).toContain("Пополнение: в Todo 1 из 3 (todoMin). Перенеси");
+  });
+});
+
+describe("relay: a run that ended waiting does not use up the task's day (PLG-120, live DST-47)", () => {
+  const exec = (taskId: string, minutesAgo: number, patch: Partial<RelayRun>) =>
+    run({ role: "executor", taskId, startedAt: iso(minutesAgo * MIN), endedAt: iso((minutesAgo - 10) * MIN), ...patch });
+  const held = (taskId: string, minutesAgo: number) => exec(taskId, minutesAgo, { outcome: "waiting", detail: WAITS_FOR_PEOPLE });
+
+  it("two runs On Hold for the owner and one report → the rework after the reviewer's return runs today", () => {
+    // DST-47, 28.12: 04:39 and 06:40 waited for the owner's login on his phone, 06:54 reported, the reviewer returned it.
+    const t = task("PLG-47", { labels: ["rework"] });
+    const runs = [held(t.id, 200), held(t.id, 120), exec(t.id, 100, { outcome: "reported" }), run({ role: "reviewer", taskId: t.id, startedAt: iso(50 * MIN), endedAt: iso(40 * MIN), outcome: "returned" })];
+    const s = snap({ tasks: [t], runsToday: runs });
+    expect(executorDayLimit(s, t.id)).toBeNull();
+    expect(buildQueue(s).map((q) => [q.task.key, q.kind])).toEqual([["PLG-47", "executor"]]);
+    const actions = decide(s);
+    expect(of(actions, "launchExecutor").map((a) => a.taskId)).toEqual([t.id]);
+    expect(of(actions, "journal").filter((j) => j.onceKey?.startsWith("day-limit:"))).toEqual([]);
+  });
+
+  it("a run that waited for another task is not counted either; the limit of 3 is still kept", () => {
+    const t = task("PLG-5");
+    const waitedForTask = exec(t.id, 300, { outcome: "waiting", detail: WAITS_FOR_TASK });
+    const reported = [250, 200].map((m) => exec(t.id, m, { outcome: "reported" }));
+    expect(executorDayLimit(snap({ tasks: [t], runsToday: [waitedForTask, ...reported] }), t.id)).toBeNull();
+    // Three runs that did work: the third one closes the day, as before.
+    const third = exec(t.id, 150, { outcome: "reported" });
+    expect(executorDayLimit(snap({ tasks: [t], runsToday: [waitedForTask, ...reported, third] }), t.id)).toBe(
+      "запусков исполнителя сегодня 3 из 3; ещё 1 закончился ожиданием (On Hold или другая задача) — не в счёт",
+    );
+  });
+
+  it("the feed says how many runs the task had today and why the next one waits", () => {
+    const t = task("PLG-5");
+    const runs = [held(t.id, 400), held(t.id, 350), ...[300, 250, 200].map((m) => exec(t.id, m, { outcome: "reported" }))];
+    const actions = decide(snap({ tasks: [t], runsToday: runs }));
+    expect(of(actions, "launchExecutor")).toHaveLength(0);
+    expect(of(actions, "journal").filter((j) => j.onceKey?.startsWith("day-limit:")).map((j) => j.text)).toEqual([
+      "PLG-5: запуск исполнителя отложен до завтра — запусков исполнителя сегодня 3 из 3; ещё 2 закончились ожиданием (On Hold или другая задача) — не в счёт.",
+    ]);
+  });
+
+  it("a «Вопрос:» answered by an agent is still counted: a question and its answer can go round in circles", () => {
+    const t = task("PLG-5");
+    const runs = [300, 250, 200].map((m) => exec(t.id, m, { outcome: "question" }));
+    expect(executorDayLimit(snap({ tasks: [t], runsToday: runs }), t.id)).toBe("запусков исполнителя сегодня 3 из 3");
   });
 });

@@ -1564,32 +1564,51 @@ export function wasNoWork(run: RelayRun): boolean {
   return run.outcome === "failed" && (run.detail ?? "").startsWith("запуск не удался");
 }
 
-// Runs of a role on a task today that count against runsPerTaskPerDay.
-function dayRuns(s: ChainSnapshot, taskId: string, role: "executor" | "reviewer"): number {
+/**
+ * A run that ended waiting (PLG-120): the task went On Hold for people (the owner, third parties —
+ * not a «Вопрос:», that is outcome "question") or stayed in Todo for another task. The run did not
+ * use up its task's day: it does not count against runsPerTaskPerDay. Only people or another task
+ * take it back to work, so this is no circle for the limit to stop; launchesPerDay still counts it.
+ */
+export function endedWaiting(run: RelayRun): boolean {
+  return run.outcome === "waiting";
+}
+
+// Runs of a role on a task today: those that count against runsPerTaskPerDay, and those that ended
+// waiting (not counted, named in the reason).
+function dayRuns(s: ChainSnapshot, taskId: string, role: "executor" | "reviewer"): { counted: number; waited: number } {
   const tz = s.chain.workHours?.timezone ?? "UTC";
   const today = dayKey(s.now, tz);
-  return s.runsToday.filter((r) => r.taskId === taskId && r.role === role && dayKey(r.startedAt, tz) === today && !wasNoWork(r)).length;
+  const runs = s.runsToday.filter((r) => r.taskId === taskId && r.role === role && dayKey(r.startedAt, tz) === today && !wasNoWork(r));
+  const waited = runs.filter(endedWaiting).length;
+  return { counted: runs.length - waited, waited };
+}
+
+function dayLimitReason(who: string, runs: { counted: number; waited: number }, limit: number): string {
+  const waited = runs.waited > 0 ? `; ещё ${runs.waited} закончил${runs.waited === 1 ? "ся" : "ись"} ожиданием (On Hold или другая задача) — не в счёт` : "";
+  return `запусков ${who} сегодня ${runs.counted} из ${limit}${waited}`;
 }
 
 /** Why the queue will not start a reviewer on this task today (runsPerTaskPerDay), or null. */
 export function reviewerDayLimit(s: ChainSnapshot, taskId: string): string | null {
   const limit = s.chain.limits.runsPerTaskPerDay;
   const started = dayRuns(s, taskId, "reviewer");
-  return started >= limit ? `запусков проверяющего сегодня ${started} из ${limit}` : null;
+  return started.counted >= limit ? dayLimitReason("проверяющего", started, limit) : null;
 }
 
 /**
  * Why the queue will not start an executor on this task today, or null: runsPerTaskPerDay is used
  * up, or two executor runs failed today (twoFailures, again tomorrow). One rule for the queue, the
  * handoff's choice and the waiting choice (PLG-30). Refusals and launch errors are not counted
- * against the limit (wasNoWork); launch errors are failures, a provider's refusal for its usage
+ * against the limit (wasNoWork), nor runs that ended waiting for people or another task
+ * (endedWaiting, PLG-120); launch errors are failures, a provider's refusal for its usage
  * limit is not (PLG-80): the task did nothing wrong, and the choice keeps launches off the provider.
  */
 export function executorDayLimit(s: ChainSnapshot, taskId: string): string | null {
   const runs = s.runsToday.filter((r) => r.taskId === taskId && r.role === "executor");
   const limit = s.chain.limits.runsPerTaskPerDay;
   const started = dayRuns(s, taskId, "executor");
-  if (started >= limit) return `запусков исполнителя сегодня ${started} из ${limit}`;
+  if (started.counted >= limit) return dayLimitReason("исполнителя", started, limit);
   if (runs.filter((r) => r.outcome === "failed" && !isLimitRefusal(r)).length >= 2) return "два запуска исполнителя сегодня не удались";
   return null;
 }
