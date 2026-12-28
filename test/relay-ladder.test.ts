@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 import { notifyRoute, parseRelayConfig, type ChainConfig, type RelayConfig } from "../server/relay/config";
 import { decide } from "../server/relay/decide";
-import { productRunOf, productRunReason, questionRemoved, questionSince } from "../server/relay/ladder";
+import { openQuestion, productRunOf, productRunReason, QUESTION_LABEL_ONLY, questionRemoved, questionSince, questionText } from "../server/relay/ladder";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "../server/relay/model";
 import { flushOutbox, initOutbox, putNotice } from "../server/relay/outbox";
 import { ladderAnswer, planOwnerZone } from "../server/relay/prompts";
@@ -482,5 +482,102 @@ describe("ladder: epic plan — the director's «да» approves without the own
     expect(of(remarks, "comment")[0]!.body).toContain("правки к плану (директор");
     const removed = epic(ZONE, [sys("Labels changed to epic, approve by Эстафета", iso(29 * MIN)), sys("Labels changed to epic by You", iso(MIN))], ["epic"]);
     expect(of(decide(snap({ tasks: [removed] })), "setStatus")[0]).toMatchObject({ status: "in_progress" });
+  });
+});
+
+// PLG-103: SRC-17 — the executor did not reproduce the bug (relay-executor, «Если это баг» 4), wrote
+// «Не воспроизводится…» without «Вопрос:», On Hold + question; the relay skipped it and slept.
+describe("ladder: the question label without a «Вопрос:» line still asks (PLG-103)", () => {
+  const withProduct = () => config({ product: { preset: "Product" } });
+  const NOT_REPRODUCED = "Не воспроизводится. Что пробовал: Pixel 7, Android 15, сборка 1.4.2; шаги из описания — пауза срабатывает.";
+  const src17 = (comments: CommentView[] = [comment({ body: NOT_REPRODUCED, createdAt: iso(50 * MIN) })], patch: Partial<TaskView> = {}) =>
+    task("PLG-17", {
+      status: "on_hold",
+      labels: ["bug", "question"],
+      comments: [
+        ...comments,
+        sys("Status changed to On Hold by agent (x)", iso(49 * MIN)),
+        sys("Labels changed to bug, question by agent (x)", iso(49 * MIN)),
+      ],
+      ...patch,
+    });
+
+  it("On Hold + question and a comment without «Вопрос:» → the product of the project is launched with it; one line in the feed", () => {
+    const actions = decide(snap({ cfg: withProduct(), tasks: [src17()] }));
+    expect(of(actions, "launchProduct")).toEqual([expect.objectContaining({ prefix: "PLG", taskIds: ["t-PLG-17"] })]);
+    expect(of(actions, "journal").filter((j) => j.text.includes("метка question без комментария «Вопрос:»"))).toEqual([
+      expect.objectContaining({ taskId: "t-PLG-17", event: "note", text: expect.stringContaining("вопросом считаю последний комментарий") }),
+    ]);
+  });
+
+  it("the label with no comment at all → the product too (the label itself is the question)", () => {
+    const actions = decide(snap({ cfg: withProduct(), tasks: [src17([])] }));
+    expect(of(actions, "launchProduct")).toEqual([expect.objectContaining({ taskIds: ["t-PLG-17"] })]);
+    expect(of(actions, "journal").some((j) => j.text.includes("вопрос — сама метка"))).toBe(true);
+  });
+
+  it("no product preset, or the product ended without an answer → the director's inbox with the comment's text", () => {
+    expect(notices(decide(snap({ tasks: [src17()] })))).toContain("продакта нет, решает директор: (метка question, комментария «Вопрос:» нет — последний комментарий) Не воспроизводится.");
+    const ended = run({ role: "product", taskId: "t-PLG-17", reason: "product:PLG:t-PLG-17", presetName: "Product", startedAt: iso(10 * MIN), endedAt: iso(MIN), outcome: "reported" });
+    const actions = decide(snap({ cfg: withProduct(), tasks: [src17()], taskRuns: new Map([["t-PLG-17", [ended]]]) }));
+    expect(of(actions, "launchProduct")).toHaveLength(0);
+    expect(notices(actions)).toContain("продакт PLG не ответил на вопрос — решает директор: (метка question");
+  });
+
+  it("an old «Вопрос:» answered earlier does not hide a new question by label", () => {
+    const old = [comment({ body: "Вопрос: какой экран первым?", createdAt: iso(58 * MIN) }), director("Продакт: главный", iso(55 * MIN)), comment({ body: NOT_REPRODUCED, createdAt: iso(50 * MIN) })];
+    const actions = decide(snap({ cfg: withProduct(), tasks: [src17(old)] }));
+    expect(of(actions, "launchProduct")).toEqual([expect.objectContaining({ taskIds: ["t-PLG-17"] })]);
+    expect(of(actions, "setStatus")).toHaveLength(0);
+  });
+
+  it("answered after it (the product, the director, the owner) → no product; a role's answer returns it to Todo", () => {
+    const byProduct = decide(snap({ cfg: withProduct(), tasks: [src17([comment({ body: NOT_REPRODUCED, createdAt: iso(50 * MIN) }), director("Продакт: закрыть, не воспроизводится", iso(5 * MIN))])] }));
+    expect(of(byProduct, "launchProduct")).toHaveLength(0);
+    expect(of(byProduct, "setStatus")[0]).toMatchObject({ status: "todo", removeLabels: ["question"] });
+    // The owner's answer wakes the handoff (§10.3), not the product.
+    const byOwner = decide(snap({ cfg: withProduct(), tasks: [src17([comment({ body: NOT_REPRODUCED, createdAt: iso(50 * MIN) }), owner("закрыть", iso(5 * MIN))])] }));
+    expect(of(byOwner, "launchProduct")).toHaveLength(0);
+  });
+
+  it("the label put by the relay itself (the third return → the director) does not wake the product", () => {
+    const third = task("PLG-17", {
+      status: "on_hold",
+      labels: ["question"],
+      comments: [
+        comment({ body: "Вердикт: вернуть — пустой ввод не покрыт", createdAt: iso(12 * MIN) }),
+        sys("Status changed to On Hold by Эстафета", iso(10 * MIN)),
+        sys("Labels changed to question by Эстафета", iso(10 * MIN)),
+        comment({ kind: "system", authorName: "Эстафета", body: "Эстафета: третий возврат — решение за директором.", createdAt: iso(10 * MIN) }),
+      ],
+    });
+    const actions = decide(snap({ cfg: withProduct(), tasks: [third] }));
+    expect(of(actions, "launchProduct")).toHaveLength(0);
+    expect(of(actions, "notify")).toHaveLength(0);
+  });
+
+  it("the label alone next to owner or approve (waiting for the owner, acceptance up the ladder) wakes nobody", () => {
+    for (const labels of [["owner", "question"], ["approve", "question", "task"]]) {
+      const actions = decide(snap({ cfg: withProduct(), tasks: [src17(undefined, { labels })] }));
+      expect(of(actions, "launchProduct")).toHaveLength(0);
+      expect(of(actions, "notify")).toHaveLength(0);
+    }
+    // A «Вопрос:» line still goes to the product, as before.
+    const line = src17([comment({ body: "Вопрос: закрыть?", createdAt: iso(50 * MIN) })], { labels: ["owner", "question"] });
+    expect(of(decide(snap({ cfg: withProduct(), tasks: [line] })), "launchProduct")).toHaveLength(1);
+  });
+
+  it("openQuestion: a «Вопрос:» line first, else the last own comment, else the label", () => {
+    const cfg = config();
+    const line = src17([comment({ body: "Вопрос: продакту — не воспроизводится. Закрыть?", createdAt: iso(50 * MIN) })]);
+    expect(openQuestion(cfg, [line], line, "question")).toMatchObject({ by: "line" });
+    expect(questionText(openQuestion(cfg, [line], line, "question")!)).toBe("продакту — не воспроизводится. Закрыть?");
+    const plain = src17();
+    expect(openQuestion(cfg, [plain], plain, "question")).toMatchObject({ by: "comment", comment: { body: NOT_REPRODUCED } });
+    const bare = src17([]);
+    expect(openQuestion(cfg, [bare], bare, "question")).toMatchObject({ by: "label", comment: { body: QUESTION_LABEL_ONLY, createdAt: iso(49 * MIN) } });
+    // «К директору:» from the product is not the question.
+    const passed = src17([comment({ body: NOT_REPRODUCED, createdAt: iso(50 * MIN) }), director("К директору: решить, закрывать ли", iso(5 * MIN))]);
+    expect(openQuestion(cfg, [passed], passed, "question")!.comment.body).toBe(NOT_REPRODUCED);
   });
 });

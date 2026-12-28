@@ -5,7 +5,7 @@ import { choosePreset, type PresetRequest } from "./choose";
 import { labelName, projectLimit, type LabelKey } from "./config";
 import { agentLabel, continuationOf, continuationsOf, isAtWork, turnOf } from "./continuation";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "./model";
-import { isOwnerComment, isQuestionComment, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, leadQuestion, leadRunOf, ownerAnswers, planDecision, productRunOf, QUESTION_LINE, questionRemoved, questionSince, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type UrgentStage } from "./ladder";
+import { isOwnerComment, isQuestionComment, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, leadQuestion, leadRunOf, ownerAnswers, planDecision, openQuestion, productRunOf, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type UrgentStage } from "./ladder";
 import { isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
 import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
 
@@ -860,7 +860,7 @@ export function decide(s: ChainSnapshot): Action[] {
     return of !== null && of.prefix === prefix && of.taskIds.includes(taskId);
   };
   const productQuestions = new Map<string, TaskView[]>();
-  const askedOf = new Map<string, CommentView>();
+  const askedOf = new Map<string, OpenQuestion>();
   const short = (text: string) => {
     const line = text.split(/\r?\n/).find((l) => l.trim())?.trim() ?? "";
     return line.length > 200 ? `${line.slice(0, 200)}…` : line;
@@ -869,8 +869,10 @@ export function decide(s: ChainSnapshot): Action[] {
     if (touched.has(task.id) || !inChain(task) || !has(task, "question") || ["backlog", "done", "canceled"].includes(task.status)) continue;
     // An urgent case goes its own faster way (above); its product sees the question too.
     if (urgentTasks.has(task.id)) continue;
-    const asked = task.comments.filter(isQuestionComment).at(-1);
-    const since = asked?.createdAt ?? questionSince(task, questionLabel);
+    // The open question (PLG-103): a «Вопрос:» line, else the label alone — the last own comment or a stand-in.
+    const open = openQuestion(config, s.tasks, task, questionLabel);
+    const lastLine = task.comments.filter(isQuestionComment).at(-1);
+    const since = open?.comment.createdAt ?? lastLine?.createdAt ?? questionSince(task, questionLabel);
     const up = task.comments.filter((c) => c.kind !== "system" && c.createdAt >= since && toDirector(c.body) !== null).at(-1);
     if (up) {
       if (upperAnswers(config, s.tasks, task, up.createdAt, "accept").length === 0) {
@@ -878,13 +880,24 @@ export function decide(s: ChainSnapshot): Action[] {
       }
       continue;
     }
-    if (!asked || upperAnswers(config, s.tasks, task, asked.createdAt, "answer").length > 0) continue;
-    const text = short(asked.body.replace(QUESTION_LINE, ""));
+    if (!open) continue;
+    // The label alone with owner or approve: the case already waits for the owner or for acceptance up the ladder.
+    if (open.by !== "line" && (has(task, "owner") || has(task, "approve"))) continue;
+    const asked = open.comment;
+    const text = short(questionText(open));
     if (has(task, "epic")) {
       decision(task, `вопрос ведущего эпика — решает директор: ${text}`, `notify:question:${asked.id}`);
       continue;
     }
     if (s.openRuns.some((r) => r.taskId === task.id && r.role !== "product")) continue;
+    if (open.by !== "line") {
+      journal(
+        `${task.key}: метка question без комментария «Вопрос:» — ${open.by === "comment" ? "вопросом считаю последний комментарий" : "комментариев нет, вопрос — сама метка"}.`,
+        `question-unmarked:${asked.id}`,
+        "note",
+        task.id,
+      );
+    }
     const prefix = task.prefix.toUpperCase();
     // Only the runs that were given this question (PLG-49 check): a run on another task of the
     // project is not an attempt at this one.
@@ -899,7 +912,7 @@ export function decide(s: ChainSnapshot): Action[] {
       decision(task, `продакт ${prefix} дважды не справился — вопрос решает директор: ${text}`, `notify:question:${asked.id}`);
       continue;
     }
-    askedOf.set(task.id, asked);
+    askedOf.set(task.id, open);
     productQuestions.set(prefix, [...(productQuestions.get(prefix) ?? []), task]);
   }
 
@@ -1190,12 +1203,12 @@ export function decide(s: ChainSnapshot): Action[] {
   // ── Product launches (PLG-49): not an executor's slot, counted in launchesPerDay and maxAgents ──
   for (const [prefix, list] of productQuestions) {
     if (productOpen.has(prefix)) continue;
-    const failedBefore = productRuns.filter((r) => r.outcome === "failed" && list.some((t) => givenTo(r, prefix, t.id) && r.startedAt >= askedOf.get(t.id)!.createdAt));
+    const failedBefore = productRuns.filter((r) => r.outcome === "failed" && list.some((t) => givenTo(r, prefix, t.id) && r.startedAt >= askedOf.get(t.id)!.comment.createdAt));
     const attempt = failedBefore.length > 0 ? 2 : 1;
     const choice = choosePreset({ role: "product", prefix, attempt, previous: failedBefore.at(-1)?.presetName ?? null }, chooseCtx);
     if (typeof choice === "string") {
       journal(`${prefix}: нет заготовки продакта (presets.product) — вопросы идут директору.`, `noproduct:${prefix}:${today}`, "error");
-      for (const task of list) decision(task, `вопрос — продакта нет, решает директор: ${short(askedOf.get(task.id)!.body.replace(QUESTION_LINE, ""))}`, `notify:question:${askedOf.get(task.id)!.id}`);
+      for (const task of list) decision(task, `вопрос — продакта нет, решает директор: ${short(questionText(askedOf.get(task.id)!))}`, `notify:question:${askedOf.get(task.id)!.comment.id}`);
       continue;
     }
     if (paused) blocked.add("paused");
