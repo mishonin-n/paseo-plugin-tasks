@@ -850,6 +850,24 @@ describe("relay flow", () => {
     expect(reviewersOf()).toHaveLength(1);
   });
 
+  it("PLG-95: the pass comes after the wait (a slow pass, a restart) while the continuation works — its copy and workspace stay, the continuation gets the run", async () => {
+    const { work, reviewer, copyDir, failedRun } = await reviewedInCopy();
+    await turnEnds(reviewer.agentId, null, "failed", CODEX_OUT);
+    await relay!.reconcileNow(); // only the failure is seen
+    const continuation = zeroSubContinues(reviewer, work.key, work.title);
+    shift = 3 * 60_000; // the wait is over before the next pass
+    await relay!.reconcileNow();
+    expect(existsSync(copyDir)).toBe(true);
+    expect(fake.archivedWorkspaces).not.toContain(reviewer.workspaceId);
+    expect(reviewersOf()).toHaveLength(1);
+    expect(relay!.state.listOpenRuns().find((r) => r.taskId === work.id)).toMatchObject({ role: "reviewer", agentId: continuation.id, reviewCopy: failedRun.reviewCopy });
+    expect(relay!.state.getRun(failedRun.id)!.reviewCopy).toBeNull();
+    shift = 10 * 60_000;
+    await relay!.reconcileNow();
+    expect(existsSync(copyDir)).toBe(true);
+    expect(reviewersOf()).toHaveLength(1);
+  });
+
   it("PLG-95: no continuation came — after the wait the failed reviewer and its copy go to the archive", async () => {
     const { reviewer, copyDir } = await reviewedInCopy();
     await turnEnds(reviewer.agentId, null, "failed", CODEX_OUT);

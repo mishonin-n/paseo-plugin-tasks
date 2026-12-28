@@ -8,7 +8,7 @@ import { upperAnswers } from "./ladder";
 import { flushOutbox, NOTIFY_QUEUED, type Channel } from "./outbox";
 import { notifyRoute, readRelayConfig, labelName, type RelayConfig } from "./config";
 import { resolveBoard } from "./board";
-import { keptForContinuation } from "./continuation";
+import { continuationsOf, keptForContinuation } from "./continuation";
 import { registerActiveRelay, relayStatus, setRelayPaused, type PassSummary } from "./control";
 import { relayEventsRpc, relaySetPausedRpc, relayStatusRpc } from "../../shared/relay-contract";
 import { relayEventsPage } from "./feed";
@@ -155,11 +155,15 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
     }
     if (!paseo) return false;
     adoptOrphanRuns(deps.store, state);
+    // Read before the clean-up below: a copy a continuation works in is not left over (PLG-95).
+    const live = await loadLiveAgents(paseo);
     // Reviewer copies left by runs that ended without the usual archive (launch error, restart).
     // A reviewer stopped on its account's limit keeps its copy a while: ZeroSub may carry the check
-    // on there, and the continuation's run takes the copy over (PLG-95).
+    // on there, and the continuation's run takes the copy over (PLG-95). Once a continuation is
+    // there, the copy stays however late the pass comes (a slow pass, a restart of the daemon):
+    // the decider gives the continuation its run, and the copy goes with it.
     for (const run of state.listLeftoverReviewCopies()) {
-      if (keptForContinuation(run, now())) continue;
+      if (keptForContinuation(run, now()) || continuationsOf(live, run.agentId).length > 0) continue;
       if (run.workspaceId) await paseo.workspaces.archive(run.workspaceId).catch(() => null);
       await cleanReviewCopy(state, run);
     }
@@ -171,7 +175,6 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
     }
     // Every provider's quota, for reports and `paseo-tasks relay quota` (PLG-81). Never stops the pass.
     await writeQuota(paseo).catch((error: unknown) => log(`quota.json не записан: ${error instanceof Error ? error.message : String(error)}`));
-    const live = await loadLiveAgents(paseo);
     await confirmRunAgents(paseo, live, state.listOpenRuns().map((r) => r.agentId).filter((id): id is string => Boolean(id)));
     let changed = false;
     for (const listed of config.chains) {
