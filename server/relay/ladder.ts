@@ -67,6 +67,12 @@ export interface UpperAnswer {
   who: string;
 }
 
+// A «Вопрос:» comment: someone's below, or the relay's own (a launch it refused over the task's
+// settings, PLG-102). Other system comments (status and label lines) are never questions.
+export function isQuestionComment(comment: CommentView): boolean {
+  return QUESTION_LINE.test(comment.body) && (comment.kind !== "system" || comment.authorName === RELAY_AUTHOR_NAME);
+}
+
 // The owner writes from the app ("You") or by Telegram (the bridge's comment header).
 export function isOwnerComment(comment: CommentView): boolean {
   return (comment.kind === "user" && comment.authorName === "You") || comment.body.startsWith("**Владелец ответил в Telegram**");
@@ -160,7 +166,7 @@ export function questionRemoved(task: TaskView, questionLabel: string, seen = fa
   const fromCreation = onHoldSinceCreation(task);
   const held = lastOnHold(task) ?? (fromCreation ? task.createdAt : null);
   if (!held) return null;
-  const asked = task.comments.some((c) => c.kind !== "system" && QUESTION_LINE.test(c.body)) || (task.description ?? "").split(/\r?\n/).some((l) => QUESTION_LINE.test(l));
+  const asked = task.comments.some(isQuestionComment) || (task.description ?? "").split(/\r?\n/).some((l) => QUESTION_LINE.test(l));
   let had = fromCreation && (seen || asked);
   let removed: { author: string; at: string } | null = null;
   for (const change of labelChanges(task)) {

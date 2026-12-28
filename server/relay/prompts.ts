@@ -107,6 +107,8 @@ export interface ExecutorPromptInput {
   baseBranch?: string | null;
   // The exact ref the relay branched the task worktree from (PLG-89), when the task names its base.
   baseRef?: string | null;
+  // The executor works in the project's shared folder, not a worktree the relay branched (PLG-102).
+  sharedFolder?: boolean;
   chain: string;
   key: string;
   skill: string;
@@ -123,7 +125,10 @@ const RESUME_REASONS: Record<string, string> = {
 
 export function executorInstructions(input: ExecutorPromptInput): string {
   const out = [`Задача ${input.key}, эстафета «${input.chain}». Работай по навыку \`${input.skill}\`.`];
-  if (input.baseBranch) out.push(`Базовая ветка задачи: ${input.baseBranch}${input.baseRef ? ` (эстафета взяла её как ${input.baseRef})` : ""}. Новую ветку начинай от неё; продолжение веди в существующей ветке задачи. В базовую ветку не вливай без отдельного разрешения задачи.`);
+  if (input.baseBranch && input.sharedFolder) {
+    const ref = input.baseRef ?? input.baseBranch;
+    out.push(`Базовая ветка задачи: ${input.baseBranch}${input.baseRef ? ` (эстафета взяла её как ${input.baseRef})` : ""}. Отдельного worktree нет: ты в общей папке проекта, и ветку от базы эстафета не создавала. Ветки задачи ещё нет — создай её сам от базы (\`git switch -c <ветка задачи> ${ref}\`); есть — продолжай её. Чужие ветки и незакоммиченные чужие изменения в общей папке не трогай. Проверяющий сравнит работу с этой базой. В базовую ветку не вливай без отдельного разрешения задачи.`);
+  } else if (input.baseBranch) out.push(`Базовая ветка задачи: ${input.baseBranch}${input.baseRef ? ` (эстафета взяла её как ${input.baseRef})` : ""}. Новую ветку начинай от неё; продолжение веди в существующей ветке задачи. В базовую ветку не вливай без отдельного разрешения задачи.`);
   if (input.retryError) {
     out.push(`Это повтор: прошлая попытка упала с ошибкой «${input.retryError}».`);
   }
@@ -192,7 +197,7 @@ function copyLines(repos: readonly CopiedRepo[]): string[] {
 // on would put the base's own commits into the task's diff (PLG-89 review rounds 2 and 3).
 function baseLine(branch: string, ref: string | null, start: string | null, error: string | null): string {
   if (ref && start) {
-    const from = ref === start ? "это коммит, от которого эстафета создала ветку исполнителя" : `ветка исполнителя начата от ${start}, потом в неё взяли более новую базу`;
+    const from = ref === start ? "это коммит базы на старте исполнителя" : `ветка исполнителя начата от ${start}, потом в неё взяли более новую базу`;
     return `Базовая ветка задачи: ${branch}. Точка сравнения — ${ref}: ${from}. Сравни изменения через git diff ${ref}...HEAD и git log ${ref}..HEAD; саму ветку базы вместо него не подставляй — она могла уйти вперёд.`;
   }
   if (ref) return `Базовая ветка задачи: ${branch}. Коммит старта исполнителя не записан, эстафета берёт базу как ${ref}. Сравни изменения через git diff ${ref}...HEAD и git log ${ref}..HEAD; другой ref базы не подставляй.`;

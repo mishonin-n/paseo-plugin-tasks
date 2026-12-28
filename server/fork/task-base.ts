@@ -54,6 +54,12 @@ export async function resolveTaskBase(root: string, branch: string): Promise<str
   return remote;
 }
 
+// The commit a ref points at now, or null (PLG-102: the base's commit when an executor starts in a
+// shared folder and branches off it itself).
+export async function refCommit(root: string, ref: string): Promise<string | null> {
+  return git(root, ["rev-parse", "--verify", "-q", `${ref}^{commit}`]).catch(() => null) || null;
+}
+
 // The commit a task worktree was created at: the oldest entry of its own HEAD reflog. Read from the
 // worktree, not from the base ref: Paseo fetches an origin base while creating the worktree, and
 // both base refs may move afterwards (PLG-89 review round 3).

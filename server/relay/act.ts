@@ -6,8 +6,8 @@ import type { TasksApiStore, TasksDomain } from "../domain";
 import { join } from "node:path";
 import { copyHeads, createReviewCopy, findReviewTargets, removeReviewCopy, type ReviewCopy } from "../fork/review-copy";
 import { agentLabel } from "./continuation";
-import { leadRunReason, productRunReason, URGENT_LINE, urgentRunReason } from "./ladder";
-import { resolveTaskBase, reviewBase, taskBaseBranch, worktreeStart } from "../fork/task-base";
+import { isQuestionComment, leadRunReason, productRunReason, URGENT_LINE, urgentRunReason } from "./ladder";
+import { refCommit, resolveTaskBase, reviewBase, taskBaseBranch, worktreeStart } from "../fork/task-base";
 import { reviewSource, taskProjectRoot } from "./review-source";
 import { putNotice } from "./outbox";
 import { loadLiveAgents } from "./snapshot";
@@ -333,22 +333,30 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       if (!preset) throw new Error(`заготовка «${action.presetName}» не найдена`);
       let baseBranch: string | null;
       let baseRef: string | null = null;
+      let baseCommit: string | null = null;
+      // A preset without worktrees works in the project's shared folder (PLG-102): the task's base is
+      // then where the executor starts its branch and what the reviewer diffs from, not a new worktree.
+      const sharedFolder = preset.environmentKind !== "new-worktree";
       let forkWorktreeSource: { kind: "worktree"; cwd: string; action: "branch-off"; baseBranch: string; worktreeSlug: string } | undefined;
       try {
         baseBranch = taskBaseBranch(current.description);
         if (baseBranch) {
-          if (preset.environmentKind !== "new-worktree") throw new Error("Для указанной базы нужна заготовка с окружением new-worktree");
           const root = await taskProjectRoot(paseo, store, current.id);
           if (!root) throw new Error("Не найден репозиторий проекта для базовой ветки");
           baseRef = await resolveTaskBase(root, baseBranch);
-          forkWorktreeSource = { kind: "worktree", cwd: root, action: "branch-off", baseBranch: baseRef, worktreeSlug: current.key.toLowerCase() };
+          if (sharedFolder) baseCommit = await refCommit(root, baseRef);
+          else forkWorktreeSource = { kind: "worktree", cwd: root, action: "branch-off", baseBranch: baseRef, worktreeSlug: current.key.toLowerCase() };
         }
       } catch (error) {
-        const body = `${current.key}: исполнитель не запущен — ${(error as Error).message}. Исправьте строку «База:» или заготовку и верните задачу в Todo.`;
-        // A configuration error must not burn provider retries or block the queue.
+        // A launch refused over the task's own settings goes up the ladder like any question (PLG-102):
+        // «Вопрос:» + question wakes the product of the project on the next pass. It must not burn
+        // provider retries or block the queue, nor sit On Hold with nobody to wake.
+        const reason = (error as Error).message;
+        const prefix = current.key.split("-")[0]!.toUpperCase();
+        const body = `Вопрос: продакту ${prefix} — исполнитель ${current.key} не запущен: ${reason}. Исправьте строку «База: <ветка>» в описании задачи (ветка должна быть локально или в origin репозитория проекта) или уберите её, чтобы взять базу заготовки; затем ответьте «Продакт: …» и верните задачу в Todo.`;
+        await perform({ kind: "setStatus", taskId: current.id, status: "on_hold", addLabels: ["question"] }, ctx, journal);
         store.tasks.createComment({ taskId: current.id, kind: "system", authorName: RELAY_AUTHOR, presetName: null, threadId: null, body });
-        await perform({ kind: "setStatus", taskId: current.id, status: "on_hold" }, ctx, journal);
-        journal(body, undefined, { type: "error", taskId: current.id });
+        journal(`${current.key}: исполнитель не запущен — ${reason}. Вопрос продакту ${prefix}, задача On Hold с меткой ${labelName(config, "question")}.`, undefined, { type: "error", taskId: current.id });
         return false;
       }
       const run = state.insertRun({ chainId: chain.id, role: "executor", taskId: current.id, presetName: preset.name, provider: preset.providerId, attempt: action.attempt, reason: action.reason });
@@ -362,6 +370,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         skill: config.skills.executor,
         baseBranch: baseBranch ?? preset.baseBranch,
         baseRef,
+        sharedFolder: Boolean(baseBranch) && sharedFolder,
         retryError: action.retryError ?? null,
         resume: resume && resume.reason !== "retry" ? { reason: resume.reason, reportCommentId: resume.reportCommentId, note: resume.note, sameWorkspace } : null,
       });
@@ -389,8 +398,9 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       state.setRunAgent(run.id, { agentId: started.threadId, workspaceId: started.workspaceId, provider: used.providerId, presetName: used.name });
       if (baseBranch) {
         // The reviewer diffs from this commit: the base refs may move while the task is in work.
-        const place = started.workspaceId ? await describeWorkspace(paseo, started.workspaceId) : null;
-        const start = place?.kind === "worktree" && place.directory ? await worktreeStart(place.directory) : null;
+        // In a shared folder the executor branches off the base itself — the base's commit at launch.
+        const place = !sharedFolder && started.workspaceId ? await describeWorkspace(paseo, started.workspaceId) : null;
+        const start = sharedFolder ? baseCommit : place?.kind === "worktree" && place.directory ? await worktreeStart(place.directory) : null;
         if (start) state.setRunBase(run.id, baseBranch, start);
         else journal(`${current.key}: коммит старта от базы ${baseBranch} прочитать не удалось — проверяющий получит саму ветку.`, `base-start:${run.id}`, { type: "error", taskId: current.id });
       }
@@ -551,7 +561,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       if (!preset) throw new Error(`заготовка «${action.presetName}» не найдена`);
       const run = state.insertRun({ chainId: chain.id, role: "product", taskId: first.id, presetName: preset.name, provider: preset.providerId, attempt: action.attempt, reason: productRunReason(action.prefix, questions.map((t) => t.id)) });
       const asked = (t: (typeof questions)[number]) =>
-        t.comments.filter((c) => c.kind !== "system" && /^[\s*_]*Вопрос[\s*_]*:/i.test(c.body)).at(-1)?.body ?? "(комментарий «Вопрос:» не найден — прочитай задачу)";
+        t.comments.filter(isQuestionComment).at(-1)?.body ?? "(комментарий «Вопрос:» не найден — прочитай задачу)";
       const extra = productInstructions({
         chain: chain.id,
         skill: config.skills.lead,
