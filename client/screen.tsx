@@ -342,6 +342,8 @@ function TasksBoardAndListShell({
         { key: "waiting", status: "in_progress", label: "Waiting for approval" },
         { key: "failed", status: "canceled", label: "Agent failed" },
         { key: "stopped", status: "in_progress", label: "Stopped" },
+        // fork: unanswered comment (FORK.md)
+        { key: "comment", status: "on_hold", label: "Комментарий без адресата" },
         { key: "review", status: "in_review", label: "In review" },
         { key: "idea", status: "backlog", label: "Ideas" },
       ] as const

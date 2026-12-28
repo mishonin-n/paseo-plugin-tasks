@@ -14,6 +14,7 @@ import {
 } from "../shared/contract";
 import { initializeTasksSchema } from "./schema";
 import { markLowerBound } from "./fork/turn-mark"; // fork: turn marks (FORK.md)
+import { UNANSWERED_ATTENTION, UNANSWERED_COMMENT_SQL } from "./fork/unanswered"; // fork: unanswered comment (FORK.md)
 import type { PluginDatabase } from "./sqlite";
 import type {
   Attachment,
@@ -406,6 +407,7 @@ const TASK_ATTENTION_COLUMN = `
       WHERE tt.task_id = t.id AND tt.live_status = 'failed'
     ) THEN 'failed'
     WHEN t.status = 'in_progress' AND t.stopped_since IS NOT NULL THEN 'stopped'
+    WHEN ${UNANSWERED_COMMENT_SQL} THEN '${UNANSWERED_ATTENTION}' -- fork: unanswered comment (FORK.md)
   END AS attention
 `;
 
@@ -1076,7 +1078,8 @@ export function createTasksStore(db: PluginDatabase) {
             AND (tt.waiting_since IS NOT NULL OR tt.live_status = 'failed')
         ))
         OR (t.status = 'in_progress' AND t.stopped_since IS NOT NULL)
-      )`);
+        OR ${UNANSWERED_COMMENT_SQL}
+      )`); // fork: unanswered comment (FORK.md)
     } else {
       // Proposed ideas stay out of the board until the user accepts them.
       clauses.push("t.idea = 0");

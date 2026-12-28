@@ -266,6 +266,8 @@ const MIGRATIONS = [
 const FORK_COLUMNS = [
   { table: "presets", column: "fallback_preset_ids", definition: "TEXT" },
   { table: "presets", column: "quota_source_id", definition: "TEXT" },
+  // fork: unanswered comment (FORK.md)
+  { table: "tasks", column: "unanswered_comment_id", definition: "TEXT" },
 ] as const;
 
 function ensureForkColumns(db: PluginDatabase): void {
