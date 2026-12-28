@@ -5,7 +5,7 @@ import { choosePreset, type PresetRequest } from "./choose";
 import { labelName, projectLimit, type LabelKey } from "./config";
 import { agentLabel, continuationOf, continuationsOf, isAtWork, turnOf } from "./continuation";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "./model";
-import { isOwnerComment, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, leadQuestion, leadRunOf, ownerAnswers, planDecision, productRunOf, QUESTION_LINE, questionRemoved, questionSince, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type UrgentStage } from "./ladder";
+import { isOwnerComment, isQuestionComment, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, leadQuestion, leadRunOf, ownerAnswers, planDecision, productRunOf, QUESTION_LINE, questionRemoved, questionSince, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type UrgentStage } from "./ladder";
 import { isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
 import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
 
@@ -869,7 +869,7 @@ export function decide(s: ChainSnapshot): Action[] {
     if (touched.has(task.id) || !inChain(task) || !has(task, "question") || ["backlog", "done", "canceled"].includes(task.status)) continue;
     // An urgent case goes its own faster way (above); its product sees the question too.
     if (urgentTasks.has(task.id)) continue;
-    const asked = task.comments.filter((c) => c.kind !== "system" && QUESTION_LINE.test(c.body)).at(-1);
+    const asked = task.comments.filter(isQuestionComment).at(-1);
     const since = asked?.createdAt ?? questionSince(task, questionLabel);
     const up = task.comments.filter((c) => c.kind !== "system" && c.createdAt >= since && toDirector(c.body) !== null).at(-1);
     if (up) {

@@ -99,14 +99,19 @@ relay.json `paused` is only the default). It watches task changes by wrapping me
 A standalone `База: integration/android` line in a task description overrides the executor
 preset's base. Omit it to keep preset behavior. The value may be backtick-quoted; fenced code,
 comments and parent epics are not configuration. One declaration only, short branch name without
-`origin/` or `refs/`. This requires a `new-worktree` executor preset.
+`origin/` or `refs/`. With a `new-worktree` executor preset the task worktree is branched from it;
+with a preset that works in the project's shared folder (PLG-102) the executor is launched there as
+without the line, told to branch off the base itself (`git switch -c <task branch> <ref>`), and the
+base's commit at launch is recorded as the start the reviewer diffs from.
 
 `server/fork/task-base.ts` validates branch names and resolves local heads first (unless the local
 head is only behind the cached origin ref — then origin; no fetch for that check), then cached
 origin refs; uncached origin branches are checked and fetched by exact ref. Missing/invalid bases
-stop before any workspace, agent or run is created: a task comment and error feed event explain
-why, the task goes On Hold so it does not block the queue; fix the declaration/preset and return
-it to Todo. No provider retry is consumed. `act.ts` passes the explicit worktree source through
+stop before any workspace, agent or run is created. The refusal goes up the ladder (PLG-102): the
+relay's own comment «Вопрос: продакту KEY — исполнитель … не запущен: <причина>…», the `question`
+label and On Hold, plus an error feed event; the next pass wakes the product of the project with it
+(`isQuestionComment` in `ladder.ts` counts the relay's system comments that start with «Вопрос:»).
+The product fixes the line and answers «Продакт: …» → Todo. No provider retry is consumed. `act.ts` passes the explicit worktree source through
 `forkTaskWorkspace`'s existing merge point, leaving `server/domain.ts` untouched. Existing task
 workspaces are retained for retries and reworks. Executor and reviewer prompts name the base.
 At launch the relay records the commit the task worktree was created at (`worktreeStart`: the oldest

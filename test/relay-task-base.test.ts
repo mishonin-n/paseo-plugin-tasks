@@ -10,6 +10,7 @@ import { act, type ActContext } from "../server/relay/act";
 import { parseRelayConfig } from "../server/relay/config";
 import { createRelayState } from "../server/relay/state";
 import { buildSnapshot } from "../server/relay/snapshot";
+import { decide } from "../server/relay/decide";
 import { resolveTaskBase, taskBaseBranch } from "../server/fork/task-base";
 
 const git = (root: string, ...args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -79,7 +80,7 @@ describe("relay task base integration", () => {
     if (parsed.status !== "ok") throw new Error(JSON.stringify(parsed));
     const config = parsed.config; const chain = config.chains[0]!; const now = Date.now();
     const snapshot = await buildSnapshot({ store, state, config, chain, now, live: new Map(), gitHead: async () => null, accountRoom: async () => null });
-    ctx = { store, domain, state, config, chain, now, snapshot, paseo: paseo as never, log: () => {} };
+    ctx = { store, domain, state, config, chain, now, snapshot, paseo: paseo as never, log: (...a: unknown[]) => { if (process.env.DBG) console.log(...a); } };
   });
   afterEach(() => { store?.db.close(); rmSync(temp, { recursive: true, force: true }); });
   function task(description = "") {
@@ -87,6 +88,10 @@ describe("relay task base integration", () => {
     if (!result.ok) throw new Error("task failed");
     return result.task;
   }
+  const labelsOf = (id: string) => {
+    const names = new Map(domain.listLabels({ projectId }).labels.map((l) => [l.id, l.name]));
+    return store.tasks.listTaskLabels(id).map((l) => names.get(l.labelId));
+  };
   const launch = (id: string) => act([{ kind: "launchExecutor", taskId: id, presetName: "Dev", attempt: 1, reason: "queue", urgent: false }], ctx);
 
   it("starts from integration/android, reuses task branch, and reviews only its diff", async () => {
@@ -251,18 +256,56 @@ describe("relay task base integration", () => {
     const t = task(description); await launch(t.id);
     expect(starts).toHaveLength(0); expect(sources).toHaveLength(0); expect(state.listRunsForTask(t.id)).toHaveLength(0);
     expect(store.tasks.getTask(t.id)?.status).toBe("on_hold");
-    expect(store.tasks.listComments(t.id).some((c) => c.body.includes("исполнитель не запущен"))).toBe(true);
+    // PLG-102: not a bare On Hold — a «Вопрос:» to the product of the project and the question label.
+    expect(store.tasks.listComments(t.id).some((c) => /^Вопрос: продакту TST — исполнитель TST-\d+ не запущен/.test(c.body))).toBe(true);
+    expect(labelsOf(t.id)).toContain("question");
     expect(state.listEvents({ type: "error" }).some((e) => e.taskId === t.id && e.text.includes("исполнитель не запущен"))).toBe(true);
+  });
+  // PLG-102: the refusal wakes somebody — the next pass launches the product of the project with that question.
+  it("a launch refused over a missing base wakes the product of the project on the next pass", async () => {
+    const home = domain.createTask({ projectId, title: "Home", description: "", status: "in_progress" });
+    if (!home.ok) throw new Error("home failed");
+    const t = task("База: missing"); await launch(t.id);
+    const parsed = parseRelayConfig(JSON.stringify({ version: 1, chains: [{ id: "test", mode: "live", projects: ["TST"], homeTask: home.task.key, handoff: { preset: "Dev" }, product: { preset: "Review" }, executors: { TST: { preset: "Dev", reviewPresets: ["Review"] } } }] }));
+    if (parsed.status !== "ok") throw new Error(JSON.stringify(parsed));
+    const config = parsed.config; const chain = config.chains[0]!;
+    const snapshot = await buildSnapshot({ store, state, config, chain, now: Date.now() + 60_000, live: new Map(), gitHead: async () => null, accountRoom: async () => null });
+    const actions = decide(snapshot);
+    const product = actions.filter((a) => a.kind === "launchProduct");
+    expect(product).toEqual([expect.objectContaining({ prefix: "TST", taskIds: [t.id] })]);
+    expect(actions.filter((a) => a.kind === "launchExecutor")).toHaveLength(0);
+    // The product is told the relay's question.
+    await act(product, { ...ctx, config, chain, snapshot });
+    expect(starts).toHaveLength(1);
+    expect(starts[0]!.prompt).toContain("Ты — продакт TST");
+    expect(starts[0]!.prompt).toMatch(/Вопрос: продакту TST — исполнитель TST-\d+ не запущен: Базовая ветка «missing» не найдена/);
+    expect(store.tasks.getTask(t.id)?.status).toBe("on_hold");
   });
   it("does not change local environment presets without a declaration", async () => {
     const preset = store.tasks.listPresets().find((p) => p.name === "Dev")!;
     domain.updatePreset({ presetId: preset.id, environmentKind: "project-default" });
     await launch(task().id); expect(sources[0]?.kind).toBe("directory");
   });
-  it("blocks an explicit base when the preset cannot create worktrees", async () => {
+  // PLG-102: a preset without worktrees works in the shared folder; the base goes to the executor and reviewer.
+  it("starts a shared-folder executor with an explicit base and the reviewer diffs from it", async () => {
     const preset = store.tasks.listPresets().find((p) => p.name === "Dev")!;
     domain.updatePreset({ presetId: preset.id, environmentKind: "project-default" });
-    await launch(task("База: integration/android").id); expect(starts).toHaveLength(0);
+    const t = task("База: integration/android"); await launch(t.id);
+    expect(starts).toHaveLength(1); expect(sources[0]?.kind).toBe("directory"); expect(sources.some((x) => x.kind === "worktree")).toBe(false);
+    expect(store.tasks.getTask(t.id)?.status).toBe("in_progress"); expect(labelsOf(t.id)).not.toContain("question");
+    const prompt = starts[0]!.prompt;
+    expect(prompt).toContain("Базовая ветка задачи: integration/android (эстафета взяла её как refs/heads/integration/android)");
+    expect(prompt).toContain("ты в общей папке проекта");
+    expect(prompt).toContain("git switch -c <ветка задачи> refs/heads/integration/android");
+    expect(state.listRunsForTask(t.id)[0]).toMatchObject({ baseBranch: "integration/android", baseCommit: baseHead });
+    // The executor branches off the base in the shared folder, as told; the base moves on meanwhile.
+    const workspaceId = starts[0]!.workspaceId;
+    git(root, "switch", "-c", "tst-1", "refs/heads/integration/android"); commitIn(root, "feature");
+    git(root, "update-ref", local, commitOn(baseHead, "base-moved-on")); git(root, "switch", "tst-1");
+    const result = await review(t.id, workspaceId);
+    expect(result).toMatchObject({ from: baseHead, files: "feature", log: "feature" });
+    expect(result.prompt).toContain("Базовая ветка задачи: integration/android");
+    expect(result.prompt).toContain("это коммит базы на старте исполнителя");
   });
   it("preserves dry-run without git or workspace side effects", async () => {
     ctx.snapshot.dryRun = true; const t = task("База: missing"); await launch(t.id);
