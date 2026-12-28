@@ -6,7 +6,7 @@ import { labelName, projectLimit, type LabelKey } from "./config";
 import { agentLabel, continuationOf, continuationsOf, isAtWork, turnOf } from "./continuation";
 import { orphanOf, sessionsText } from "./orphan";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "./model";
-import { isOwnerComment, isQuestionComment, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, leadQuestion, leadRunOf, ownerAnswers, planDecision, openQuestion, productRunOf, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type UrgentStage } from "./ladder";
+import { isOwnerComment, isQuestionComment, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, leadQuestion, PLAN_OWNER_ZONE_LINE, leadRunOf, ownerAnswers, planDecision, openQuestion, productRunOf, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type UrgentStage } from "./ladder";
 import { isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
 import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
 
@@ -984,14 +984,31 @@ export function decide(s: ChainSnapshot): Action[] {
   // notice. The director's «да» approves when the plan has no items of the owner's zone (lines with
   // «зона владельца»), the owner's «да» always; other words are remarks. Approved or remarks → back
   // In Progress for the lead, without approve.
+  // Sessions of the relay's own runs: their «Владелец DD.MM: …» is no record of the owner's word.
+  const relayThreads = new Set(recentRuns.map((r) => r.agentId).filter((id): id is string => Boolean(id)));
   for (const task of tasks) {
     if (task.status !== "in_review" || touched.has(task.id) || !inChain(task) || !has(task, "epic")) continue;
     const since = inReviewSince(task);
-    const plan = planDecision(config, s.tasks, task, since, label("approve"), isOwnerYes);
+    const plan = planDecision(config, s.tasks, task, since, label("approve"), isOwnerYes, relayThreads);
     if (plan.kind === "wait") {
       if (!has(task, "approve")) setStatus(task, { add: ["approve"] });
       decision(task, `план эпика ждёт одобрения — решает директор (владелец, если в плане его зона). «Директор: да» в эпике — одобрен, «Директор: …» — правки ведущему.`, `notify:epic-plan:${task.id}:${since}`);
     } else if (plan.kind === "owner-zone") {
+      // The same refusal again in a row (PLG-132): no hand-over to the lead since an earlier
+      // refusal on this epic — the director has had the notice and the comment already. One line in
+      // the feed with the reason; no new comment, no new notice.
+      const answeredAt = task.comments.find((c) => c.id === plan.commentId)?.createdAt ?? "";
+      const handoverAt = task.comments.filter((c) => c.kind === "system" && c.authorName === RELAY_AUTHOR_NAME && (LEAD_APPROVED_LINE.test(c.body) || LEAD_REMARKS_LINE.test(c.body))).at(-1)?.createdAt ?? "";
+      const earlier = task.comments.find((c) => c.kind === "system" && c.authorName === RELAY_AUTHOR_NAME && PLAN_OWNER_ZONE_LINE.test(c.body) && c.createdAt > handoverAt && c.createdAt < answeredAt);
+      if (earlier) {
+        journal(
+          `${task.key}: «да» директора снова не одобряет план — в описании остались пункты зоны владельца (${plan.items.length}): ${plan.items.map((i) => `«${i.length > 160 ? `${i.slice(0, 160)}…` : i}»`).join("; ")}. Нужен «да» владельца (через бота или строкой «Владелец ДД.ММ: да» от того, кому он сказал) или правка этих строк; директору повторно не пишу.`,
+          `epic-plan-owner-repeat:${earlier.id}`,
+          "note",
+          task.id,
+        );
+        continue;
+      }
       actions.push({ kind: "comment", taskId: task.id, onceKey: `epic-plan-owner:${plan.commentId}`, body: `Эстафета: «да» директора не одобряет план — в нём пункты зоны владельца:\n${plan.items.map((i) => `- ${i}`).join("\n")}\nНужен «да» владельца; директор несёт его в пачке.` });
       decision(task, `директор одобрил план, но в нём зона владельца (${plan.items.length}) — нужен «да» владельца.`, `notify:epic-plan-owner:${plan.commentId}`);
     } else if (plan.kind === "approved") {

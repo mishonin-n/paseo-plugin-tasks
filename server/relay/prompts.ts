@@ -62,9 +62,10 @@ export function parseVerdict(text: string): { verdict: Verdict; why: string } | 
   return { verdict, why: (match[2] ?? "").replace(/^[\s—–:-]+/, "").trim() };
 }
 
-// The owner's «да» (decision 9): a comment that starts with one of these words.
+// The owner's «да» (decision 9): a comment that starts with one of these words, quoted or not
+// («утверждаю» — PLG-132, the owner's word on the PLG-50 plan).
 export function isOwnerYes(body: string): boolean {
-  return new RegExp(String.raw`^\s*(да|ок|ok|okay|принято|принимаю|одобряю|согласен|апрув|approve|approved|\+|👍)${END}`, "i").test(body);
+  return new RegExp(String.raw`^[\s«"“„]*(да|ок|ok|okay|принято|принимаю|одобряю|одобрено|согласен|утверждаю|утверждено|апрув|approve|approved|\+|👍)${END}`, "i").test(body);
 }
 
 // The owner's own words: a Telegram reply arrives as the bridge's comment with the
@@ -301,13 +302,76 @@ export function ladderAnswer(body: string, roles: readonly string[]): { role: st
   return null;
 }
 
-// An epic plan item in the owner's zone (owner-zones): a line that mentions «зона владельца»,
-// except «Зона владельца: нет». The lead marks such items in the plan.
+// An epic plan item in the owner's zone (owner-zones): a line of the plan that mentions «зона
+// владельца». The lead marks such items in the plan (ahq-product). Not an item (PLG-132, PLG-50
+// 28.12: the director's «да» was refused twice over lines like these):
+// - lines outside the «План» section (its subsections included): «Журнал решений», «Что решить»,
+//   «Зачем»… Without a «План» heading — the whole description but «Журнал решений» and «Что решить»;
+// - a decisions-journal line («- 2026-12-28 · …»), wherever it stands;
+// - a mention that says there is none: «Зона владельца: нет», «Зона владельца — нет, …», «новых
+//   пунктов зоны владельца в правке нет», «в зону владельца не идёт»;
+// - a line that says the owner has answered already: «владелец ответил / одобрил / утвердил»,
+//   «одобрено владельцем», «повторно не нести».
 export function planOwnerZone(description: string): string[] {
-  return description
-    .split(/\r?\n/)
+  return planLines(description)
     .map((line) => line.trim())
-    .filter((line) => /зон[аеуы]\s+владельца/i.test(line) && !/зон[аеуы]\s+владельца[\s*_]*:[\s*_]*(?:нет|—|-|не\s+затронута)[\s.*_]*$/i.test(line));
+    .filter((line) => ownerZoneMentioned(line) && !JOURNAL_LINE.test(line) && !OWNER_ANSWERED.test(line));
+}
+
+const HEADING = /^[\s>]*(#{1,6})\s+[*_]*(.*?)[*_\s]*$/;
+const PLAN_HEADING = /^план(?![а-яё])/i;
+const NOT_PLAN_HEADING = /^(?:журнал(?![а-яё])|что\s+решить)/i;
+// «- 2026-12-28 · …», «28.12 · …» — a line of the decisions journal (ahq-product).
+const JOURNAL_LINE = /^[-*•+\s]*(?:\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}(?:\.\d{2,4})?)(?:\s+\d{1,2}:\d{2})?[\s*_]*·/;
+const OWNER_ANSWERED =
+  /владел(?:ец|ьца)\s+(?:уже\s+|сам\s+)?(?:ответил|одобрил|утвердил|согласовал|принял|сказал\s+[«"“]?да)|(?:одобрен[аоы]?|утвержд[её]н[аоы]?|согласован[аоы]?|принят[аоы]?)\s+владельцем|повторно\s+(?:ему\s+|владельцу\s+)?не\s+(?:нести|несу|несём|несем|идёт|идет|идут|нужно)/i;
+const ZONE_WORDS = /зон[аеуы]\s+владельца/gi;
+const ZONE_NONE_AFTER =
+  /^зон[аеуы]\s+владельца(?:\s+(?:[а-яё]+|в\s+[а-яё]+)){0,3}?[\s*_]*(?:[:—–-][\s*_]*)?(?:нет|не\s+(?:затронута|затрагивается|требуется|нужна|нужен|идёт|идет|входит|попадает|касается))(?![а-яё])|^зон[аеуы]\s+владельца[\s*_]*:[\s*_]*[—–-]?[\s.*_]*$/i;
+const ZONE_NONE_BEFORE = /(?:без|нет)\s+(?:(?:новых\s+)?пунктов\s+)?$/i;
+
+function ownerZoneMentioned(line: string): boolean {
+  for (const match of line.matchAll(ZONE_WORDS)) {
+    const at = match.index ?? 0;
+    if (ZONE_NONE_AFTER.test(line.slice(at)) || ZONE_NONE_BEFORE.test(line.slice(0, at))) continue;
+    return true;
+  }
+  return false;
+}
+
+// The lines of the «План» section(s) — up to the next heading of the same or a higher level.
+function planLines(description: string): string[] {
+  const lines = description.split(/\r?\n/);
+  const heads = lines.map((line) => HEADING.exec(line)).map((m) => (m ? { level: m[1]!.length, title: m[2]!.trim() } : null));
+  const out: string[] = [];
+  let inPlan: number | null = null;
+  let sawPlan = false;
+  for (let i = 0; i < lines.length; i++) {
+    const head = heads[i];
+    if (head) {
+      if (inPlan !== null && head.level <= inPlan) inPlan = null;
+      if (inPlan === null && PLAN_HEADING.test(head.title)) {
+        inPlan = head.level;
+        sawPlan = true;
+      }
+      continue;
+    }
+    if (inPlan !== null) out.push(lines[i]!);
+  }
+  if (sawPlan) return out;
+  // No «План» heading: everything but the journal and «Что решить».
+  const rest: string[] = [];
+  let skip: number | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const head = heads[i];
+    if (head) {
+      if (skip !== null && head.level <= skip) skip = null;
+      if (skip === null && NOT_PLAN_HEADING.test(head.title)) skip = head.level;
+      continue;
+    }
+    if (skip === null) rest.push(lines[i]!);
+  }
+  return rest;
 }
 
 // «К директору: …» — the product passes a question up (ahq-product); the code notifies the director.
@@ -403,7 +467,7 @@ export function leadInstructions(input: LeadPromptInput): string {
     input.phase === "plan"
       ? [
           "Шаг: план. Прочитай эпик целиком (описание и комментарии: если там правки к плану — переделай план по ним; если там ответ на прежний «Вопрос:» — пиши план с ним).",
-          `В описание эпика (\`paseo-tasks update ${input.key} --description-file …\`, прежний текст сохрани) — разделы «План» (подзадачи, порядок, «Готово, когда» каждой, нужна ли финальная проверка) и «Журнал решений». Пункты зоны владельца (ahq-owner-zones) пометь словами «зона владельца»; нет таких — строка «Зона владельца: нет». Техническую сторону сверяй по навыку \`ahq-architect\`.`,
+          `В описание эпика (\`paseo-tasks update ${input.key} --description-file …\`, прежний текст сохрани) — разделы «План» (подзадачи, порядок, «Готово, когда» каждой, нужна ли финальная проверка) и «Журнал решений». Пункты зоны владельца (ahq-owner-zones) пометь в разделе «План» словами «зона владельца»; нет таких или владелец уже ответил на них — строка «Зона владельца: нет» (ответ владельца — отдельной строкой, без этих слов). Журнал решений код не читает. Техническую сторону сверяй по навыку \`ahq-architect\`.`,
           `Затем \`paseo-tasks update ${input.key} --status in_review\`: код поставит approve и передаст план директору (владельцу — через директора, если в плане его зона). Подзадачи до одобрения не заводи.`,
           `Без решения выше план не написать — комментарий в эпике, который начинается с «Вопрос:», и \`paseo-tasks update ${input.key} --add-label question\`; статус не меняй. Ответ вернёт тебя на этот шаг.`,
         ]

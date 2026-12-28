@@ -59,6 +59,8 @@ export function leadRunOf(run: { reason: string | null }): { prefix: string; tas
 // The relay's own comments in an epic that hand the next step to its lead (decide.ts, «Epic plan»).
 export const LEAD_APPROVED_LINE = /^Эстафета: план одобрен/;
 export const LEAD_REMARKS_LINE = /^Эстафета: правки к плану/;
+// The relay's comment that the director's «да» does not approve the plan over the owner's zone.
+export const PLAN_OWNER_ZONE_LINE = /^Эстафета: «да» директора не одобряет план/;
 
 export interface UpperAnswer {
   comment: CommentView;
@@ -277,6 +279,26 @@ export type PlanDecision =
   // The director said «да», but the plan has items of the owner's zone: the owner decides.
   | { kind: "owner-zone"; who: string; commentId: string; items: string[] };
 
+// The owner's answer said in a conversation and recorded by the agent he said it to (PLG-132):
+// a comment that starts «Владелец DD.MM: …» — also «Владелец DD.MM HH:MM: …», «Владелец ответил
+// DD.MM: …» (bold allowed); the text after the colon is his answer, «утверждаю» in quotes too.
+// The date tells it from a remark about the owner. Not a record: comments of the relay's own runs
+// (`relayThreads`: executor, reviewer, product and lead, handoff — none of them talks to the owner),
+// system lines, the owner's own comments (those are read by ownerAnswers).
+export const OWNER_RECORD_LINE =
+  /^[\s*_]*владелец(?:\s+ответил)?(?:\s+(?:в\s+разговоре|голосом|устно))?\s+(\d{1,2}\.\d{1,2}(?:\.\d{2,4})?)(?:\s+(?:в\s+)?\d{1,2}:\d{2})?[\s*_]*:[\s*_]*([\s\S]*)$/i;
+
+export function recordedOwnerAnswers(task: TaskView, since: string, relayThreads: ReadonlySet<string>): UpperAnswer[] {
+  const out: UpperAnswer[] = [];
+  for (const comment of task.comments) {
+    if (comment.createdAt <= since || comment.kind === "system" || isOwnerComment(comment)) continue;
+    if (comment.threadId && relayThreads.has(comment.threadId)) continue;
+    const match = OWNER_RECORD_LINE.exec(comment.body);
+    if (match) out.push({ comment, text: match[2]!.trim(), who: "владелец" });
+  }
+  return out;
+}
+
 export function planDecision(
   config: RelayConfig,
   tasks: readonly TaskView[],
@@ -284,13 +306,16 @@ export function planDecision(
   since: string,
   approveLabel: string,
   isYes: (text: string) => boolean,
+  relayThreads: ReadonlySet<string> = new Set(),
 ): PlanDecision {
   const zone = planOwnerZone(epic.description ?? "");
-  for (const answer of upperAnswers(config, tasks, epic, since, "accept")) {
+  const answers = (after: string) =>
+    [...upperAnswers(config, tasks, epic, after, "accept"), ...recordedOwnerAnswers(epic, after, relayThreads)].sort((a, b) => a.comment.createdAt.localeCompare(b.comment.createdAt));
+  for (const answer of answers(since)) {
     if (!isYes(answer.text)) return { kind: "remarks", who: answer.who, commentId: answer.comment.id };
     if (answer.who === "владелец" || zone.length === 0) return { kind: "approved", who: answer.who, commentId: answer.comment.id };
     // The director's «да» over the owner's zone: wait for the owner's own answer.
-    const later = upperAnswers(config, tasks, epic, answer.comment.createdAt, "accept").find((a) => a.who === "владелец");
+    const later = answers(answer.comment.createdAt).find((a) => a.who === "владелец");
     if (!later) return { kind: "owner-zone", who: answer.who, commentId: answer.comment.id, items: zone };
     return isYes(later.text) ? { kind: "approved", who: "владелец", commentId: later.comment.id } : { kind: "remarks", who: "владелец", commentId: later.comment.id };
   }
