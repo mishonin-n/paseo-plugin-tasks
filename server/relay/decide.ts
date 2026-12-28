@@ -6,7 +6,7 @@ import { labelName, projectLimit, type LabelKey } from "./config";
 import { agentLabel, continuationOf, continuationsOf, isAtWork, keptForContinuation, turnOf } from "./continuation";
 import { orphanOf, sessionsText } from "./orphan";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "./model";
-import { isOwnerComment, isQuestionComment, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, leadQuestion, PLAN_OWNER_ZONE_LINE, leadRunOf, ownerAnswers, planDecision, openQuestion, productRunOf, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type UrgentStage } from "./ladder";
+import { chatIncoming, isOwnerComment, isQuestionComment, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, leadQuestion, PLAN_OWNER_ZONE_LINE, leadRunOf, ownerAnswers, planDecision, openQuestion, productRunOf, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type UrgentStage } from "./ladder";
 import { HANDOFF_PLAN_REASON, isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
 import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
 
@@ -932,9 +932,17 @@ export function decide(s: ChainSnapshot): Action[] {
       journal(`${task.key}: ответ (${answer.who}) на вопрос — задача в Todo, question снята.`, `ladder-answer:${answer.comment.id}`, "status", task.id);
     } else if (task.status === "on_hold" && !has(task, "approve")) {
       const removed = questionRemoved(task, questionLabel, recentRuns.some((r) => r.role === "product" && productRunOf(r)?.taskIds.includes(task.id)));
-      if (!removed) continue;
+      if (removed) {
+        setStatus(task, { status: "todo" });
+        journal(`${task.key}: question снята (${removed.author}) — задача в Todo.`, `ladder-removed:${task.id}:${removed.at}`, "status", task.id);
+        continue;
+      }
+      // An answer in a watched Telegram chat (PLG-24): the task waited for that person; the plugin only wrote
+      // the comment, the queue takes the task on. A question to the owner (question, owner) still waits for him.
+      const incoming = chatIncoming(task, lastStatusChange(task, "on_hold")?.at ?? task.createdAt);
+      if (!incoming) continue;
       setStatus(task, { status: "todo" });
-      journal(`${task.key}: question снята (${removed.author}) — задача в Todo.`, `ladder-removed:${task.id}:${removed.at}`, "status", task.id);
+      journal(`${task.key}: ответ в Telegram-чате ${incoming.chat} — задача в Todo.`, `chat-incoming:${incoming.comment.id}`, "status", task.id);
     }
   }
 

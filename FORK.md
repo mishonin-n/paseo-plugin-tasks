@@ -62,6 +62,12 @@ is not edited). When the agent upstream would wake is a session of a closed rela
 agent of the task's open run, or nowhere (a `note` in the feed). A task whose executor stopped with «Ждёт»
 (run detail `ждёт другую задачу`) goes to the queue as a continuation (resume reason `waiting`) once unblocked.
 Tests: `test/relay-comment-route.test.ts`, «PLG-111» in `test/relay-flow.test.ts`.
+A message in a watched Telegram chat (PLG-24, design §19k): the Telegram plugin only writes the comment
+(«**Слушатель Telegram: новый ответ в @chat**», with --notify) and starts nobody. An On Hold task in the chain without
+`question`, `owner`, `approve` and without an open run goes to Todo on such a comment written after it went On Hold
+(`chatIncoming` in `server/relay/ladder.ts`, the ladder section of `decide.ts`; a `status` row «KEY: ответ в
+Telegram-чате @chat — задача в Todo.»). The owner's answers keep going through the handoff (§10.3).
+Tests: «PLG-24» in `test/relay-ladder.test.ts`.
 The silence nudge skips the sessions of closed relay runs too (PLG-112, design §19j, `server/relay/nudge-route.ts`):
 `startRelay` wraps `store.tasks.listStoppableTasks` (upstream `sweepStoppedTasks` sees only the card's other threads)
 and `getTaskNudgedAt` (a card with only such sessions: upstream's «no agent could be nudged», then Stopped).

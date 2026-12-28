@@ -399,6 +399,32 @@ describe("ladder: questions and acceptance go to the director", () => {
     expect(of(decide(snap({ tasks: [waiting] })), "setStatus")).toHaveLength(0);
   });
 
+  it("a reply in a watched Telegram chat on an On Hold task → Todo, one event; a question to the owner still waits (PLG-24)", () => {
+    const listener = (createdAt: string) =>
+      comment({ kind: "user", authorName: "cli", body: "**Слушатель Telegram: новый ответ в @undua** (аккаунт «Николай М», получено автоматически)\n\n> 29.12 09:10: да, публикуйте", createdAt });
+    const onHold = sys("Status changed to On Hold by agent (x)", iso(9 * MIN));
+    const waiting = task("PLG-6", { status: "on_hold", comments: [onHold, listener(iso(2 * MIN))] });
+    const actions = decide(snap({ tasks: [waiting] }));
+    expect(of(actions, "setStatus")).toEqual([expect.objectContaining({ taskId: "t-PLG-6", status: "todo" })]);
+    const events = of(actions, "journal").filter((j) => j.event === "status");
+    expect(events.map((j) => [j.text, j.onceKey])).toEqual([["PLG-6: ответ в Telegram-чате @undua — задача в Todo.", expect.stringMatching(/^chat-incoming:c-/)]]);
+    expect(of(actions, "launchHandoff")).toHaveLength(0);
+    // Written before the task went On Hold — already seen by its executor.
+    const old = task("PLG-6", { status: "on_hold", comments: [listener(iso(12 * MIN)), onHold] });
+    expect(of(decide(snap({ tasks: [old] })), "setStatus")).toHaveLength(0);
+    // On Hold with a question or an owner action waits for the answer, not for the chat.
+    for (const labels of [["question"], ["owner"]]) {
+      const asked = task("PLG-6", { status: "on_hold", labels, comments: [onHold, listener(iso(2 * MIN))] });
+      expect(of(decide(snap({ tasks: [asked] })), "setStatus").filter((a) => a.taskId === "t-PLG-6" && a.status === "todo")).toHaveLength(0);
+    }
+    // Someone of the relay at work on it: the comment is theirs.
+    const r = run({ role: "executor", taskId: "t-PLG-6" });
+    expect(of(decide(snap({ tasks: [waiting], openRuns: [r], live: new Map([[r.agentId!, agent(r.agentId!)]]) })), "setStatus").filter((a) => a.taskId === "t-PLG-6" && a.status === "todo")).toHaveLength(0);
+    // Out of the chain (another project): not touched.
+    const other = task("PRO-6", { status: "on_hold", comments: [onHold, listener(iso(2 * MIN))] });
+    expect(of(decide(snap({ tasks: [other] })), "setStatus")).toHaveLength(0);
+  });
+
   it("the owner's answer still goes through the handoff (§10.3)", () => {
     const actions = decide(snap({ tasks: [held([owner("Вариант Б")])] }));
     expect(of(actions, "setStatus").filter((a) => a.taskId === "t-PLG-5")).toHaveLength(0);
