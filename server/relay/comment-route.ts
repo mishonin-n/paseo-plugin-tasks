@@ -35,16 +35,30 @@ export type CommentRoute =
  */
 export function routeComment(target: string | null, targetRuns: readonly RelayRun[], openOnTask: readonly RelayRun[], authorAgentId: string | null = null): CommentRoute {
   if (!target) return { kind: "upstream" };
-  const own = targetRuns.filter((r) => r.agentId === target);
-  // Not the relay's agent, or at work in an open run (the executor waiting for its lead, a product on its question).
-  if (own.length === 0 || own.some((r) => r.endedAt === null)) return { kind: "upstream" };
-  const closed = [...own].sort((a, b) => (a.endedAt ?? "").localeCompare(b.endedAt ?? "")).at(-1)!;
+  const closed = closedRunOf(target, targetRuns);
+  if (!closed) return { kind: "upstream" };
   const to = openOnTask
     // Not back to its own author (the agent at work commenting with --notify).
     .filter((r): r is RelayRun & { agentId: string } => r.endedAt === null && Boolean(r.agentId) && r.agentId !== target && r.agentId !== authorAgentId)
     .sort((a, b) => a.startedAt.localeCompare(b.startedAt))
     .at(-1);
   return to ? { kind: "redirect", agentId: target, closed, to } : { kind: "hold", agentId: target, closed };
+}
+
+/**
+ * Pure: the latest closed run of `agentId` when the agent is a session of closed runs of the relay only.
+ * null when the relay never ran it (started by hand) or it is at work in an open run (the executor
+ * waiting for its lead, a product on its question). Shared with the silence nudge (nudge-route.ts).
+ */
+export function closedRunOf(agentId: string, runs: readonly RelayRun[]): RelayRun | null {
+  const own = runs.filter((r) => r.agentId === agentId);
+  if (own.length === 0 || own.some((r) => r.endedAt === null)) return null;
+  return [...own].sort((a, b) => (a.endedAt ?? "").localeCompare(b.endedAt ?? "")).at(-1)!;
+}
+
+/** «10:21» today, «2026-12-27 10:21» before. */
+export function closedAt(endedAt: string, tz: string, now = Date.now()): string {
+  return dayKey(endedAt, tz) === dayKey(now, tz) ? clock(endedAt, tz) : `${dayKey(endedAt, tz)} ${clock(endedAt, tz)}`;
 }
 
 // Upstream's text (deliverCommentToLatestAgent), so the agent reads a redirected comment the same way.
@@ -56,7 +70,7 @@ export function commentPrompt(taskKey: string, authorName: string, body: string)
   );
 }
 
-const ROLE: Record<string, string> = { executor: "исполнитель", reviewer: "проверяющий", handoff: "передающий", product: "продакт", director: "директор" };
+export const ROLE: Record<string, string> = { executor: "исполнитель", reviewer: "проверяющий", handoff: "передающий", product: "продакт", director: "директор" };
 
 type CreateCommentInput = Parameters<TasksDomain["createComment"]>[0];
 type CreateCommentResult = Awaited<ReturnType<TasksDomain["createComment"]>>;
@@ -82,7 +96,7 @@ export function guardCommentDelivery(deps: CommentGuardDeps): () => void {
     const result = await call({ notify: false });
     const comment = result.comment;
     const author = comment.authorName;
-    const when = dayKey(route.closed.endedAt!, tz) === dayKey(Date.now(), tz) ? clock(route.closed.endedAt!, tz) : `${dayKey(route.closed.endedAt!, tz)} ${clock(route.closed.endedAt!, tz)}`;
+    const when = closedAt(route.closed.endedAt!, tz);
     const role = ROLE[route.closed.role] ?? route.closed.role;
     if (route.kind === "hold") {
       const text = `${taskKey}: комментарий от ${author} не передан агенту ${route.agentId} — его запуск (${role}) закрыт в ${when}, а открытого запуска на задаче нет. Задачу ведёт эстафета: в работу её возьмёт очередь.`;

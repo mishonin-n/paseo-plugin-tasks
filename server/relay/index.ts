@@ -13,6 +13,7 @@ import { relayEventsRpc, relaySetPausedRpc, relayStatusRpc } from "../../shared/
 import { relayEventsPage } from "./feed";
 import { decide } from "./decide";
 import { guardCommentDelivery } from "./comment-route";
+import { guardSilenceNudge } from "./nudge-route";
 import { adoptOrphanRuns, buildSnapshot, chainProjects, confirmRunAgents, loadLiveAgents } from "./snapshot";
 import { createRelayState, type RelayState, type TurnOutcome } from "./state";
 import { buildQuotaSnapshot, readPaseoUsageList, writeQuotaFile, zerosubInstall } from "./quota";
@@ -271,6 +272,8 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
 
   // A comment wakes only an agent the relay runs (PLG-111, §19i); installed first, so the watch wraps it.
   const unguard = guardCommentDelivery({ store: deps.store, domain: deps.domain, state, getPaseo: deps.getPaseo, log });
+  // The silence nudge reaches only an agent the relay runs (PLG-112, §19j).
+  const unguardNudge = guardSilenceNudge({ store: deps.store, state, log });
   const unwatch = watchDomain(deps.domain, () => schedule());
   const unsubscribe = [
     server.on("agent.turn_ended", ({ agent, outcome, timeline }) => {
@@ -311,6 +314,7 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
       clearInterval(interval);
       unwatch();
       unguard();
+      unguardNudge();
       for (const off of unsubscribe) {
         if (typeof off === "function") off();
       }

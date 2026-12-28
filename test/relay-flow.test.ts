@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createApiStore, createDomainHandlers, type TasksApiStore, type TasksDomain } from "../server/domain";
+import { createApiStore, createDomainHandlers, NUDGE_MESSAGE, sweepStoppedTasks, type TasksApiStore, type TasksDomain } from "../server/domain";
 import { startRelay, watchDomain, type RelayHandle } from "../server/relay";
 import { RELAY_AUTHOR } from "../server/relay/act";
 import { flushOutbox, initOutbox, putNotice } from "../server/relay/outbox";
@@ -927,6 +927,97 @@ describe("relay flow", () => {
     relay = null;
     await domain.createComment({ taskId: other.id, body: "Можно.", notify: true, kind: "user", authorName: "You", awaitDelivery: true }, fake.paseo as never);
     expect(fake.sent.filter(([id]) => id === "agent-old")).toHaveLength(2);
+  });
+
+  it("PLG-112: after «вернуть» the continuation goes quiet — the silence nudge reaches it, not the idle session of the round before nor the reviewer", async () => {
+    const { make } = board();
+    const work = make("Work");
+    await writeConfig();
+    start();
+    await relay!.reconcileNow();
+    const executor = fake.created[0]!;
+    await agentSays(executor.agentId, work.id, "Готово.\nПредлагаю следующим: нет");
+    domain.updateTask({ taskId: work.id, status: "in_review", authorName: `agent (${executor.agentId})` });
+    await turnEnds(executor.agentId);
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    const reviewer = fake.created.find((c) => c.provider.startsWith("codex"))!;
+    await agentSays(reviewer.agentId, work.id, "- нет теста на пустой ввод\nВердикт: вернуть");
+    await turnEnds(reviewer.agentId);
+    await relay!.reconcileNow();
+    const handoff = fake.created.find((c) => c.agentId !== executor.agentId && c.agentId !== reviewer.agentId)!;
+    await turnEnds(handoff.agentId, "Первой: нет");
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    const again = fake.created.at(-1)!;
+    expect(again.prompt).toContain("Продолжение: проверяющий вернул задачу на доработку.");
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+    // The card keeps the old session idle beside the continuation.
+    expect(store.tasks.listTaskThreads(work.id).map((t) => t.threadId)).toEqual(expect.arrayContaining([executor.agentId, again.agentId]));
+    expect(fake.agents.get(executor.agentId)?.status).toBe("idle");
+
+    // The continuation ends its turn without a status; ten quiet minutes later upstream's sweep runs.
+    await turnEnds(again.agentId);
+    const later = Date.now() + 11 * 60_000;
+    await sweepStoppedTasks(store, fake.paseo as never, later);
+    expect(fake.sent.filter(([, text]) => text === NUDGE_MESSAGE)).toEqual([[again.agentId, NUDGE_MESSAGE]]);
+    expect(store.tasks.listComments(work.id).some((c) => c.kind === "system" && c.body.startsWith("No activity for 10 minutes: nudged the agent once."))).toBe(true);
+    // Not Stopped in the same sweep: the nudged agent has its quiet spell to answer in.
+    expect(store.tasks.getTaskStoppedSince(work.id)).toBeNull();
+    // Still quiet: Stopped as upstream, by the agent at work; the old session is never nudged.
+    await sweepStoppedTasks(store, fake.paseo as never, later + 60_000);
+    expect(store.tasks.getTaskStoppedSince(work.id)).not.toBeNull();
+    expect(fake.sent.filter(([id]) => id === executor.agentId || id === reviewer.agentId)).toEqual([]);
+  });
+
+  it("PLG-112: only sessions of closed runs on a quiet card — nobody is nudged and it goes to Stopped; an agent started by hand, a dry-run chain and a stopped relay as upstream", async () => {
+    const { make } = board();
+    await writeConfig({ concurrency: 0 });
+    start();
+    const idle = (id: string) => fake.agents.set(id, { id, status: "idle", provider: "claude", workspaceId: `ws-${id}`, updatedAt: new Date().toISOString(), archivedAt: null, pendingPermissions: [] });
+    const card = (title: string, agentId: string, closedRun: boolean) => {
+      const task = make(title);
+      idle(agentId);
+      store.tasks.upsertTaskThread({ taskId: task.id, threadId: agentId, presetName: "Dev", title, liveStatus: "idle" });
+      if (closedRun) {
+        const r = relay!.state.insertRun({ chainId: "factory", role: "executor", taskId: task.id, agentId, workspaceId: `ws-${agentId}` });
+        relay!.state.closeRun(r.id, "waiting", { detail: "ждёт другую задачу" });
+      }
+      // In Progress by somebody else than a run of the relay (as DST-47 at 14:06).
+      domain.updateTask({ taskId: task.id, status: "in_progress", authorName: "You" });
+      return task;
+    };
+    const old = card("Old", "agent-old", true);
+    const hand = card("Hand", "agent-hand", false);
+    const later = Date.now() + 11 * 60_000;
+    await sweepStoppedTasks(store, fake.paseo as never, later);
+    const nudged = () => fake.sent.filter(([, text]) => text === NUDGE_MESSAGE).map(([id]) => id);
+    expect(nudged()).toEqual(["agent-hand"]);
+    expect(store.tasks.listComments(old.id).some((c) => c.kind === "system" && c.body === "No activity for 10 minutes, and no agent could be nudged.")).toBe(true);
+    expect(store.tasks.getTaskStoppedSince(old.id)).not.toBeNull();
+    expect(store.tasks.getTaskStoppedSince(hand.id)).toBeNull();
+    const note = relay!.state.listEvents({ type: "note" }).find((e) => e.taskId === old.id)!;
+    expect(note.text).toContain(`${old.key}: толчок Tasks при тишине не отправлен — на карточке только сессии закрытых запусков эстафеты: agent-old (исполнитель, закрыт в`);
+    await sweepStoppedTasks(store, fake.paseo as never, later + 60_000);
+    expect(nudged()).toEqual(["agent-hand"]);
+
+    // A dry-run chain only writes what it would do: upstream nudges the old session.
+    await writeConfig({ concurrency: 0, mode: "dry-run" });
+    const dry = card("Dry", "agent-dry", true);
+    await sweepStoppedTasks(store, fake.paseo as never, later);
+    expect(nudged()).toEqual(["agent-hand", "agent-dry"]);
+    // Stopped: the wrappers are gone.
+    await writeConfig({ concurrency: 0 });
+    const state = relay!.state;
+    relay!.stop();
+    relay = null;
+    const gone = card("Gone", "agent-gone", false);
+    const r = state.insertRun({ chainId: "factory", role: "executor", taskId: gone.id, agentId: "agent-gone" });
+    state.closeRun(r.id, "waiting", { detail: "ждёт другую задачу" });
+    await sweepStoppedTasks(store, fake.paseo as never, later);
+    expect(nudged()).toEqual(["agent-hand", "agent-dry", "agent-gone"]);
+    // The dry-run card nudged a sweep before, still quiet: Stopped, as upstream.
+    expect(store.tasks.getTaskStoppedSince(dry.id)).not.toBeNull();
   });
 
   it("one workspace per card: a manual delegate reuses the task's live workspace, a new one only without it", async () => {
