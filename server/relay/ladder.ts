@@ -157,6 +157,21 @@ export function questionSince(task: TaskView, questionLabel: string): string {
   return [added, held].filter((at): at is string => Boolean(at)).sort().at(-1) ?? task.createdAt;
 }
 
+// The Telegram listener's comment for a message in a watched chat (paseo-plugin-telegram `clientIncomingBody`, PLG-24):
+// the plugin only writes it with --notify; with no live agent the relay takes the card back to work.
+export const CHAT_INCOMING_LINE = /^\*\*Слушатель Telegram: новый ответ в (.+?)\*\*/;
+
+/** The latest incoming chat message on the task after `since`, with the chat's name; null when none. */
+export function chatIncoming(task: TaskView, since: string): { comment: CommentView; chat: string } | null {
+  for (let i = task.comments.length - 1; i >= 0; i -= 1) {
+    const c = task.comments[i]!;
+    if (c.createdAt <= since) break;
+    const match = c.kind === "system" ? null : CHAT_INCOMING_LINE.exec(c.body);
+    if (match) return { comment: c, chat: match[1]! };
+  }
+  return null;
+}
+
 // The question label taken off an On Hold task by someone other than the relay, later than it was put
 // On Hold: the question is answered. Returns who took it off and when, or null.
 // A task created straight in On Hold with question has neither record (createTask writes no status or
