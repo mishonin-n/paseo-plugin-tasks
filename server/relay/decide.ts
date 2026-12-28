@@ -6,7 +6,7 @@ import { labelName, projectLimit, type LabelKey } from "./config";
 import { agentLabel, continuationOf, continuationsOf, isAtWork, keptForContinuation, turnOf } from "./continuation";
 import { orphanOf, sessionsText } from "./orphan";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "./model";
-import { isOwnerComment, isQuestionComment, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, leadQuestion, PLAN_OWNER_ZONE_LINE, leadRunOf, ownerAnswers, planDecision, openQuestion, productRunOf, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type UrgentStage } from "./ladder";
+import { isOwnerComment, isQuestionComment, ladderHandoffs, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, leadQuestion, PLAN_OWNER_ZONE_LINE, leadRunOf, ownerAnswers, planDecision, openQuestion, productRunOf, questionKeptBy, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type UrgentStage } from "./ladder";
 import { isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
 import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
 
@@ -880,13 +880,17 @@ export function decide(s: ChainSnapshot): Action[] {
   // task («Директор: …», «Продакт: …») or takes the label off: the task goes back to Todo without
   // question, as after the owner's answer. The owner's own answers still wake the handoff (§10.3).
   // Not an epic (its question is the lead's) and not while someone of the relay works on it.
+  // A role's comment after which the same role left question on in an On Hold task is no answer
+  // (PLG-125): the question is still open — e.g. carried to the owner's batch.
   const questionLabel = label("question");
   for (const task of tasks) {
     if (touched.has(task.id) || !inChain(task) || has(task, "epic") || has(task, "owner")) continue;
     if (task.status !== "on_hold" && task.status !== "todo") continue;
     if (s.openRuns.some((r) => r.taskId === task.id && r.role !== "handoff")) continue;
     if (has(task, "question")) {
-      const answer = upperAnswers(config, s.tasks, task, questionSince(task, questionLabel), "answer").filter((a) => a.who !== "владелец").at(-1);
+      const answer = upperAnswers(config, s.tasks, task, questionSince(task, questionLabel), "answer")
+        .filter((a) => a.who !== "владелец" && !(task.status === "on_hold" && questionKeptBy(task, a.comment, questionLabel)))
+        .at(-1);
       if (!answer) continue;
       setStatus(task, { status: "todo", remove: ["question"] });
       journal(`${task.key}: ответ (${answer.who}) на вопрос — задача в Todo, question снята.`, `ladder-answer:${answer.comment.id}`, "status", task.id);
@@ -989,7 +993,8 @@ export function decide(s: ChainSnapshot): Action[] {
     const since = open?.comment.createdAt ?? lastLine?.createdAt ?? questionSince(task, questionLabel);
     const up = task.comments.filter((c) => c.kind !== "system" && c.createdAt >= since && toDirector(c.body) !== null).at(-1);
     if (up) {
-      if (upperAnswers(config, s.tasks, task, up.createdAt, "accept").length === 0) {
+      // Answered by the director, or carried further up by it («Директор: в пачку владельцу …», PLG-125): no notice.
+      if (upperAnswers(config, s.tasks, task, up.createdAt, "accept").length === 0 && ladderHandoffs(task, up.createdAt, config.ladder.accept).length === 0) {
         decision(task, `вопрос к директору от продакта: ${short(toDirector(up.body)!)}`, `notify:to-director:${up.id}`);
       }
       continue;

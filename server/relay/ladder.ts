@@ -5,7 +5,7 @@
 // items of his zone). Pure helpers over the task's comments; decide.ts acts on them.
 import type { RelayConfig } from "./config";
 import type { CommentView, TaskView } from "./model";
-import { ladderAnswer, ownerAnswerFor, planOwnerZone, toDirector } from "./prompts";
+import { ladderAnswer, ladderHandoff, ownerAnswerFor, planOwnerZone, toDirector } from "./prompts";
 
 export const RELAY_AUTHOR_NAME = "Эстафета";
 
@@ -103,6 +103,19 @@ export function ladderAnswers(task: TaskView, since: string, roles: readonly str
     if (answer) out.push({ comment, text: answer.text, who: answer.role });
   }
   return out;
+}
+
+// Comments of the roles up the ladder after `since` that pass the question further up («Директор: в
+// пачку владельцу …», PLG-125): the question is in hand above, not answered.
+export function ladderHandoffs(task: TaskView, since: string, roles: readonly string[]): CommentView[] {
+  return task.comments.filter((c) => c.createdAt > since && c.kind !== "system" && !isOwnerComment(c) && ladderHandoff(c.body, roles) !== null);
+}
+
+// The role that wrote `comment` changed the labels after it and left question on (PLG-125, AUT-11:
+// the director took urgent off and kept question): its comment is no answer, the question is open.
+export function questionKeptBy(task: TaskView, comment: CommentView, questionLabel: string): boolean {
+  const last = labelChanges(task).filter((change) => change.author === comment.authorName && change.at >= comment.createdAt).at(-1);
+  return last !== undefined && last.labels.includes(questionLabel);
 }
 
 // The owner's and the ladder's answers together, oldest first.
