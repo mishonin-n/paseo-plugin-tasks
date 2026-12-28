@@ -48,7 +48,8 @@ so no retry starts into its folder; `relay.json` `projectLimits` keeps one agent
 (`decide.ts`, the queue). Tests: `test/relay-continuation.test.ts`, «PLG-94» in `test/relay-flow.test.ts`.
 A reviewer's continuation is the same check (PLG-95): its own reviewer run takes over the copy and the head
 it guards, no retry starts beside it; a reviewer stopped on its account's limit keeps its agent and copy
-`CONTINUATION_WAIT_MS` for ZeroSub. A continuation of an agent of the card the relay did not start (by hand,
+`CONTINUATION_WAIT_MS` for ZeroSub, and a copy a live continuation works in is never cleaned as left over
+(`index.ts` reads live agents first). A continuation of an agent of the card the relay did not start (by hand,
 the Telegram bridge) is work on the task and is attached to the card (`attachContinuation`). Tests: «PLG-95».
 A task In Progress whose sessions are all closed or in error (their ZeroSub continuations too), with no
 open run (PLG-110, design §19h, `server/relay/orphan.ts`), goes back to Todo as a continuation (resume
