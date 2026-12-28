@@ -14,6 +14,7 @@ export { nextReviewPreset, pickReviewPreset } from "./choose";
 export { isOwnerComment, ownerAnswers } from "./ladder";
 import { isLimitRefusal, providerKey, providerLimits, roomNames, PROVIDER_LIMIT_MINUTES } from "./provider-limit";
 import { clock, dayKey, inWorkHours } from "./time";
+import { formatWaitTime, localTimeZone, waitedLine } from "../fork/wait-until";
 
 const WORKING = new Set(["running", "initializing"]);
 // Urgent that no launch could take this long (pause, launches, agents): an error in the feed for the
@@ -25,6 +26,8 @@ const MINUTE = 60_000;
 // on as a continuation once unblocked; for people (On Hold without a question).
 export const WAITS_FOR_TASK = "ждёт другую задачу";
 export const WAITS_FOR_PEOPLE = "ждёт людей (On Hold)";
+// … or until a time (PLG-35, relay_waits): carried on the same way once the time comes.
+export const WAITS_FOR_TIME = "ждёт срока";
 // A lead's «Вопрос:» and its label may land a little after the relay saw the turn end (PLG-85).
 const LEAD_QUESTION_SLACK = 5 * MINUTE;
 
@@ -303,7 +306,7 @@ export function decide(s: ChainSnapshot): Action[] {
         if (stillAtWork()) return;
         // Waits for another task (§15): blocked tasks stay in Todo; stage 1 marks them with `waiting`.
         // Once unblocked, the queue carries it on as a continuation (PLG-111, «Waited for another task»).
-        if (blockedInTodo(task)) return close(run, "waiting", { ...report(), detail: WAITS_FOR_TASK });
+        if (blockedInTodo(task)) return close(run, "waiting", { ...report(), detail: task.wait && has(task, "waiting") ? WAITS_FOR_TIME : WAITS_FOR_TASK });
         return close(run, "canceled", { detail: `задачу вернули в ${STATUS_LABELS[task.status]}` });
       case "backlog":
         if (stillAtWork()) return;
@@ -803,14 +806,51 @@ export function decide(s: ChainSnapshot): Action[] {
   // in the executor's workspace with its report, given out by the queue — not a fresh start, and not
   // the old session woken by a comment (comment-route.ts). Runs closed before PLG-111 have no detail.
   const resumed = new Set(s.resumes.map((r) => r.taskId));
+  const lastExecutorRun = (taskId: string) => allRuns(taskId).filter((r) => r.role === "executor").sort((a, b) => a.startedAt.localeCompare(b.startedAt)).at(-1);
+  const stoppedToWait = (run: RelayRun | undefined): run is RelayRun =>
+    Boolean(run && run.outcome === "waiting" && (run.detail === null || run.detail === WAITS_FOR_TASK || run.detail === WAITS_FOR_TIME));
+
+  // ── Waited until its time (PLG-35, §15a) ─────────────────────────────
+  // `paseo-tasks update KEY --wait-until …` put the task in Todo with `waiting` and a row in
+  // relay_waits. Until the time the label keeps it off the queue and todoMin. At the time the label
+  // goes, with a comment and a line in the feed; an executor that stopped to wait is carried on in
+  // its workspace. The label taken off by hand ends the wait too; a closed task drops it.
+  const waitTz = chain.workHours?.timezone ?? localTimeZone();
+  for (const task of s.tasks) {
+    const wait = task.wait;
+    if (!wait) continue;
+    const at = formatWaitTime(wait.until, waitTz);
+    if (task.status === "done" || task.status === "canceled") {
+      actions.push({ kind: "clearWait", taskId: task.id });
+      continue;
+    }
+    if (!has(task, "waiting")) {
+      actions.push({ kind: "clearWait", taskId: task.id });
+      journal(`${task.key}: ожидание до ${at} снято раньше срока — метки \`waiting\` нет.`, `wait-off:${task.id}:${wait.until}`, "note", task.id);
+      continue;
+    }
+    if (Date.parse(wait.until) > now) continue;
+    setStatus(task, { remove: ["waiting"] });
+    actions.push({ kind: "comment", taskId: task.id, body: waitedLine(wait, waitTz), onceKey: `waited-until-comment:${task.id}:${wait.until}` });
+    actions.push({ kind: "clearWait", taskId: task.id });
+    journal(`${task.key}: дождалась срока ${at} — \`waiting\` снята, задача в очереди.`, `waited-until:${task.id}:${wait.until}`, "status", task.id);
+    const last = lastExecutorRun(task.id);
+    if (task.status === "todo" && !resumed.has(task.id) && !allRuns(task.id).some((r) => r.endedAt === null) && stoppedToWait(last)) {
+      actions.push({ kind: "putResume", resume: { taskId: task.id, reason: "wait-until", workspaceId: last.workspaceId ?? executorWorkspace(task.id), reportCommentId: last.reportCommentId ?? executorReport(task.id), note: null } });
+      resumed.add(task.id);
+    }
+  }
+
   for (const task of tasks) {
     if (task.status !== "todo" || touched.has(task.id) || !inChain(task) || has(task, "epic") || blockedInTodo(task) || resumed.has(task.id)) continue;
     const runs = allRuns(task.id);
     if (runs.some((r) => r.endedAt === null)) continue;
-    const last = runs.filter((r) => r.role === "executor").sort((a, b) => a.startedAt.localeCompare(b.startedAt)).at(-1);
-    if (!last || last.outcome !== "waiting" || (last.detail !== null && last.detail !== WAITS_FOR_TASK)) continue;
-    actions.push({ kind: "putResume", resume: { taskId: task.id, reason: "waiting", workspaceId: last.workspaceId ?? executorWorkspace(task.id), reportCommentId: last.reportCommentId ?? executorReport(task.id), note: null } });
-    journal(`${task.key}: дождались блокирующих задач — продолжение прошлого исполнителя в том же рабочем месте, в работу по очереди.`, `waited:${last.id}`, "note", task.id);
+    const last = lastExecutorRun(task.id);
+    if (!stoppedToWait(last)) continue;
+    // A wait until a time taken off early by hand (PLG-35) is carried on as one.
+    const byTime = last.detail === WAITS_FOR_TIME;
+    actions.push({ kind: "putResume", resume: { taskId: task.id, reason: byTime ? "wait-until" : "waiting", workspaceId: last.workspaceId ?? executorWorkspace(task.id), reportCommentId: last.reportCommentId ?? executorReport(task.id), note: null } });
+    journal(`${task.key}: ${byTime ? "ожидание срока снято" : "дождались блокирующих задач"} — продолжение прошлого исполнителя в том же рабочем месте, в работу по очереди.`, `waited:${last.id}`, "note", task.id);
     // The queue gives it out on the next pass, with its resume row.
     touched.add(task.id);
   }

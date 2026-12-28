@@ -27,6 +27,7 @@ import { seedDemoData, type TasksApiStore, type TasksDomain } from "./domain";
 import { reviewEvidenceVerdict, reviewEvidenceInstructions } from "./review-evidence";
 import { runRelayCli } from "./fork/cli"; // fork: relay (FORK.md)
 import { IDEAS_BOOLEAN_FLAGS, IDEAS_HELP, isIdeasCommand, runIdeasCli } from "./fork/ideas"; // fork: ideas (FORK.md)
+import { WAIT_BOOLEAN_FLAGS, WAIT_HELP, isWaitCommand, runWaitCli } from "./fork/wait-until"; // fork: wait until (FORK.md)
 
 export interface CliRunContext {
   cwd?: string;
@@ -160,6 +161,7 @@ function parseArgv(argv: readonly string[]): ParsedArgs {
     "clear-service-tier",
   ]);
   for (const name of IDEAS_BOOLEAN_FLAGS) booleanFlagNames.add(name); // fork: ideas (FORK.md)
+  for (const name of WAIT_BOOLEAN_FLAGS) booleanFlagNames.add(name); // fork: wait until (FORK.md)
 
   let i = 0;
   while (i < argv.length) {
@@ -305,6 +307,7 @@ Commands:
   label create|list|delete            Manage project-scoped labels
   seed-demo --yes                     Create sample folders, projects, labels, tasks, and comments
 ${IDEAS_HELP}
+${WAIT_HELP}
 
 Add --json to any command for machine-readable output.`;
 
@@ -478,6 +481,7 @@ export async function runTasksCli(
     const twoWord = `${cmd0} ${cmd1 ?? ""}`.trim();
     if (cmd0 === "relay") return runRelayCli(cmd1, wantJson, invokingThreadId, store, (name) => getFlag(parsed, name) ?? (parsed.booleans.has(name) ? "" : undefined)); // fork: relay (FORK.md)
     if (isIdeasCommand(cmd0, (name) => parsed.booleans.has(name))) return await runIdeasCli(cmd0!, cmd1, { store, domain, wantJson, invokingThreadId, flag: (...names) => getFlag(parsed, ...names), has: (name) => parsed.booleans.has(name), repeatable: (...names) => getRepeatableFlag(parsed, ...names), selectProject: (address) => selectedProject(domain, ctx, address, false), resolveTask: (address) => resolveTask(domain, address), fail: (message, code) => { throw new TasksCliError(message, { code }); } }); // fork: ideas (FORK.md)
+    if (isWaitCommand(cmd0, (name) => getFlag(parsed, name), (name) => parsed.booleans.has(name))) return runWaitCli(cmd1, { store, domain, wantJson, invokingThreadId, flag: (...names) => getFlag(parsed, ...names), has: (name) => parsed.booleans.has(name), resolveTask: (address) => resolveTask(domain, address), fail: (message, code) => { throw new TasksCliError(message, { code }); } }); // fork: wait until (FORK.md)
 
     if (cmd0 === "status") {
       const payload = { name: "Tasks", version: "0.1.0" };

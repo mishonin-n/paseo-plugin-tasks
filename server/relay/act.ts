@@ -134,6 +134,8 @@ function describe(action: Action, snapshot: ChainSnapshot): string {
       return `${key(action.taskId)}: ${[action.status && `статус ${action.status}`, action.addLabels?.length && `+${action.addLabels.join(",")}`, action.removeLabels?.length && `−${action.removeLabels.join(",")}`].filter(Boolean).join(" ")}`;
     case "putResume":
       return `${key(action.resume.taskId)}: продолжение (${action.resume.reason})`;
+    case "clearWait":
+      return `${key(action.taskId)}: ожидание по сроку снято`;
     case "ownerAcceptance":
       return `${key(action.taskId)}: на приёмку — решает директор (${action.reason})`;
     case "archiveAgent":
@@ -284,6 +286,9 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
     case "putResume":
       state.putResume(action.resume);
       return;
+    case "clearWait":
+      state.takeWait(action.taskId);
+      return;
     case "comment":
       if (action.onceKey && !state.once(action.onceKey)) return false;
       store.tasks.createComment({ taskId: action.taskId, kind: "system", authorName: RELAY_AUTHOR, presetName: null, threadId: null, body: action.body });
@@ -406,7 +411,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         if (start) state.setRunBase(run.id, baseBranch, start);
         else journal(`${current.key}: коммит старта от базы ${baseBranch} прочитать не удалось — проверяющий получит саму ветку.`, `base-start:${run.id}`, { type: "error", taskId: current.id });
       }
-      journal(`Запущен «${used.name}» (${used.providerId}) на ${current.key}${action.reason === "retry" ? " (повтор)" : action.reason === "resume" ? (action.resume?.reason === "orphan" ? " (продолжение: прошлый исполнитель упал)" : action.resume?.reason === "waiting" ? " (продолжение: дождались блокирующих задач)" : " (продолжение)") : ""}${action.urgent ? ", срочно" : ""}${whyText(action.why, used, preset)}.`, undefined, { type: "launch", taskId: current.id });
+      journal(`Запущен «${used.name}» (${used.providerId}) на ${current.key}${action.reason === "retry" ? " (повтор)" : action.reason === "resume" ? (action.resume?.reason === "orphan" ? " (продолжение: прошлый исполнитель упал)" : action.resume?.reason === "waiting" ? " (продолжение: дождались блокирующих задач)" : action.resume?.reason === "wait-until" ? " (продолжение: дождались срока ожидания)" : " (продолжение)") : ""}${action.urgent ? ", срочно" : ""}${whyText(action.why, used, preset)}.`, undefined, { type: "launch", taskId: current.id });
       return;
     }
     case "launchReviewer": {

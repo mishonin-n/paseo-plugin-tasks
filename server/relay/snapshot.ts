@@ -194,11 +194,15 @@ export async function buildSnapshot(input: SnapshotInput): Promise<ChainSnapshot
   const ownerLabels = OWNER_WAIT_LABEL_KEYS.map((key) => labelName(config, key));
 
   const tasks: TaskView[] = [];
+  // Waits until a time (PLG-35): read with the tasks, the decider takes them off when due.
+  const waits = new Map(state.listWaits().map((w) => [w.taskId, { until: w.until, reason: w.reason }]));
   for (const project of projects) {
     for (const task of store.tasks.listTasks({ projectId: project.id })) {
       // In Progress carries its comments: a task nobody works on any more is told by them (PLG-110, orphan.ts).
       const withComments = openTaskIds.has(task.id) || task.status === "in_review" || task.status === "in_progress" || task.key.toUpperCase() === homeKey;
-      tasks.push(taskView(store, task, project.prefix, withComments, ownerLabels, labelName(config, "epic")));
+      const view = taskView(store, task, project.prefix, withComments, ownerLabels, labelName(config, "epic"));
+      const wait = waits.get(task.id);
+      tasks.push(wait ? { ...view, wait } : view);
     }
   }
   let home = tasks.find((t) => t.key.toUpperCase() === homeKey) ?? null;

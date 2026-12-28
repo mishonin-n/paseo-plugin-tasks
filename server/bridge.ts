@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { runTasksCli } from "./cli-runner";
 import type { TasksApiStore, TasksDomain } from "./domain";
 import { IDEAS_MCP_LIST_PROPERTIES, IDEAS_MCP_UPDATE_PROPERTIES, ideasMcpArgs } from "./fork/ideas"; // fork: ideas (FORK.md)
+import { WAIT_MCP_UPDATE_PROPERTIES, waitMcpArgs } from "./fork/wait-until"; // fork: wait until (FORK.md)
 
 export interface TasksBridgeHandle {
   readonly url: string;
@@ -186,6 +187,7 @@ const MCP_TOOLS = [
             "One of the task project's stages (see tasks_projects); \"none\" or null clears",
         },
         ...IDEAS_MCP_UPDATE_PROPERTIES, // fork: ideas (FORK.md)
+        ...WAIT_MCP_UPDATE_PROPERTIES, // fork: wait until (FORK.md)
       },
       required: ["key"],
       additionalProperties: false,
@@ -349,6 +351,7 @@ async function executeMcpToolCall(
     defaultThreadId;
 
   argv.push(...ideasMcpArgs(name, args)); // fork: ideas (FORK.md)
+  argv.push(...waitMcpArgs(name, args)); // fork: wait until (FORK.md)
   switch (name) {
     case "tasks_projects":
       argv.push("project", "list", "--json");

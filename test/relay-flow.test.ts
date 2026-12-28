@@ -935,6 +935,60 @@ describe("relay flow", () => {
     expect(fake.created.filter((c) => executorsOn(work.key, c) || executorsOn(other.key, c))).toHaveLength(1);
   });
 
+  it("PLG-35: the executor waits until a time — out of the queue until then, at the time `waiting` goes by itself and a continuation starts in its workspace", async () => {
+    const { make } = board();
+    const work = make("Work", "todo", "high");
+    await writeConfig();
+    let shift = 0;
+    start({ now: () => Date.now() + shift });
+    const endHandoffs = async () => {
+      for (const h of fake.created.filter((c) => c.prompt.includes("Ты передающий"))) {
+        if (fake.agents.get(h.agentId)?.status === "running") await turnEnds(h.agentId, "Очередь ясна.\nПервой: нет");
+      }
+    };
+
+    await relay!.reconcileNow();
+    const old = fake.created.find((c) => executorsOn(work.key, c))!;
+    expect(old).toBeDefined();
+    // As PLG-28: done but a day of watching the feed is left — the executor waits until a time and ends.
+    await agentSays(old.agentId, work.id, "Передаю: ветка fix/x, коммит abc; осталось сутки наблюдения в ленте.\nПредлагаю следующим: нет");
+    const waited = await runTasksCli(["update", work.key, "--wait-until", "22h", "--reason", "сутки наблюдения в ленте"], store, domain, { threadId: old.agentId });
+    expect(waited.exitCode).toBe(0);
+    expect(store.tasks.getTask(work.id)?.status).toBe("todo");
+    await turnEnds(old.agentId);
+    await relay!.reconcileNow();
+    expect(relay!.state.listRunsForTask(work.id).find((r) => r.agentId === old.agentId)).toMatchObject({ outcome: "waiting", detail: "ждёт срока" });
+    // The board's mark reads the time.
+    const marks = (await server.call("tasks.relay_waits")) as { waits: { taskId: string; until: string }[]; timeZone: string };
+    expect(marks.waits).toEqual([expect.objectContaining({ taskId: work.id, reason: "сутки наблюдения в ленте" })]);
+
+    // Before the time: nobody is started on it, however many passes.
+    await endHandoffs();
+    shift = 21 * 3_600_000;
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(fake.created.filter((c) => executorsOn(work.key, c))).toHaveLength(1);
+    expect(store.tasks.listLabelsForTask(work.id).map((l) => l.name)).toEqual(["waiting"]);
+
+    // The time has come: the label goes, the task says so, the feed too; then the continuation.
+    shift = 23 * 3_600_000;
+    await relay!.reconcileNow();
+    expect(store.tasks.listLabelsForTask(work.id).map((l) => l.name)).toEqual([]);
+    expect(relayComments(work.id).some((b) => b.startsWith("Дождалась срока ") && b.includes("(сутки наблюдения в ленте)"))).toBe(true);
+    expect(relay!.state.listEvents({ type: "status" }).some((e) => e.taskKey === work.key && e.text.includes("дождалась срока"))).toBe(true);
+    expect(relay!.state.listWaits()).toEqual([]);
+    await endHandoffs();
+    await relay!.reconcileNow();
+    await endHandoffs();
+    await relay!.reconcileNow();
+    const carried = fake.created.filter((c) => executorsOn(work.key, c)).slice(1);
+    expect(carried).toHaveLength(1);
+    expect(carried[0]!.workspaceId).toBe(old.workspaceId);
+    expect(carried[0]!.prompt).toContain("Продолжение: дождались срока ожидания.");
+    expect(relay!.state.listEvents({ type: "launch" }).some((e) => e.text.startsWith(`Запущен «Dev» (claude) на ${work.key} (продолжение: дождались срока ожидания)`))).toBe(true);
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+  });
+
   it("PLG-111: the executor stopped with «Ждёт», the product comments with --notify and takes waiting off — the old session is not woken; the queue gives the task out as a continuation in its workspace", async () => {
     const { project, make } = board();
     const work = make("Work", "todo", "high");
