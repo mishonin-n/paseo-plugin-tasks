@@ -57,6 +57,10 @@ is not edited). When the agent upstream would wake is a session of a closed rela
 agent of the task's open run, or nowhere (a `note` in the feed). A task whose executor stopped with «Ждёт»
 (run detail `ждёт другую задачу`) goes to the queue as a continuation (resume reason `waiting`) once unblocked.
 Tests: `test/relay-comment-route.test.ts`, «PLG-111» in `test/relay-flow.test.ts`.
+The silence nudge skips the sessions of closed relay runs too (PLG-112, design §19j, `server/relay/nudge-route.ts`):
+`startRelay` wraps `store.tasks.listStoppableTasks` (upstream `sweepStoppedTasks` sees only the card's other threads)
+and `getTaskNudgedAt` (a card with only such sessions: upstream's «no agent could be nudged», then Stopped).
+Tests: `test/relay-nudge-route.test.ts`, «PLG-112» in `test/relay-flow.test.ts`.
 Lists of questions (PLG-49, design §19e): `server/relay/ladder.ts` reads the answers of the
 director and the product; a «Вопрос:» wakes the product of the task's project (run role `product`,
 preset `presets.product`); notifications go by channel through relay.json `notify`.
