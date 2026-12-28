@@ -567,6 +567,64 @@ describe("ladder: the question label without a «Вопрос:» line still asks
     expect(of(decide(snap({ cfg: withProduct(), tasks: [line] })), "launchProduct")).toHaveLength(1);
   });
 
+  // PLG-103 review: a product's comment while handling the question is not a new question — else the
+  // product is launched again and the question never reaches the director.
+  it("a product's report without an answer escalates to the director, not another product launch", () => {
+    const ended = run({ role: "product", taskId: "t-PLG-17", reason: "product:PLG:t-PLG-17", presetName: "Product", startedAt: iso(10 * MIN), endedAt: iso(MIN), outcome: "reported", agentId: "product-agent" });
+    const t = src17([
+      comment({ body: NOT_REPRODUCED, createdAt: iso(50 * MIN), threadId: "executor-agent" }),
+      comment({ body: "Проверил материалы, решения пока нет.", createdAt: iso(2 * MIN), threadId: "product-agent" }),
+    ]);
+    const actions = decide(snap({ cfg: withProduct(), tasks: [t], taskRuns: new Map([[t.id, [ended]]]) }));
+    expect(of(actions, "launchProduct")).toHaveLength(0);
+    expect(notices(actions)).toContain("продакт PLG не ответил на вопрос — решает директор: (метка question, комментария «Вопрос:» нет — последний комментарий) Не воспроизводится.");
+    // The same without a thread (written by hand, via the CLI): after the question was given, still handling.
+    const byHand = src17([
+      comment({ body: NOT_REPRODUCED, createdAt: iso(50 * MIN) }),
+      comment({ body: "Проверил материалы, решения пока нет.", createdAt: iso(2 * MIN) }),
+    ]);
+    const again = decide(snap({ cfg: withProduct(), tasks: [byHand], taskRuns: new Map([[byHand.id, [ended]]]) }));
+    expect(of(again, "launchProduct")).toHaveLength(0);
+    expect(notices(again)).toContain("продакт PLG не ответил на вопрос — решает директор: (метка question, комментария «Вопрос:» нет — последний комментарий) Не воспроизводится.");
+  });
+
+  it("a product that failed and left a comment: the attempts still count — the second try, then the director", () => {
+    const failed = (startedAt: string, endedAt: string, id: string) =>
+      run({ id, role: "product", taskId: "t-PLG-17", reason: "product:PLG:t-PLG-17", presetName: "Product", startedAt, endedAt, outcome: "failed", agentId: id });
+    const t = src17([
+      comment({ body: NOT_REPRODUCED, createdAt: iso(50 * MIN) }),
+      comment({ body: "Начал разбирать…", createdAt: iso(25 * MIN), threadId: "p1" }),
+    ]);
+    const once = decide(snap({ cfg: withProduct(), tasks: [t], taskRuns: new Map([[t.id, [failed(iso(30 * MIN), iso(20 * MIN), "p1")]]]) }));
+    expect(of(once, "launchProduct")).toEqual([expect.objectContaining({ taskIds: ["t-PLG-17"], attempt: 2 })]);
+    const twice = decide(snap({ cfg: withProduct(), tasks: [t], taskRuns: new Map([[t.id, [failed(iso(30 * MIN), iso(20 * MIN), "p1"), failed(iso(15 * MIN), iso(5 * MIN), "p2")]]]) }));
+    expect(of(twice, "launchProduct")).toHaveLength(0);
+    expect(notices(twice)).toContain("продакт PLG дважды не справился — вопрос решает директор: (метка question, комментария «Вопрос:» нет — последний комментарий) Не воспроизводится.");
+  });
+
+  it("a really new question after the product's answer goes to the product again", () => {
+    const earlier = run({ role: "product", taskId: "t-PLG-17", reason: "product:PLG:t-PLG-17", presetName: "Product", startedAt: iso(55 * MIN), endedAt: iso(52 * MIN), outcome: "reported", agentId: "product-agent" });
+    const SECOND = "Шаги уточнил — всё равно не воспроизводится на Pixel 8.";
+    const t = task("PLG-17", {
+      status: "on_hold",
+      labels: ["bug", "question"],
+      comments: [
+        comment({ body: NOT_REPRODUCED, createdAt: iso(58 * MIN) }),
+        sys("Status changed to On Hold by agent (x)", iso(58 * MIN)),
+        sys("Labels changed to bug, question by agent (x)", iso(58 * MIN)),
+        director("Продакт: уточни шаги у QA и попробуй ещё раз", iso(53 * MIN)),
+        sys("Status changed to Todo by agent (product)", iso(53 * MIN)),
+        sys("Labels changed to bug by agent (product)", iso(53 * MIN)),
+        comment({ body: SECOND, createdAt: iso(20 * MIN) }),
+        sys("Status changed to On Hold by agent (y)", iso(20 * MIN)),
+        sys("Labels changed to bug, question by agent (y)", iso(20 * MIN)),
+      ],
+    });
+    const actions = decide(snap({ cfg: withProduct(), tasks: [t], taskRuns: new Map([[t.id, [earlier]]]) }));
+    expect(of(actions, "launchProduct")).toEqual([expect.objectContaining({ taskIds: ["t-PLG-17"] })]);
+    expect(openQuestion(config(), [t], t, "question", [earlier])).toMatchObject({ by: "comment", comment: { body: SECOND } });
+  });
+
   it("openQuestion: a «Вопрос:» line first, else the last own comment, else the label", () => {
     const cfg = config();
     const line = src17([comment({ body: "Вопрос: продакту — не воспроизводится. Закрыть?", createdAt: iso(50 * MIN) })]);

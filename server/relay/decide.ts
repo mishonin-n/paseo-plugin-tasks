@@ -870,7 +870,7 @@ export function decide(s: ChainSnapshot): Action[] {
     // An urgent case goes its own faster way (above); its product sees the question too.
     if (urgentTasks.has(task.id)) continue;
     // The open question (PLG-103): a «Вопрос:» line, else the label alone — the last own comment or a stand-in.
-    const open = openQuestion(config, s.tasks, task, questionLabel);
+    const open = openQuestion(config, s.tasks, task, questionLabel, recentRuns);
     const lastLine = task.comments.filter(isQuestionComment).at(-1);
     const since = open?.comment.createdAt ?? lastLine?.createdAt ?? questionSince(task, questionLabel);
     const up = task.comments.filter((c) => c.kind !== "system" && c.createdAt >= since && toDirector(c.body) !== null).at(-1);
