@@ -35,6 +35,8 @@ export interface TaskView {
   // Only for an epic in In Review: its plan (PLG-49).
   description?: string;
   stopped: boolean;
+  // Waits in Todo with `waiting` until this time (PLG-35, relay_waits); absent: no such wait.
+  wait?: { until: string; reason: string | null } | null;
   threads: ThreadView[];
   comments: CommentView[];
 }
@@ -159,6 +161,8 @@ export type Action =
   | { kind: "comment"; taskId: string; body: string; onceKey?: string }
   | { kind: "setStatus"; taskId: string; status?: TaskStatus; addLabels?: LabelKey[]; removeLabels?: LabelKey[] }
   | { kind: "putResume"; resume: Omit<ResumeRow, "createdAt"> }
+  // The wait until a time is over or gone (PLG-35): its row in relay_waits goes.
+  | { kind: "clearWait"; taskId: string }
   | { kind: "ownerAcceptance"; taskId: string; reason: string }
   // runId null: a session of no open run — one in error on a task nobody works on (PLG-110), its task in taskId.
   | { kind: "archiveAgent"; runId: string | null; taskId?: string; agentId: string; workspaceId: string | null; archiveOwnWorkspace: boolean }

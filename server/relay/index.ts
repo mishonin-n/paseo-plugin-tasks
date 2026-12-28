@@ -10,7 +10,8 @@ import { notifyRoute, readRelayConfig, labelName, type RelayConfig } from "./con
 import { resolveBoard } from "./board";
 import { continuationsOf, keptForContinuation } from "./continuation";
 import { registerActiveRelay, relayStatus, setRelayPaused, type PassSummary } from "./control";
-import { relayEventsRpc, relaySetPausedRpc, relayStatusRpc } from "../../shared/relay-contract";
+import { relayEventsRpc, relaySetPausedRpc, relayStatusRpc, relayWaitsRpc } from "../../shared/relay-contract";
+import { waitTimeZone } from "../fork/wait-until";
 import { relayEventsPage } from "./feed";
 import { decide } from "./decide";
 import { guardCommentDelivery } from "./comment-route";
@@ -21,6 +22,10 @@ import { buildQuotaSnapshot, readPaseoUsageList, writeQuotaFile, zerosubInstall 
 import { readZerosubFiles } from "../zerosub-usage";
 
 type PaseoApi = PluginHandlerContext["paseo"];
+
+// Waits until a time due within this are woken for at their time; later ones by the interval pass
+// (a timer can not be set further than ~24 days anyway).
+const WAIT_WAKE_WINDOW_MS = 20 * 60_000;
 
 export interface RelayDeps {
   store: TasksApiStore;
@@ -189,6 +194,9 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
       }
       const snapshot = await buildSnapshot({ store: deps.store, state, config, chain, live, now: at, gitHead: (run) => headOfRun(paseo!, run) });
       const actions = decide(snapshot);
+      // A wait until a time due before the next interval pass (PLG-35): look again right then.
+      const nextWait = Math.min(...snapshot.tasks.map((t) => (t.wait ? Date.parse(t.wait.until) : Infinity)).filter((t) => t > at));
+      if (Number.isFinite(nextWait) && nextWait - at <= WAIT_WAKE_WINDOW_MS) wakeAt = wakeAt === null ? nextWait + 1_000 : Math.min(wakeAt, nextWait + 1_000);
       const summary = actions.find((a): a is Extract<typeof a, { kind: "summary" }> => a.kind === "summary");
       if (summary) summaries.set(chain.id, { ...summary, at: new Date(at).toISOString() });
       await act(actions, { store: deps.store, domain: deps.domain, paseo, state, config, chain, snapshot, now: at, runCommand: deps.runCommand, log: (m) => log(`[${chain.id}] ${m}`) });
@@ -300,6 +308,8 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
   server.handle?.(relaySetPausedRpc, ({ paused }) => setRelayPaused(deps.store, paused, "владелец, кнопка"));
   // Event feed behind the relay badge (PLG-83): the rows of `paseo-tasks relay events`.
   server.handle?.(relayEventsRpc, (input) => relayEventsPage(deps.store, input, now(), state));
+  // Waits until a time for the board's mark (PLG-35).
+  server.handle?.(relayWaitsRpc, () => ({ waits: state.listWaits().map((w) => ({ taskId: w.taskId, until: w.until, reason: w.reason })), timeZone: waitTimeZone(deps.store.dataDir) }));
   registerActiveRelay({ state, summaries, schedule: (delay) => schedule(delay) });
   const interval = setInterval(() => schedule(0), deps.intervalMs ?? 15 * 60_000);
   schedule(5_000);

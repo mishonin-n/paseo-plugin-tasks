@@ -73,3 +73,14 @@ export const relayEventsRpc = defineRpc({
     hasMore: z.boolean(),
   }),
 });
+
+// Waits until a time (PLG-35): the board shows «Ждёт до 10.01.2027 09:00» on the task's card.
+export const relayWaitsRpc = defineRpc({
+  name: "tasks.relay_waits",
+  input: z.object({}).strict(),
+  output: z.object({
+    waits: z.array(z.object({ taskId: z.string(), until: z.string(), reason: z.string().nullable() })),
+    // The zone the times are written in (the relay's work hours, else the server's).
+    timeZone: z.string(),
+  }),
+});

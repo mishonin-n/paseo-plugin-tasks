@@ -3,9 +3,10 @@
 import { describe, expect, it } from "vitest";
 import { parseRelayConfig, stripJsonComments, type ChainConfig, type RelayConfig } from "../server/relay/config";
 import { choosePreset } from "../server/relay/choose";
-import { buildQueue, decide, executorDayLimit, pickReviewPreset, type DeferredItem } from "../server/relay/decide";
+import { buildQueue, decide, executorDayLimit, pickReviewPreset, WAITS_FOR_TIME, type DeferredItem } from "../server/relay/decide";
+import { formatWaitTime, localTimeZone } from "../server/fork/wait-until";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "../server/relay/model";
-import { HANDOFF_PLAN_REASON, handoffInstructions, handoffWakeText, isOwnerYes, ownerAnswerFor, ownerReplyText, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "../server/relay/prompts";
+import { executorInstructions, HANDOFF_PLAN_REASON, handoffInstructions, handoffWakeText, isOwnerYes, ownerAnswerFor, ownerReplyText, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "../server/relay/prompts";
 import type { RelayRun, ResumeRow } from "../server/relay/state";
 import { dayKey, inWorkHours } from "../server/relay/time";
 
@@ -1017,6 +1018,81 @@ describe("relay: blocked tasks stay in Todo, On Hold only for people (owner's co
     const actions = decide(snap({ tasks: [t, task("PLG-6")], live: new Map([["m-1", agent("m-1")]]) }));
     expect(of(actions, "launchExecutor")).toHaveLength(0); // concurrency 1 is taken
     expect(of(actions, "journal").filter((j) => j.onceKey === "manual-blocked:t-PLG-5:m-1")).toHaveLength(1);
+  });
+});
+
+describe("relay: a task waits until a time (PLG-35)", () => {
+  const until = (msFromNow: number) => ({ until: new Date(NOW + msFromNow).toISOString(), reason: "замер" });
+  const waitTz = (cfg: RelayConfig) => cfg.chains[0]!.workHours?.timezone ?? localTimeZone();
+
+  it("Todo + waiting with its time still ahead: not queued, not counted for todoMin, nothing changes", () => {
+    const waiting = task("PLG-5", { labels: ["waiting"], wait: until(2 * 60 * MIN) });
+    const tasks = [waiting, task("PLG-6"), task("PLG-8", { status: "backlog" })];
+    expect(buildQueue(snap({ tasks })).map((i) => i.task.key)).toEqual(["PLG-6"]);
+    const actions = decide(snap({ tasks, cfg: config({ todoMin: 2 }) }));
+    expect(of(actions, "launchHandoff")[0]!.refill).toEqual({ todo: 1, min: 2 });
+    expect(of(actions, "setStatus").filter((a) => a.taskId === waiting.id)).toEqual([]);
+    expect(of(actions, "clearWait")).toEqual([]);
+    expect(of(actions, "launchExecutor").map((a) => a.taskId)).not.toContain(waiting.id);
+  });
+
+  it("its time has come: `waiting` goes with a comment and a line in the feed, the wait row goes, and the next pass queues it", () => {
+    const cfg = config();
+    const wait = until(-MIN);
+    const due = task("PLG-5", { labels: ["waiting"], wait });
+    const actions = decide(snap({ tasks: [due], cfg }));
+    expect(of(actions, "setStatus")).toEqual([{ kind: "setStatus", taskId: due.id, status: undefined, addLabels: undefined, removeLabels: ["waiting"] }]);
+    expect(of(actions, "clearWait")).toEqual([{ kind: "clearWait", taskId: due.id }]);
+    const at = formatWaitTime(wait.until, waitTz(cfg));
+    expect(of(actions, "comment")).toEqual([expect.objectContaining({ taskId: due.id, body: `Дождалась срока ${at} (замер): эстафета сняла \`waiting\`, задача в очереди.` })]);
+    expect(of(actions, "journal").find((j) => j.taskId === due.id)).toMatchObject({ event: "status", text: `PLG-5: дождалась срока ${at} — \`waiting\` снята, задача в очереди.` });
+    // Not given out in the same pass (its labels change first); a fresh task is no continuation.
+    expect(of(actions, "launchExecutor")).toEqual([]);
+    expect(of(actions, "putResume")).toEqual([]);
+    // The next pass: no label, no row — the queue takes it.
+    const next = task("PLG-5", { labels: [] });
+    expect(buildQueue(snap({ tasks: [next] })).map((i) => i.task.key)).toEqual(["PLG-5"]);
+    expect(of(decide(snap({ tasks: [next] })), "launchExecutor").map((a) => a.taskId)).toEqual([next.id]);
+  });
+
+  it("the executor stopped to wait until a time: its run closes as «ждёт срока», at the time it is carried on in its workspace", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-5", agentId: "a-5", workspaceId: "w-5" });
+    const report = comment({ body: "Передаю: ветка feat/x, осталось наблюдение.\nПредлагаю следующим: нет", threadId: "a-5", createdAt: iso(MIN) });
+    const stopped = task("PLG-5", { labels: ["waiting"], wait: until(22 * 60 * MIN), comments: [report] });
+    const close = of(decide(snap({ tasks: [stopped], openRuns: [r], live: new Map([["a-5", agent("a-5", "idle")]]) })), "closeRun")[0]!;
+    expect(close).toMatchObject({ outcome: "waiting", detail: WAITS_FOR_TIME, reportCommentId: report.id });
+
+    const closed = { ...r, endedAt: iso(MIN), outcome: "waiting" as const, detail: WAITS_FOR_TIME, reportCommentId: report.id };
+    const due = task("PLG-5", { labels: ["waiting"], wait: until(-MIN), comments: [report] });
+    const actions = decide(snap({ tasks: [due], taskRuns: new Map([["t-PLG-5", [closed]]]) }));
+    expect(of(actions, "putResume")).toEqual([{ kind: "putResume", resume: { taskId: due.id, reason: "wait-until", workspaceId: "w-5", reportCommentId: report.id, note: null } }]);
+    expect(of(actions, "setStatus")[0]!.removeLabels).toEqual(["waiting"]);
+  });
+
+  it("the label taken off by hand before the time ends the wait; the executor's run is carried on as a wait until a time", () => {
+    const closed = run({ role: "executor", taskId: "t-PLG-5", endedAt: iso(MIN), outcome: "waiting", detail: WAITS_FOR_TIME, workspaceId: "w-5" });
+    const early = task("PLG-5", { labels: [], wait: until(5 * 60 * MIN) });
+    const actions = decide(snap({ tasks: [early], taskRuns: new Map([["t-PLG-5", [closed]]]) }));
+    expect(of(actions, "clearWait")).toEqual([{ kind: "clearWait", taskId: early.id }]);
+    expect(of(actions, "journal").find((j) => j.onceKey?.startsWith("wait-off:"))?.text).toContain("PLG-5: ожидание до");
+    expect(of(actions, "putResume")[0]!.resume).toMatchObject({ reason: "wait-until", workspaceId: "w-5" });
+    expect(of(actions, "comment")).toEqual([]);
+  });
+
+  it("a Done or Canceled task drops its wait without a word; a task waiting for another task is not touched", () => {
+    const done = task("PLG-5", { status: "done", labels: ["waiting"], wait: until(-MIN) });
+    const canceled = task("PLG-6", { status: "canceled", labels: ["waiting"], wait: until(MIN) });
+    const forTask = task("PLG-7", { labels: ["waiting"] });
+    const actions = decide(snap({ tasks: [done, canceled, forTask] }));
+    expect(of(actions, "clearWait").map((a) => a.taskId).sort()).toEqual([done.id, canceled.id]);
+    expect(of(actions, "comment")).toEqual([]);
+    expect(of(actions, "setStatus").filter((a) => a.removeLabels?.includes("waiting"))).toEqual([]);
+  });
+
+  it("the continuation's prompt and launch line say it waited for its time", () => {
+    expect(executorInstructions({ chain: "factory", key: "PLG-5", skill: "relay-executor", resume: { reason: "wait-until", reportCommentId: "c-1", note: null, sameWorkspace: true } })).toContain(
+      "Продолжение: дождались срока ожидания. Отчёт прошлого исполнителя — комментарий c-1. Рабочее место и ветка те же",
+    );
   });
 });
 

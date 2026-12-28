@@ -150,6 +150,26 @@ base, remote fetch, defaults, continuation, reviewer copy/diff (including execut
 a local base lagging origin or diverging during the work: the reviewer's own commands show only the
 task's change), a base gone by review time, invalid bases and the error feed.
 
+## Wait until a time (PLG-35, branch `feat/waiting-until`)
+
+A task waits in Todo with `waiting` until a moment (design §15a): `paseo-tasks update KEY --wait-until <time>
+[--reason "…"]`, `--no-wait`; MCP `tasks_update` `waitUntil`/`waitReason`. The time is a row of the relay's own
+table `relay_waits` (`server/relay/state.ts`); the decider takes `waiting` off when it is due, with a comment and a
+feed line, and carries on an executor that stopped to wait (resume reason `wait-until`). Code:
+`server/fork/wait-until.ts`, `shared/wait-time.ts`, the board's mark `client/wait-mark.tsx` (RPC `tasks.relay_waits`
+in `shared/relay-contract.ts`); tests `test/fork-wait-until.test.ts` and the PLG-35 cases in `test/relay-decide.test.ts`,
+`test/relay-flow.test.ts`.
+
+**Merge points in upstream files**, each marked `// fork: wait until (FORK.md)`:
+
+- `server/cli-runner.ts`: the import of `./fork/wait-until`; `WAIT_BOOLEAN_FLAGS` added to the boolean flags;
+  `${WAIT_HELP}` in the help after `${IDEAS_HELP}`; one dispatch line `if (isWaitCommand(...)) return runWaitCli(...)`
+  right after the ideas line.
+- `server/bridge.ts`: the import; `...WAIT_MCP_UPDATE_PROPERTIES` in `tasks_update`'s properties;
+  `argv.push(...waitMcpArgs(name, args))` after the ideas line.
+- `client/screen.tsx`: the import of `./wait-mark`; `useWaitMarks()` after `useEpicBoard`; `<WaitLine>` after
+  `<EpicLine>` on board cards and in list rows.
+
 ## Epics and subtasks on the board (PLG-25, branch `feat/epic-board`)
 
 Subtasks show on the board in their own status columns with their epic (key and title,

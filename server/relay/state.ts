@@ -109,6 +109,16 @@ export interface RelayEvent {
 
 export const RELAY_ACTOR = "relay";
 
+// A task held in Todo with `waiting` until a moment (PLG-35): the relay takes the label off then.
+export interface WaitRow {
+  taskId: string;
+  // ISO time (UTC) the wait ends.
+  until: string;
+  reason: string | null;
+  setAt: string;
+  setBy: string;
+}
+
 export interface ResumeRow {
   taskId: string;
   reason: string;
@@ -241,6 +251,13 @@ export function initRelaySchema(db: PluginDatabase): void {
       text TEXT NOT NULL,
       actor TEXT NOT NULL,
       dry_run INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS relay_waits (
+      task_id TEXT PRIMARY KEY,
+      until TEXT NOT NULL,
+      reason TEXT,
+      set_at TEXT NOT NULL,
+      set_by TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS relay_events_at ON relay_events (at);
     CREATE INDEX IF NOT EXISTS relay_events_chain ON relay_events (chain_id, at);
@@ -526,6 +543,28 @@ export function createRelayState(db: PluginDatabase) {
     db.prepare("DELETE FROM relay_resume WHERE task_id = ?").run(taskId);
   }
 
+  function putWait(row: Omit<WaitRow, "setAt"> & { setAt?: string }): void {
+    db.prepare(
+      `INSERT INTO relay_waits (task_id, until, reason, set_at, set_by) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(task_id) DO UPDATE SET until = excluded.until, reason = excluded.reason, set_at = excluded.set_at, set_by = excluded.set_by`,
+    ).run(row.taskId, row.until, row.reason, row.setAt ?? nowIso(), row.setBy);
+  }
+
+  function listWaits(): WaitRow[] {
+    return db
+      .prepare<[], { task_id: string; until: string; reason: string | null; set_at: string; set_by: string }>("SELECT * FROM relay_waits ORDER BY until")
+      .all()
+      .map((row) => ({ taskId: row.task_id, until: row.until, reason: row.reason, setAt: row.set_at, setBy: row.set_by }));
+  }
+
+  function getWait(taskId: string): WaitRow | null {
+    return listWaits().find((w) => w.taskId === taskId) ?? null;
+  }
+
+  function takeWait(taskId: string): boolean {
+    return db.prepare("DELETE FROM relay_waits WHERE task_id = ?").run(taskId).changes > 0;
+  }
+
   return {
     insertRun,
     setReviewCopy,
@@ -557,6 +596,10 @@ export function createRelayState(db: PluginDatabase) {
     putResume,
     listResumes,
     takeResume,
+    putWait,
+    listWaits,
+    getWait,
+    takeWait,
   };
 }
 

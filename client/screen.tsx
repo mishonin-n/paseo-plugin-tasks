@@ -74,6 +74,7 @@ import { ManageModal, NewTaskModal } from "./modals";
 import { RelayControl } from "./relay-control"; // fork: relay (FORK.md)
 import { EpicLine, EpicMark, SubtasksToggle, useEpicBoard } from "./epic-board"; // fork: epic board (FORK.md)
 import { pinEpics } from "./epic-logic"; // fork: epic board (FORK.md)
+import { useWaitMarks, WaitLine } from "./wait-mark"; // fork: wait until (FORK.md)
 
 const SORT_LABELS: Readonly<Record<TaskSort, string>> = {
   manual: "Manual",
@@ -301,6 +302,7 @@ function TasksBoardAndListShell({
   );
 
   const epics = useEpicBoard(tasks, labelById); // fork: epic board (FORK.md)
+  const waitMarks = useWaitMarks(); // fork: wait until (FORK.md)
   const tasksByStatus = useMemo(() => {
     const map = new Map<TaskStatus, Task[]>();
     for (const s of TASK_STATUSES) map.set(s, []);
@@ -2029,6 +2031,7 @@ function TasksBoardAndListShell({
                                     </Text>
 
                                     <EpicLine task={task} epics={epics} theme={theme} onOpenTask={setSelectedTaskKey} />{/* fork: epic board (FORK.md) */}
+                                    <WaitLine task={task} waits={waitMarks} theme={theme} />{/* fork: wait until (FORK.md) */}
                                     <AgentLine task={task} theme={theme} />
                                     <PlaybookStageLine stage={stageByTask[task.id]} theme={theme} />
 
@@ -2260,6 +2263,7 @@ function TasksBoardAndListShell({
                                         {task.title}
                                       </Text>
                                       <EpicLine task={task} epics={epics} theme={theme} onOpenTask={setSelectedTaskKey} />{/* fork: epic board (FORK.md) */}
+                                      <WaitLine task={task} waits={waitMarks} theme={theme} />{/* fork: wait until (FORK.md) */}
                                       <AgentLine task={task} theme={theme} />
                                       <PlaybookStageLine stage={stageByTask[task.id]} theme={theme} />
                                     </View>
