@@ -551,7 +551,11 @@ export function decide(s: ChainSnapshot): Action[] {
 
   // ── Refill from Backlog (§19b) ───────────────────────────────────────
   const inChain = (task: TaskView) => chain.projects.some((p) => p.toUpperCase() === task.prefix.toUpperCase());
-  const readyTodo = tasks.filter((t) => inChain(t) && isReadyTodo(t)).length;
+  // A Todo task the queue will not start today (runsPerTaskPerDay, two failures: executorDayLimit) is
+  // not ready work for todoMin (PLG-135): four such tasks kept the handoff from Backlog all night.
+  // A chain out of launchesPerDay is another case: the handoff cannot start either, refill waits for tomorrow.
+  const todoHeld = tasks.filter((t) => inChain(t) && isReadyTodo(t) && executorDayLimit(s, t.id) !== null);
+  const readyTodo = tasks.filter((t) => inChain(t) && isReadyTodo(t)).length - todoHeld.length;
   const backlog = tasks.filter((t) => inChain(t) && t.status === "backlog" && !has(t, "later"));
   const refillWanted = chain.todoMin > 0 && readyTodo < chain.todoMin && backlog.length > 0;
   // Before PLG-66 the baseline was this fingerprint; a stored one is still honoured once.
@@ -565,7 +569,8 @@ export function decide(s: ChainSnapshot): Action[] {
   const holdKeys: LabelKey[] = ["question", "owner", "approve", "waiting", "rethink", "later"];
   const openNow = onBoard.filter((t) => !holdKeys.some((k) => has(t, k))).map(boardEntry);
   let refillSeen = s.state.refillSeen;
-  const refillAsk = () => (refillWanted ? { todo: readyTodo, min: chain.todoMin } : null);
+  const refillAsk = () =>
+    refillWanted ? { todo: readyTodo, min: chain.todoMin, ...(todoHeld.length > 0 ? { held: todoHeld.map((t) => t.key) } : {}) } : null;
   const triagedNow = new Set<string>();
   // A handoff ended: what it saw is now the baseline (PLG-66): the board, whether Todo stayed below
   // todoMin after its turn (it refilled what it could), whether it found no work; Backlog picks go to the feed.
