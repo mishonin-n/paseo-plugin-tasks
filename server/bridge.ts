@@ -544,10 +544,11 @@ try {
       process.stderr.write(result.stderr.endsWith("\\n") ? result.stderr : result.stderr + "\\n");
     }
   }
-  process.exit(typeof result.exitCode === "number" ? result.exitCode : 0);
+  // fork: pipe output (FORK.md) — exitCode, not exit(): exit() drops stdout still queued for a pipe (> 64 KB)
+  process.exitCode = typeof result.exitCode === "number" ? result.exitCode : 0;
 } catch (error) {
   console.error("Error communicating with Paseo Tasks daemon:", error instanceof Error ? error.message : String(error));
-  process.exit(1);
+  process.exitCode = 1; // fork: pipe output (FORK.md)
 }
 `;
 }

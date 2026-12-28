@@ -208,6 +208,21 @@ time (rows from before, a delegated agent's dispatch time) becomes the lowest UL
 - `server/store.ts`: the import of `./fork/turn-mark`; `lastSilentStopAt` returns the notice's `id`
   (ordered by `id`); `agentReportedSince` compares `id >= markLowerBound(since)`.
 
+## Whole CLI output into a pipe (PLG-23, branch `fix/cli-pipe-truncation`)
+
+The generated `bin/paseo-tasks` (`buildCliWrapperScript` in `server/bridge.ts`) used to end with
+`process.exit(code)` right after `process.stdout.write(...)`. Into a pipe Node writes stdout
+asynchronously, so `exit()` dropped everything past the first 64 KB the pipe took (`relay events --json`,
+`show --json`, `list --json` came truncated and unparseable). The script now sets `process.exitCode`
+and lets Node flush stdout before exiting. The early-error `process.exit(1)` calls stay: they print one
+short line. Test: `test/fork-cli-pipe.test.ts` (300 KB into a slow pipe, exit code kept).
+A fix in an upstream file by exception — upstream has the same bug; upstream PR candidate.
+
+**Merge points in upstream files**, each marked `// fork: pipe output (FORK.md)`:
+
+- `server/bridge.ts` `buildCliWrapperScript`: the two lines `process.exitCode = …` at the end of the
+  `try` and in its `catch`.
+
 ## Schema rule
 
 Never add fork columns to `MIGRATIONS` in `server/schema.ts`: its versions are positions in
