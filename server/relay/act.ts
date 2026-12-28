@@ -6,7 +6,7 @@ import type { TasksApiStore, TasksDomain } from "../domain";
 import { join } from "node:path";
 import { copyHeads, createReviewCopy, findReviewTargets, removeReviewCopy, type ReviewCopy } from "../fork/review-copy";
 import { agentLabel } from "./continuation";
-import { isQuestionComment, leadRunReason, productRunReason, URGENT_LINE, urgentRunReason } from "./ladder";
+import { leadRunReason, openQuestion, productRunReason, questionText, URGENT_LINE, urgentRunReason } from "./ladder";
 import { refCommit, resolveTaskBase, reviewBase, taskBaseBranch, worktreeStart } from "../fork/task-base";
 import { reviewSource, taskProjectRoot } from "./review-source";
 import { putNotice } from "./outbox";
@@ -560,8 +560,12 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       const preset = presetByName(action.presetName);
       if (!preset) throw new Error(`заготовка «${action.presetName}» не найдена`);
       const run = state.insertRun({ chainId: chain.id, role: "product", taskId: first.id, presetName: preset.name, provider: preset.providerId, attempt: action.attempt, reason: productRunReason(action.prefix, questions.map((t) => t.id)) });
-      const asked = (t: (typeof questions)[number]) =>
-        t.comments.filter(isQuestionComment).at(-1)?.body ?? "(комментарий «Вопрос:» не найден — прочитай задачу)";
+      // The same open question decide.ts gave the product (PLG-103): a «Вопрос:» line or the label alone.
+      const asked = (t: (typeof questions)[number]) => {
+        const open = openQuestion(config, snapshot.tasks, t, labelName(config, "question"));
+        if (!open) return "(открытый вопрос не найден — прочитай задачу)";
+        return open.by === "line" ? open.comment.body : questionText(open);
+      };
       const extra = productInstructions({
         chain: chain.id,
         skill: config.skills.lead,

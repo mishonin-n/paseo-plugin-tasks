@@ -218,7 +218,8 @@ describe("relay: executor runs", () => {
     expect(of(first, "closeRun")[0]!.outcome).toBe("question");
     const asleep = decide(snap({ tasks: [t] }));
     expect(of(asleep, "chainState")[0]!.patch.asleepSince).toBeTruthy();
-    expect(of(asleep, "notify")).toHaveLength(0);
+    // The question itself goes up the ladder (PLG-103: the label alone asks too); no product here → the director's inbox.
+    expect(of(asleep, "notify")).toEqual([expect.objectContaining({ channel: "decision", message: expect.stringContaining("продакта нет, решает директор") })]);
     expect(of(asleep, "journal").some((j) => j.event === "sleep")).toBe(true);
   });
 

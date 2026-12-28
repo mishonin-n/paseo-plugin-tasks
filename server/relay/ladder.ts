@@ -5,7 +5,7 @@
 // items of his zone). Pure helpers over the task's comments; decide.ts acts on them.
 import type { RelayConfig } from "./config";
 import type { CommentView, TaskView } from "./model";
-import { ladderAnswer, ownerAnswerFor, planOwnerZone } from "./prompts";
+import { ladderAnswer, ownerAnswerFor, planOwnerZone, toDirector } from "./prompts";
 
 export const RELAY_AUTHOR_NAME = "Эстафета";
 
@@ -178,6 +178,63 @@ export function questionRemoved(task: TaskView, questionLabel: string, seen = fa
   // Taken off in the same update that put it On Hold: a deliberate hold (waiting for people), not an answer.
   if (!removed || removed.at <= held || removed.author === RELAY_AUTHOR_NAME) return null;
   return removed;
+}
+
+// The open question of a task with the question label (PLG-103). "line": its last «Вопрос:» comment,
+// no answer up the ladder after it. Without one the label alone still asks (an executor's «Не
+// воспроизводится» with question and no «Вопрос:» line, SRC-17): "comment" — the last own comment
+// after the last answer (not a system line, not the owner's, not an answer or «К директору:»);
+// "label" — none either: a stand-in at the time the label was set, if that is after the last answer.
+// Null — the question is answered, or the relay put the label itself (it routes those cases on its own) (the owner's answer wakes the handoff; a role's returns it to Todo).
+export type OpenQuestion = { comment: CommentView; by: "line" | "comment" | "label" };
+
+export function openQuestion(config: RelayConfig, tasks: readonly TaskView[], task: TaskView, questionLabel: string): OpenQuestion | null {
+  const answers = upperAnswers(config, tasks, task, "", "answer");
+  const lastAnswer = answers.at(-1)?.comment.createdAt ?? "";
+  const line = task.comments.filter(isQuestionComment).at(-1);
+  if (line && line.createdAt > lastAnswer) return { comment: line, by: "line" };
+  // The relay put the label itself and routed the case (the third return → the director): not a question for the product.
+  if (questionLabelAuthor(task, questionLabel) === RELAY_AUTHOR_NAME) return null;
+  const answerIds = new Set(answers.map((a) => a.comment.id));
+  const own = task.comments
+    .filter((c) => c.kind !== "system" && c.createdAt > lastAnswer && !answerIds.has(c.id) && !isOwnerComment(c) && toDirector(c.body) === null)
+    .at(-1);
+  if (own) return { comment: own, by: "comment" };
+  const since = questionSince(task, questionLabel);
+  if (since <= lastAnswer) return null;
+  return {
+    comment: {
+      id: `question-label:${task.id}:${since}`,
+      kind: "system",
+      authorName: RELAY_AUTHOR_NAME,
+      threadId: null,
+      body: QUESTION_LABEL_ONLY,
+      createdAt: since,
+    },
+    by: "label",
+  };
+}
+
+// Who put the question label on last (the change that added it), or null if the comments do not say.
+function questionLabelAuthor(task: TaskView, questionLabel: string): string | null {
+  let author: string | null = null;
+  let had = false;
+  for (const change of labelChanges(task)) {
+    const has = change.labels.includes(questionLabel);
+    if (has && !had) author = change.author;
+    had = has;
+  }
+  return author;
+}
+
+export const QUESTION_LABEL_ONLY = "метка question без комментария «Вопрос:» — прочитай задачу и реши, что с ней делать";
+
+// The question's text for the product and the director's notices: without the «Вопрос:» word; a
+// comment without it is marked so (PLG-103).
+export function questionText(open: OpenQuestion): string {
+  if (open.by === "line") return open.comment.body.replace(QUESTION_LINE, "");
+  if (open.by === "comment") return `(метка question, комментария «Вопрос:» нет — последний комментарий) ${open.comment.body}`;
+  return open.comment.body;
 }
 
 // ── Epic plan (§16.2) ──
