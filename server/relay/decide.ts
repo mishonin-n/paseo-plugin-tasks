@@ -117,6 +117,7 @@ export function decide(s: ChainSnapshot): Action[] {
   const label = (key: LabelKey) => labelName(config, key);
   const has = (task: TaskView, key: LabelKey) => task.labels.includes(label(key));
   const blockedInTodo = (task: TaskView) => isBlocked(task, has);
+  const openBlockers = (task: TaskView) => task.blocks?.open ?? [];
   // A Todo task an executor may take: counted for todoMin, fit to be named first.
   const isReadyTodo = (task: TaskView) =>
     task.status === "todo" && !has(task, "question") && !has(task, "owner") && !has(task, "epic") && !blockedInTodo(task);
@@ -1013,15 +1014,29 @@ export function decide(s: ChainSnapshot): Action[] {
     }
   }
 
+  // ── Waited for other tasks (PLG-157, §15, task_blocks) ────────────────
+  // server/fork/deps.ts closed the rows and changed the labels; the feed says so once per end of a wait.
+  for (const task of tasks) {
+    const b = task.blocks;
+    if (!b || b.open.length > 0 || !b.resolvedAt || !inChain(task) || task.status === "done" || task.status === "canceled") continue;
+    if (b.lastResolution === "done" || b.lastResolution === "unblocked") {
+      journal(`${task.key}: ${b.lastResolution === "done" ? "дождалась блокирующих задач (все Done)" : "ожидание других задач снято вручную"} — \`waiting\` снята, задача первой в очереди.`, `unblocked:${task.id}:${b.resolvedAt}`, "status", task.id);
+    } else if (b.lastResolution === "canceled" || b.lastResolution === "removed") {
+      journal(`${task.key}: блокирующую задачу ${b.lastResolution === "canceled" ? "отменили" : "удалили"} — \`rethink\`, в очередь после разбора.`, `unblocked:${task.id}:${b.resolvedAt}`, "status", task.id);
+    }
+  }
+
   for (const task of tasks) {
     if (task.status !== "todo" || touched.has(task.id) || !inChain(task) || has(task, "epic") || blockedInTodo(task) || resumed.has(task.id)) continue;
     const runs = allRuns(task.id);
     if (runs.some((r) => r.endedAt === null)) continue;
     const last = lastExecutorRun(task.id);
     if (!stoppedToWait(last)) continue;
-    // A wait until a time taken off early by hand (PLG-35) is carried on as one.
+    // A wait until a time taken off early by hand (PLG-35) is carried on as one; a blocker canceled or
+    // deleted (PLG-157) as a rethink once the handoff took `rethink` off.
     const byTime = last.detail === WAITS_FOR_TIME;
-    actions.push({ kind: "putResume", resume: { taskId: task.id, reason: byTime ? "wait-until" : "waiting", workspaceId: last.workspaceId ?? executorWorkspace(task.id), reportCommentId: last.reportCommentId ?? executorReport(task.id), note: null } });
+    const rethought = !byTime && (task.blocks?.lastResolution === "canceled" || task.blocks?.lastResolution === "removed");
+    actions.push({ kind: "putResume", resume: { taskId: task.id, reason: byTime ? "wait-until" : rethought ? "rethink" : "waiting", workspaceId: last.workspaceId ?? executorWorkspace(task.id), reportCommentId: last.reportCommentId ?? executorReport(task.id), note: null } });
     journal(`${task.key}: ${byTime ? "ожидание срока снято" : "дождались блокирующих задач"} — продолжение прошлого исполнителя в том же рабочем месте, в работу по очереди.`, `waited:${last.id}`, "note", task.id);
     // The queue gives it out on the next pass, with its resume row.
     touched.add(task.id);
@@ -1454,8 +1469,9 @@ export function decide(s: ChainSnapshot): Action[] {
         counted.add(agent.id);
         atWorkOn(task);
         // A blocked task started by hand: not stopped, only noted (§13).
-        if (blockedInTodo(task) || (task.status === "in_progress" && has(task, "waiting"))) {
-          journal(`${task.key} запущена вручную, хотя ждёт другую задачу.`, `manual-blocked:${task.id}:${agent.id}`, "note", task.id);
+        if (blockedInTodo(task) || (task.status === "in_progress" && (has(task, "waiting") || openBlockers(task).length > 0))) {
+          const keys = openBlockers(task).map((b) => b.key);
+          journal(`${task.key} запущена вручную, хотя ждёт ${keys.length > 0 ? keys.join(", ") : "другую задачу"}.`, `manual-blocked:${task.id}:${agent.id}`, "note", task.id);
         }
       }
       // An agent of the card the relay did not start (by hand, the Telegram bridge on the owner's
@@ -1872,10 +1888,21 @@ export function decide(s: ChainSnapshot): Action[] {
   return actions;
 }
 
-// Todo that waits for another task (§15) or must be rethought before it runs.
-// Stage 1 reads the `waiting` label; stage 2 adds open blocked-by rows.
+// Todo that waits for another task (§15) or must be rethought before it runs: the `waiting` label
+// (a text wait or a wait until a time, §15a), `rethink`, or open blocked-by rows (task_blocks, PLG-157)
+// — those keep it off the queue even with the label taken off by hand.
 function isBlocked(task: TaskView, has: (task: TaskView, key: LabelKey) => boolean): boolean {
-  return task.status === "todo" && (has(task, "waiting") || has(task, "rethink"));
+  return task.status === "todo" && (has(task, "waiting") || has(task, "rethink") || (task.blocks?.open.length ?? 0) > 0);
+}
+
+// A task whose wait for other tasks ended (all Done, or taken off by hand) after its last executor
+// started (PLG-157): first among ordinary tasks, with the continuations (§13 group 3). Its time, or null.
+function unblockedAt(s: ChainSnapshot, task: TaskView): string | null {
+  const b = task.blocks;
+  if (!b || b.open.length > 0 || !b.resolvedAt || (b.lastResolution !== "done" && b.lastResolution !== "unblocked")) return null;
+  const since = b.resolvedAt;
+  const ran = [...(s.taskRuns.get(task.id) ?? []), ...s.openRuns.filter((r) => r.taskId === task.id)].some((r) => r.role === "executor" && r.startedAt >= since);
+  return ran ? null : since;
 }
 
 // New owner comments the handoff has not seen: on the home task and on tasks that wait on the
@@ -1967,6 +1994,7 @@ export function buildQueue(
     return runs.some((r) => r.role === "reviewer" && r.startedAt >= since && r.outcome !== "failed");
   };
   const items: QueueItem[] = [];
+  const unblockedSince = new Map<string, string>();
   for (const task of s.tasks) {
     if (task.id === s.home?.id || options.exclude?.has(task.id) || unsorted.has(task.id)) continue;
     if (!chain.projects.some((p) => p.toUpperCase() === task.prefix.toUpperCase())) continue;
@@ -1989,10 +2017,12 @@ export function buildQueue(
       continue;
     }
     const resume = resumes.get(task.id) ?? null;
-    const group = has(task, "urgent") ? 1 : resume ? 3 : 4;
+    const unblocked = unblockedAt(s, task);
+    if (unblocked) unblockedSince.set(task.id, unblocked);
+    const group = has(task, "urgent") ? 1 : resume || unblocked ? 3 : 4;
     items.push({ task, kind: "executor", group, resume });
   }
-  const resumeAt = (item: QueueItem) => item.resume?.createdAt ?? "";
+  const resumeAt = (item: QueueItem) => item.resume?.createdAt ?? unblockedSince.get(item.task.id) ?? "";
   return items.sort((a, b) => {
     if (a.group !== b.group) return a.group - b.group;
     if (a.group === 1) return a.task.createdAt.localeCompare(b.task.createdAt);

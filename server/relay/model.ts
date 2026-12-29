@@ -39,6 +39,9 @@ export interface TaskView {
   stopped: boolean;
   // Waits in Todo with `waiting` until this time (PLG-35, relay_waits); absent: no such wait.
   wait?: { until: string; reason: string | null } | null;
+  // Waits for other tasks (PLG-157, task_blocks, server/fork/deps.ts): open blockers, and how the last
+  // wait ended (when it was done/canceled/removed/unblocked); absent: the task never waited for one.
+  blocks?: { open: { taskId: string; key: string; status: TaskStatus | null }[]; lastResolution: string | null; resolvedAt: string | null } | null;
   threads: ThreadView[];
   comments: CommentView[];
 }

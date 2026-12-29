@@ -2,6 +2,7 @@
 import { statSync } from "node:fs";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { TasksApiStore } from "../domain";
+import { blocksByTask } from "../fork/deps";
 import type { Project, Task } from "../types";
 import { readZerosubRoom, type ZerosubRoomAccount } from "../zerosub-usage";
 import { labelName, type ChainConfig, type RelayConfig } from "./config";
@@ -205,13 +206,20 @@ export async function buildSnapshot(input: SnapshotInput): Promise<ChainSnapshot
   const tasks: TaskView[] = [];
   // Waits until a time (PLG-35): read with the tasks, the decider takes them off when due.
   const waits = new Map(state.listWaits().map((w) => [w.taskId, { until: w.until, reason: w.reason }]));
+  // Waits for other tasks (PLG-157, task_blocks): open blockers keep the task off the queue.
+  const blocks = blocksByTask(store);
   for (const project of projects) {
     for (const task of store.tasks.listTasks({ projectId: project.id })) {
       // In Progress carries its comments: a task nobody works on any more is told by them (PLG-110, orphan.ts).
       const withComments = openTaskIds.has(task.id) || task.status === "in_review" || task.status === "in_progress" || task.key.toUpperCase() === homeKey;
       const view = taskView(store, task, project.prefix, withComments, ownerLabels, labelName(config, "epic"));
       const wait = waits.get(task.id);
-      tasks.push(wait ? { ...view, wait } : view);
+      const block = blocks.get(task.id);
+      tasks.push({
+        ...view,
+        ...(wait ? { wait } : {}),
+        ...(block ? { blocks: { open: block.open.map((b) => ({ taskId: b.taskId, key: b.key, status: b.status })), lastResolution: block.lastResolution, resolvedAt: block.resolvedAt } } : {}),
+      });
     }
   }
   let home = tasks.find((t) => t.key.toUpperCase() === homeKey) ?? null;
