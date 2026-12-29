@@ -123,7 +123,7 @@ const RESUME_REASONS: Record<string, string> = {
   waiting: "дождались блокирующих задач",
   // PLG-35: the task waited in Todo until a time (`--wait-until`); the time came or the wait was taken off.
   "wait-until": "дождались срока ожидания",
-  rethink: "блокирующую задачу отменили — пересмотри задачу",
+  rethink: "блокирующую задачу отменили или удалили — пересмотри задачу: нужна ли она и что делать без блокирующей",
   // PLG-110: the task stood In Progress with its sessions closed or in error (a provider's limit).
   orphan: "прошлый исполнитель упал (сессия закрыта или в ошибке — например, по лимиту провайдера) и не вернулся; задача стояла в In Progress без исполнителя",
   // PLG-140: the executor's session was closed with the daemon (the Paseo app started again).

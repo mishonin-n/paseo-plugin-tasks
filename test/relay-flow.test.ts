@@ -1286,6 +1286,56 @@ describe("relay flow", () => {
     expect(relay!.state.listEvents({ type: "status" }).some((e) => e.taskKey === work.key && e.text.startsWith(`${work.key}: дождалась блокирующих задач (все Done)`))).toBe(true);
   });
 
+  for (const end of ["canceled", "removed"] as const) {
+    it(`PLG-157 review 2 (§20 п. 35): one blocker ${end}, the other Done — \`rethink\` stays; the handoff takes it off → the executor is carried on in its workspace as a rethink`, async () => {
+      const { make } = board();
+      const work = make("Work", "todo", "high");
+      const b = make("B", "backlog");
+      const c = make("C", "backlog");
+      await writeConfig({ concurrency: 2 }, { maxAgents: 4 });
+      start();
+      const endHandoffs = async () => {
+        for (const h of fake.created.filter((x) => x.prompt.includes("Ты передающий"))) {
+          if (fake.agents.get(h.agentId)?.status === "running") await turnEnds(h.agentId, "Очередь ясна.\nПервой: нет");
+        }
+      };
+      await relay!.reconcileNow();
+      await endHandoffs();
+      await relay!.reconcileNow();
+      const old = fake.created.find((x) => executorsOn(work.key, x))!;
+      expect(old).toBeDefined();
+      expect((await runTasksCli(["block", work.key, "--by", b.key, "--by", c.key, "--reason", "нужны B и C"], store, domain, { threadId: old.agentId })).exitCode).toBe(0);
+      await agentSays(old.agentId, work.id, "Передаю: ветка feat/work, осталось подключить B и C.\nПредлагаю следующим: нет");
+      await turnEnds(old.agentId);
+      await relay!.reconcileNow();
+      await endHandoffs();
+
+      if (end === "canceled") domain.updateTask({ taskId: b.id, status: "canceled", authorName: "You" });
+      else await domain.deleteTask({ taskId: b.id });
+      domain.updateTask({ taskId: c.id, status: "done", authorName: "You" });
+      const names = () => store.tasks.listLabelsForTask(work.id).map((l) => l.name).sort();
+      expect(names()).toEqual(["rethink"]);
+      expect(store.tasks.listComments(work.id).some((x) => x.body.includes("все блокирующие задачи Done"))).toBe(false);
+      await relay!.reconcileNow();
+      await endHandoffs();
+      await relay!.reconcileNow();
+      // Not given out while `rethink` is on.
+      expect(fake.created.filter((x) => executorsOn(work.key, x))).toHaveLength(1);
+      expect(relay!.state.listEvents({ type: "status" }).some((e) => e.taskKey === work.key && e.text.includes(end === "canceled" ? "блокирующую задачу отменили" : "блокирующую задачу удалили"))).toBe(true);
+      expect(relay!.state.listEvents({ type: "status" }).some((e) => e.taskKey === work.key && e.text.includes("все Done"))).toBe(false);
+
+      // The handoff triaged it: `rethink` off → the old executor's continuation, as a rethink.
+      domain.updateTask({ taskId: work.id, labelIds: [], authorName: "agent (handoff)" });
+      await relay!.reconcileNow();
+      await endHandoffs();
+      await relay!.reconcileNow();
+      const carried = fake.created.filter((x) => executorsOn(work.key, x)).slice(1);
+      expect(carried).toHaveLength(1);
+      expect(carried[0]!.workspaceId).toBe(old.workspaceId);
+      expect(carried[0]!.prompt).toContain("Продолжение: блокирующую задачу отменили или удалили — пересмотри задачу");
+    });
+  }
+
   it("PLG-157 (§20 п. 36): without relay.json the watch still settles — `waiting` off when the blocker is Done", async () => {
     const { make } = board();
     const work = make("Work");

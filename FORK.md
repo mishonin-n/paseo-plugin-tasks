@@ -224,7 +224,10 @@ exists or not) settles the rows after every `updateTask`/`boardMove`/`deleteTask
 the relay pass settles them again: blocker Done → row closed, the last one → `waiting` off and «Дождалась …»; Canceled
 or deleted → `waiting` → `rethink`; a blocker gets the waiting task's priority, up the chain. The decider reads open
 rows in `isBlocked` (`TaskView.blocks`, `server/relay/snapshot.ts`) and puts a task whose wait ended into the
-continuations' group of the queue. Board: `client/block-mark.tsx`, `client/block-logic.ts` (RPC `tasks.blocks`,
+continuations' group of the queue. How a wait ended is read over the whole wait (`lastEpisode`, `episodeOutcome`): a
+blocker canceled or deleted on the way keeps it a rethink though the others end Done. `waiting` is shared with the wait
+until a time (PLG-35, `relay_waits`): the end of one keeps the label while the other is on (`pendingTimeWait` in
+deps.ts, the open-row check in `wait-until.ts` `--no-wait` and in the decider's time branch). Board: `client/block-mark.tsx`, `client/block-logic.ts` (RPC `tasks.blocks`,
 `shared/blocks-contract.ts`, registered by `startRelay`). Tests: `test/fork-deps.test.ts` and the PLG-157 cases in
 `test/relay-decide.test.ts`, `test/relay-flow.test.ts`.
 

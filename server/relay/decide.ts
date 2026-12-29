@@ -1003,6 +1003,14 @@ export function decide(s: ChainSnapshot): Action[] {
       continue;
     }
     if (Date.parse(wait.until) > now) continue;
+    // Still waits for other tasks (PLG-157): the time is over, the shared label stays until they are Done.
+    const stillBlocked = task.blocks?.open ?? [];
+    if (stillBlocked.length > 0) {
+      actions.push({ kind: "comment", taskId: task.id, body: `Срок ${at} прошёл, но задача ещё ждёт ${stillBlocked.map((b) => b.key).join(", ")} — \`waiting\` остаётся до их Done.`, onceKey: `waited-until-comment:${task.id}:${wait.until}` });
+      actions.push({ kind: "clearWait", taskId: task.id });
+      journal(`${task.key}: срок ${at} прошёл, ещё ждёт ${stillBlocked.map((b) => b.key).join(", ")}.`, `waited-until:${task.id}:${wait.until}`, "note", task.id);
+      continue;
+    }
     setStatus(task, { remove: ["waiting"] });
     actions.push({ kind: "comment", taskId: task.id, body: waitedLine(wait, waitTz), onceKey: `waited-until-comment:${task.id}:${wait.until}` });
     actions.push({ kind: "clearWait", taskId: task.id });
@@ -1020,7 +1028,9 @@ export function decide(s: ChainSnapshot): Action[] {
     const b = task.blocks;
     if (!b || b.open.length > 0 || !b.resolvedAt || !inChain(task) || task.status === "done" || task.status === "canceled") continue;
     if (b.lastResolution === "done" || b.lastResolution === "unblocked") {
-      journal(`${task.key}: ${b.lastResolution === "done" ? "дождалась блокирующих задач (все Done)" : "ожидание других задач снято вручную"} — \`waiting\` снята, задача первой в очереди.`, `unblocked:${task.id}:${b.resolvedAt}`, "status", task.id);
+      // A wait until a time still ahead keeps `waiting` (PLG-35): the queue takes it at the time.
+      const later = task.wait && Date.parse(task.wait.until) > now ? `, но ещё ждёт срока ${formatWaitTime(task.wait.until, waitTz)} — \`waiting\` остаётся` : " — `waiting` снята, задача первой в очереди";
+      journal(`${task.key}: ${b.lastResolution === "done" ? "дождалась блокирующих задач (все Done)" : "ожидание других задач снято вручную"}${later}.`, `unblocked:${task.id}:${b.resolvedAt}`, "status", task.id);
     } else if (b.lastResolution === "canceled" || b.lastResolution === "removed") {
       journal(`${task.key}: блокирующую задачу ${b.lastResolution === "canceled" ? "отменили" : "удалили"} — \`rethink\`, в очередь после разбора.`, `unblocked:${task.id}:${b.resolvedAt}`, "status", task.id);
     }
