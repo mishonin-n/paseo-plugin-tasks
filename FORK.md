@@ -65,11 +65,13 @@ reason `orphan`): the queue carries it on in its workspace when a provider has r
 error are archived. In Progress comes with its comments in the snapshot for this. Tests:
 `test/relay-orphan.test.ts`, «PLG-110» in `test/relay-flow.test.ts`.
 Idle sessions of earlier executor runs (closed, a later executor run after them) do not keep such a task
-(PLG-140, PRO-83). A run opened before the relay started whose agent is gone at the first look was closed
-with the daemon (the Paseo app started again; design §19h1, `server/relay/restart.ts`): the executor's task
+(PLG-140, PRO-83). A run opened before the relay started whose agent is already gone on the relay's first pass
+after its start was closed with the daemon (the Paseo app started again; design §19h1, `server/relay/restart.ts`): the executor's task
 goes back to Todo as a continuation in the same pass (resume reason `restart`), a reviewer's check runs
 again; the run is no work (`wasNoWork`: not counted against `runsPerTaskPerDay`, no «twice failed», no report
-for the handoff). The start time comes from `startRelay` into the snapshot (`relayStartedAt`). Tests:
+for the handoff). The start time and the agents of open runs alive on the first pass come from `startRelay` into the
+snapshot (`relayStartedAt`, `aliveAtRelayStart`): an agent alive then and gone later closed while the relay
+ran (a reload of the plugin restarts the relay, not the agents) — the old «закрыта без отчёта». Tests:
 `test/relay-restart.test.ts`, «PLG-140» in `test/relay-flow.test.ts`.
 A notified comment wakes only an agent the relay runs (PLG-111, design §19i, `server/relay/comment-route.ts`):
 `startRelay` wraps `domain.createComment` (installed before `watchDomain`, upstream `deliverCommentToLatestAgent`

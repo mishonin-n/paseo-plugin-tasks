@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApiStore, createDomainHandlers, NUDGE_MESSAGE, sweepStoppedTasks, type TasksApiStore, type TasksDomain } from "../server/domain";
 import { startRelay, watchDomain, type RelayHandle } from "../server/relay";
 import { RELAY_AUTHOR } from "../server/relay/act";
+import { wasNoWork } from "../server/relay/decide";
 import { flushOutbox, initOutbox, putNotice } from "../server/relay/outbox";
 import { confirmRunAgents, loadLiveAgents } from "../server/relay/snapshot";
 import { openTasksDatabase } from "../server/sqlite";
@@ -840,6 +841,36 @@ describe("relay flow", () => {
     expect(relay!.state.listEvents({ type: "launch" }).some((e) => e.text.includes(`на ${work.key} (продолжение: сессию закрыл перезапуск демона)`))).toBe(true);
     expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
     expect(relay!.state.listEvents({ type: "sleep" }).filter((e) => e.text.includes("запусков исполнителя сегодня"))).toEqual([]);
+  });
+
+  it("PLG-140 review: a reload of the plugin restarts the relay, not the agents — an executor alive on the first pass after it and closed later is «закрыта без отчёта», counted against the day, not «демон перезапущен»", async () => {
+    const { make } = board();
+    const work = make("Work");
+    let shift = 0;
+    await writeConfig({ limits: { runsPerTaskPerDay: 1 } });
+    start({ now: () => Date.now() + shift });
+    await relay!.reconcileNow();
+    const first = fake.created.find((c) => executorsOn(work.key, c))!;
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+
+    // `paseo plugin update tasks`: the relay starts again, the agent works on.
+    relay!.stop();
+    relay = null;
+    shift = 60_000;
+    start({ now: () => Date.now() + shift });
+    await relay!.reconcileNow();
+    expect(relay!.state.listRunsOfAgent(first.agentId)).toEqual([expect.objectContaining({ endedAt: null })]);
+
+    // An hour later the session closes without a report, while the relay runs.
+    fake.agents.get(first.agentId)!.status = "closed";
+    shift = 3_600_000;
+    await relay!.reconcileNow();
+    expect(relay!.state.listRunsOfAgent(first.agentId)).toEqual([expect.objectContaining({ outcome: "silent", detail: "сессия закрыта без отчёта" })]);
+    expect(relay!.state.listResumes().filter((r) => r.reason === "restart")).toEqual([]);
+    expect(relay!.state.listEvents({ type: "status" }).some((e) => e.text.includes("демон перезапущен"))).toBe(false);
+    expect(relayComments(work.id).some((b) => b.includes("демон перезапущен"))).toBe(false);
+    // The run counts against runsPerTaskPerDay (decide.ts dayRuns skips only wasNoWork).
+    expect(relay!.state.listRunsOfAgent(first.agentId).map(wasNoWork)).toEqual([false]);
   });
 
   // PLG-95: a reviewer's session ZeroSub carried on in the reviewer's own copy.

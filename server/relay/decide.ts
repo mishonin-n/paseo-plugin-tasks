@@ -391,7 +391,7 @@ export function decide(s: ChainSnapshot): Action[] {
       digest(task.key, `${task.key} «${task.title}»: исполнитель застрял, место освобождено.`, `notify:stuck:${run.id}`);
       return;
     }
-    if (!agent && closedWithDaemon(run, agent, s.relayStartedAt)) {
+    if (!agent && closedWithDaemon(run, agent, s)) {
       // Closed with the daemon (PLG-140, restart.ts): no work of the task, and nobody to wait for.
       // Back to the queue as a continuation in this pass; the run is not counted against the day.
       const fields = report();
@@ -530,7 +530,7 @@ export function decide(s: ChainSnapshot): Action[] {
       return;
     }
     if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
-    if (!agent && closedWithDaemon(run, agent, s.relayStartedAt)) {
+    if (!agent && closedWithDaemon(run, agent, s)) {
       // Closed with the daemon (PLG-140): no failed check — the queue starts the check again; the run
       // counts neither for «twice failed» nor against the day.
       close(run, "failed", { detail: CLOSED_WITH_DAEMON });
