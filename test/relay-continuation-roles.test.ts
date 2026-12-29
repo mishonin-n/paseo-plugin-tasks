@@ -260,6 +260,62 @@ describe("relay: the product's session ZeroSub carried on (PLG-136)", () => {
   });
 });
 
+// ── Review round 1 (PLG-136): several questions, and a continuation attached in advance ──
+describe("relay: the product's continuation on several questions and attached to the card (PLG-136 check)", () => {
+  const sys = (body: string, createdAt: string) => comment({ kind: "system", authorName: "Tasks", body, createdAt });
+  const question = (key: string, patch: Partial<TaskView> = {}) =>
+    task(key, {
+      status: "on_hold",
+      labels: ["question"],
+      comments: [comment({ body: `Вопрос: продакту — ${key}: вариант A или Б?`, createdAt: iso(50 * MIN) }), sys("Labels changed to question by agent (x)", iso(49 * MIN))],
+      ...patch,
+    });
+  // The turn on two questions, the first (where the run is kept) PLG-5; it closed failed 4 s ago.
+  const twoQuestions = () =>
+    closedFailed(failedTurn({ role: "product", taskId: "t-PLG-5", reason: productRunReason("PLG", ["t-PLG-5", "t-PLG-6"]), presetName: "Product" }), 4000);
+
+  for (const first of ["todo", "done", "canceled"] as const) {
+    it(`the first question is ${first} and the second still waits: the continuation gets the product's run, no second product`, () => {
+      const r = twoQuestions();
+      const b = carried(r.agentId);
+      const tasks = [question("PLG-5", first === "todo" ? {} : { status: first, labels: [] }), question("PLG-6")];
+      const actions = decide(snap({ tasks, taskRuns: history(r), runsToday: [r], live: live(inError(r), b) }));
+      expect(of(actions, "adoptContinuation")).toEqual([expect.objectContaining({ role: "product", reason: r.reason, taskId: "t-PLG-5", agentId: b.id, ofRunId: r.id })]);
+      expect(launches(actions)).toEqual([]);
+      expect(of(actions, "journal").filter((j) => j.onceKey === `stray:${b.id}`)).toEqual([]);
+    });
+  }
+
+  it("every question of the turn is closed: the continuation is not adopted, yet while it works no second product starts for a new question", () => {
+    const r = twoQuestions();
+    const b = carried(r.agentId);
+    const tasks = [task("PLG-5", { status: "done" }), task("PLG-6", { status: "canceled" }), question("PLG-7")];
+    const actions = decide(snap({ tasks, taskRuns: history(r), runsToday: [r], live: live(inError(r), b) }));
+    expect(of(actions, "adoptContinuation")).toEqual([]);
+    expect(of(actions, "journal").filter((j) => j.onceKey === `stray:${b.id}`)).toEqual([
+      expect.objectContaining({ event: "note", text: `PLG-5: продолжение сбойной сессии (${agentLabel(b)}) работает, а ход продакта PLG закрыт — считаю работой на доске, ничего не запускаю.` }),
+    ]);
+    expect(launches(actions)).toEqual([]);
+    // It is gone: the new question gets its product.
+    const after = decide(snap({ tasks, taskRuns: history(r), runsToday: [r], live: live(inError(r), { ...b, status: "closed" }) }));
+    expect(of(after, "launchProduct")).toEqual([expect.objectContaining({ prefix: "PLG", taskIds: ["t-PLG-7"] })]);
+  });
+
+  it("a continuation attached to the card before the pass takes one place of its role, not an executor's too", () => {
+    const cfg = config({ concurrency: 1 });
+    const max2 = { ...cfg, maxAgents: 2 };
+    const r = failedTurn({ role: "product", taskId: "t-PLG-5", reason: productRunReason("PLG", ["t-PLG-5"]), presetName: "Product" });
+    const b = carried(r.agentId);
+    const ready = task("PLG-8");
+    const pass = (threads: ReturnType<typeof attached>[]) =>
+      decide(snap({ cfg: max2, tasks: [question("PLG-5", { threads }), ready], openRuns: [r], live: live(inError(r), b) }));
+    for (const actions of [pass([]), pass([attached(b)])]) {
+      expect(of(actions, "adoptContinuation")).toEqual([expect.objectContaining({ role: "product", agentId: b.id })]);
+      expect(of(actions, "launchExecutor")).toEqual([expect.objectContaining({ taskId: ready.id })]);
+    }
+  });
+});
+
 // ── Urgent: the product, then the director ───────────────────────────
 describe("relay: the urgent product's and the director's sessions ZeroSub carried on (PLG-136)", () => {
   const raised = comment({ body: "Срочно: сайт отдаёт 502 с 09:50", createdAt: iso(10 * MIN), threadId: "exec", authorName: "agent (exec)" });

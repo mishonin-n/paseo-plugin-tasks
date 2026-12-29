@@ -860,14 +860,22 @@ export function decide(s: ChainSnapshot): Action[] {
     turns.set(k, [...(turns.get(k) ?? []), run]);
   }
   const strayOtherSeen = new Set<string>();
+  // A product's continuation at work with its turn closed and not adopted: the project has its product
+  // all the same — no second one launched beside it while it works.
+  const productStray = new Set<string>();
+  const isClosedTask = (id: string) => ["done", "canceled"].includes(byId.get(id)?.status ?? "canceled");
   for (const [k, list] of turns) {
     const sorted = [...list].sort((a, b) => a.startedAt.localeCompare(b.startedAt));
     const latest = sorted.at(-1)!;
     const openOne = sorted.find((r) => !r.endedAt && !closed.has(r.id));
     const task = byId.get(latest.taskId);
     if (!task || carriedTurns.has(k)) continue;
+    // The turn's work is still there: for a product on several questions, any question of its reason
+    // still open — the first one (where its run is kept) may be closed already.
+    const product = latest.role === "product" && !urgentRunOf(latest) ? productRunOf(latest) : null;
+    const workLeft = product ? product.taskIds.some((id) => !isClosedTask(id)) : !isClosedTask(task.id);
     const goesOn = !openOne && latest.endedAt && latest.outcome === "failed" ? continuationOf(s.live, latest.agentId) : null;
-    if (goesOn && !runAgents.has(goesOn.id) && goesOn.status !== "error" && !["done", "canceled"].includes(task.status)) {
+    if (goesOn && !runAgents.has(goesOn.id) && goesOn.status !== "error" && workLeft) {
       adoptContinuation(latest, task, goesOn);
       if (latest.role === "handoff") {
         handoffOpen = true;
@@ -883,6 +891,7 @@ export function decide(s: ChainSnapshot): Action[] {
         if (strayOtherSeen.has(stray.id) || runAgents.has(stray.id) || !isAtWork(stray)) continue;
         strayOtherSeen.add(stray.id);
         straysOther.push(stray);
+        if (product && !openOne) productStray.add(product.prefix);
         journal(
           openOne
             ? `${task.key}: продолжение сбойной сессии (${agentLabel(stray)}) работает вместе с ${who} эстафеты — два агента на одном ходе; нового запуска нет.`
@@ -1340,7 +1349,9 @@ export function decide(s: ChainSnapshot): Action[] {
     if (task.status === "done" || task.status === "canceled") continue;
     for (const thread of task.threads) {
       const agent = s.live.get(thread.threadId);
-      if (agent && !relayAgents.has(agent.id) && !counted.has(agent.id) && isAtWork(agent)) {
+      // A continuation the relay's runs account for (PLG-136 check): attached to the card already, it is
+      // still its run's — a slot of its role or an executor's, counted once below, not a manual agent.
+      if (agent && !relayAgents.has(agent.id) && !ofRuns.has(agent.id) && !counted.has(agent.id) && isAtWork(agent)) {
         counted.add(agent.id);
         atWorkOn(task);
         // A blocked task started by hand: not stopped, only noted (§13).
@@ -1523,7 +1534,7 @@ export function decide(s: ChainSnapshot): Action[] {
 
   // ── Product launches (PLG-49): not an executor's slot, counted in launchesPerDay and maxAgents ──
   for (const [prefix, list] of productQuestions) {
-    if (productOpen.has(prefix)) continue;
+    if (productOpen.has(prefix) || productStray.has(prefix)) continue;
     const failedBefore = productRuns.filter((r) => r.outcome === "failed" && list.some((t) => givenTo(r, prefix, t.id) && r.startedAt >= askedOf.get(t.id)!.comment.createdAt));
     const attempt = failedBefore.length > 0 ? 2 : 1;
     const choice = choosePreset({ role: "product", prefix, attempt, previous: failedBefore.at(-1)?.presetName ?? null }, chooseCtx);
