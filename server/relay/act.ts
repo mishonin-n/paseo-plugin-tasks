@@ -736,7 +736,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       const ws = await workspaceDirectory(paseo, action.workspaceId);
       if (!ws || ws.archived) return;
       if (!ws.kind || !LOCAL_WORKSPACE_KINDS.has(ws.kind)) {
-        journal(`Рабочее место ${action.workspaceId} (${ws.kind ?? "?"}) не архивировано: worktree архивируется после проверки ветки (этап 3).`, `ws-skip:${action.workspaceId}`, { type: "archive" });
+        journal(`Рабочее место ${action.workspaceId} (${ws.kind ?? "?"}) не архивировано: worktree уходит в архив закрытых задач (relay.json «archive», PLG-159) — после проверки ветки.`, `ws-skip:${action.workspaceId}`, { type: "archive" });
         return;
       }
       const result = await paseo.workspaces.archive(action.workspaceId);
@@ -881,7 +881,7 @@ async function archiveCard(action: Extract<Action, { kind: "archiveCard" }>, ctx
       continue;
     }
     if (!ws.kind || !LOCAL_WORKSPACE_KINDS.has(ws.kind)) {
-      journal(`Рабочее место ${workspaceId} (${ws.kind ?? "?"}) не архивировано: worktree архивируется после проверки ветки (этап 3).`, `ws-skip:${workspaceId}`, { type: "archive", taskId: action.taskId });
+      journal(`Рабочее место ${workspaceId} (${ws.kind ?? "?"}) не архивировано: worktree уходит в архив закрытых задач (relay.json «archive», PLG-159) — после проверки ветки.`, `ws-skip:${workspaceId}`, { type: "archive", taskId: action.taskId });
       state.once(doneKey);
       continue;
     }

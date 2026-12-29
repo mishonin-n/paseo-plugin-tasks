@@ -268,6 +268,8 @@ const FORK_COLUMNS = [
   { table: "presets", column: "quota_source_id", definition: "TEXT" },
   // fork: unanswered comment (FORK.md)
   { table: "tasks", column: "unanswered_comment_id", definition: "TEXT" },
+  // fork: archive (FORK.md) — a closed task archived with its workspaces is hidden, not deleted (PLG-159)
+  { table: "tasks", column: "archived_at", definition: "TEXT" },
 ] as const;
 
 function ensureForkColumns(db: PluginDatabase): void {
