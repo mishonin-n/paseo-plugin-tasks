@@ -54,7 +54,10 @@ the Telegram bridge) is work on the task and is attached to the card (`attachCon
 The product, the lead of an epic, the director and the handoff are carried on the same way (PLG-136): the
 continuation gets a run of the same role and `reason` (`product:…`, `lead:…`, `urgent:…`, `handoff:plan`),
 no retry starts beside it, its answer is the role's; their agents stopped on a limit wait
-`CONTINUATION_WAIT_MS`, and the handoff's retry after a limit waits for the next pass.
+`CONTINUATION_WAIT_MS`, and the handoff's retry after a limit waits for the next pass. A product's turn on
+several questions goes on while any of them is open (its first task may be closed); a continuation at work
+whose turn is closed still holds the project's product; one attached to the card before the pass is its
+run's, not an agent started by hand (no executor's slot, counted once in `maxAgents`).
 Tests: `test/relay-continuation-roles.test.ts`, «PLG-136» in `test/relay-flow.test.ts`.
 A task In Progress whose sessions are all closed or in error (their ZeroSub continuations too), with no
 open run (PLG-110, design §19h, `server/relay/orphan.ts`), goes back to Todo as a continuation (resume
