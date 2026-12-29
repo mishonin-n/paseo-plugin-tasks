@@ -1953,3 +1953,59 @@ describe("relay: todoMin does not count Todo tasks the queue will not start toda
     expect(plain).toContain("Пополнение: в Todo 1 из 3 (todoMin). Перенеси");
   });
 });
+
+describe("relay: a role that carries the question up is no answer (PLG-125, AUT-11 28.12)", () => {
+  const sys = (body: string, createdAt: string, authorName = "Tasks") => comment({ kind: "system", authorName, body, createdAt });
+  const dir = "agent (dir)";
+  // The AUT-11 case: the executor's question to the owner with urgent, the product passes it up, the director
+  // carries it to the owner's batch, takes urgent off and keeps question.
+  const aut11 = (directorComments: CommentView[], labels = ["question", "task"]) =>
+    task("PLG-11", {
+      status: "on_hold",
+      labels,
+      comments: [
+        comment({ authorName: "agent (exec)", threadId: "exec", body: "Вопрос: владельцу, одной пачкой: 1. вариант (а) или (б) — рекомендую (б)…", createdAt: iso(12 * MIN) }),
+        comment({ authorName: "agent (exec)", threadId: "exec", body: "Срочно: нужен ответ владельца по п. 3.", createdAt: iso(12 * MIN - 500) }),
+        sys("Status changed to On Hold by agent (exec)", iso(12 * MIN - 400), "agent (exec)"),
+        sys("Labels changed to question, task, urgent by agent (exec)", iso(12 * MIN - 400), "agent (exec)"),
+        comment({ authorName: "agent (prod)", threadId: "prod", body: "К директору: срочно — решить может только владелец.", createdAt: iso(11 * MIN) }),
+        ...directorComments,
+      ],
+    });
+
+  it("«Директор: … — в пачку владельцу …» not at the start, question kept → stays On Hold, no new executor, no notice", () => {
+    const t = aut11([
+      comment({ authorName: dir, threadId: "dir", body: "Директор: срочным сообщением владельца не бужу — в пачку владельцу 28.12, 19:00, первым пунктом и отдельной кнопкой. Почему не сразу: до пачки два часа, риск не меняется.", createdAt: iso(10 * MIN) }),
+      sys(`Labels changed to question, task by ${dir}`, iso(10 * MIN - 200), dir),
+    ]);
+    const actions = decide(snap({ tasks: [t] }));
+    expect(of(actions, "setStatus").filter((a) => a.taskId === t.id)).toHaveLength(0);
+    expect(of(actions, "launchExecutor")).toHaveLength(0);
+    expect(of(actions, "notify").filter((n) => n.taskKey === "PLG-11")).toHaveLength(0);
+  });
+
+  it("a director's answer after which the director kept question on an On Hold task is no answer either", () => {
+    const t = aut11([
+      comment({ authorName: dir, threadId: "dir", body: "Директор: это решает владелец, жду его ответа на пачку.", createdAt: iso(10 * MIN) }),
+      sys(`Labels changed to question, task by ${dir}`, iso(10 * MIN - 200), dir),
+    ]);
+    expect(of(decide(snap({ tasks: [t] })), "setStatus").filter((a) => a.taskId === t.id)).toHaveLength(0);
+  });
+
+  it("«Директор: да, делай …» still returns the task to Todo without question; so does an answer with question taken off", () => {
+    const plain = aut11([comment({ authorName: dir, threadId: "dir", body: "Директор: да, делай вариант (б), обратимо.", createdAt: iso(10 * MIN) })], ["question", "task"]);
+    expect(of(decide(snap({ tasks: [plain] })), "setStatus")).toEqual([expect.objectContaining({ taskId: plain.id, status: "todo", removeLabels: ["question"] })]);
+    // The director answered and took urgent off, question too → Todo (the label line no longer has question).
+    const off = aut11([
+      comment({ authorName: dir, threadId: "dir", body: "Директор: да, делай вариант (б).", createdAt: iso(10 * MIN) }),
+      sys(`Labels changed to task by ${dir}`, iso(10 * MIN - 200), dir),
+    ], ["task"]);
+    expect(of(decide(snap({ tasks: [off] })), "setStatus")).toEqual([expect.objectContaining({ taskId: off.id, status: "todo" })]);
+    // Someone else kept the label after the director's answer: the answer still counts.
+    const other = aut11([
+      comment({ authorName: dir, threadId: "dir", body: "Директор: да, делай вариант (б).", createdAt: iso(10 * MIN) }),
+      sys("Labels changed to question, task by agent (other)", iso(9 * MIN), "agent (other)"),
+    ]);
+    expect(of(decide(snap({ tasks: [other] })), "setStatus")).toEqual([expect.objectContaining({ taskId: other.id, status: "todo", removeLabels: ["question"] })]);
+  });
+});

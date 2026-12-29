@@ -337,8 +337,22 @@ export const VERDICT_REQUEST =
 // ── Lists of questions (PLG-49) ──
 // A role up the ladder answers in the task: «Директор: …», «Директор 27.12: …», «Ответ директора: …»,
 // «Решение продакта: …» (bold allowed). «Директор: к владельцу …» or «к директору: …» passes the
-// question up and is no answer. Null — not an answer of these roles.
+// question up and is no answer (ladderHandoff). Null — not an answer of these roles.
 export function ladderAnswer(body: string, roles: readonly string[]): { role: string; text: string } | null {
+  const reply = ladderReply(body, roles);
+  return reply && !passesUp(reply.text) ? reply : null;
+}
+
+// A role's comment that passes the question up: «Директор: в пачку владельцу …», «Продакт: к
+// директору …» — also further on in the first sentence (PLG-125, AUT-11 28.12: «Директор: срочным
+// сообщением владельца не бужу — в пачку владельцу 28.12, 19:00, …» was taken for an answer and
+// the question went back to Todo without the owner). The role, or null.
+export function ladderHandoff(body: string, roles: readonly string[]): string | null {
+  const reply = ladderReply(body, roles);
+  return reply && passesUp(reply.text) ? reply.role : null;
+}
+
+function ladderReply(body: string, roles: readonly string[]): { role: string; text: string } | null {
   for (const role of roles) {
     const word = role.trim().toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     if (!word) continue;
@@ -348,11 +362,33 @@ export function ladderAnswer(body: string, roles: readonly string[]): { role: st
     );
     const match = body.match(pattern);
     if (!match) continue;
-    const text = match[1]!.trim();
-    if (/^(?:к|несу|передаю|отдаю|вопрос)\s+(?:владельцу|директору|продакту)/i.test(text) || /^в\s+пачку/i.test(text)) return null;
-    return { role: role.trim().toLowerCase(), text };
+    return { role: role.trim().toLowerCase(), text: match[1]!.trim() };
   }
   return null;
+}
+
+// The first sentence of an answer: up to the first «.», «!», «?», «…» before a space, or the first
+// line («28.12», «19:00» do not end it).
+function firstSentence(text: string): string {
+  return text.split(/\r?\n/)[0]!.split(/[.!?…](?=\s|$)/)[0]!;
+}
+
+// «к владельцу», «несу директору», «в пачку …» at the start; further on in the first sentence too,
+// unless it is negated: «в пачку не несу», «не к владельцу».
+const PASS_UP_START = /^(?:к|несу|несём|несем|передаю|передаём|передаем|отдаю|поднимаю|вопрос)\s+(?:владельцу|директору|продакту)(?![а-яё])|^в\s+пачк[уе](?![а-яё])/i;
+const PASS_UP_INSIDE = /(?<![а-яё])(?:в\s+пачк[уе]|(?:к|несу|несём|несем|передаю|передаём|передаем|отдаю|поднимаю)\s+(?:владельцу|директору))(?![а-яё])/gi;
+
+function passesUp(text: string): boolean {
+  if (PASS_UP_START.test(text)) return true;
+  const sentence = firstSentence(text);
+  for (const match of sentence.matchAll(PASS_UP_INSIDE)) {
+    const at = match.index ?? 0;
+    const before = sentence.slice(0, at);
+    const after = sentence.slice(at + match[0].length);
+    if (/(?<![а-яё])не\s+$/i.test(before) || /^\s+(?:владельцу\s+|директору\s+)?(?:не|нет)(?![а-яё])/i.test(after)) continue;
+    return true;
+  }
+  return false;
 }
 
 // An epic plan item in the owner's zone (owner-zones): a line of the plan that mentions «зона
