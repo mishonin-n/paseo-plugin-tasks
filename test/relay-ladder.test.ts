@@ -187,6 +187,25 @@ describe("ladder: reading the answers", () => {
     expect(ladderAnswer("Директор: владельцу не нести, делай A", roles)?.role).toBe("директор");
   });
 
+  it("a comment that says the question still waits for the owner is no answer, anywhere in it (PLG-204, PLG-171 29.12)", () => {
+    const roles = ["директор", "продакт"];
+    const plg171 = "Директор: принял уточнение продакта — в пачке 29.12 вопрос идёт одной строкой «да / нет» (агент сам создаёт токен и туннель, вход уже есть), пункт в `inbox/owner-queue.md` записан. Метка question остаётся до ответа владельца.";
+    expect(ladderAnswer(plg171, roles)).toBeNull();
+    expect(ladderHandoff(plg171, roles)).toBe("директор");
+    for (const body of [
+      "Директор: принял уточнение. Метка question остаётся до ответа владельца.",
+      "Директор: принял. Метка `question` остается.",
+      "Директор: формулировку поправил.\n\nQuestion оставляю, статус не меняю.",
+      "Директор: учёл. Question не снимаю.",
+      "Директор: учёл. Решение за ним, ждёт ответа владельца.",
+      "Директор: поправил строку. Жду «да» владельца.",
+    ]) expect(ladderAnswer(body, roles), body).toBeNull();
+    // Answers: the owner's wait denied, or not about the question.
+    expect(ladderAnswer("Директор: да, делай — ответа владельца не жду, это обратимо.", roles)?.role).toBe("директор");
+    expect(ladderAnswer("Директор: решаю сам, не ждём владельца — делай вариант (б).", roles)?.role).toBe("директор");
+    expect(ladderAnswer("Директор: да, делай вариант (б), question снимаю.", roles)?.role).toBe("директор");
+  });
+
   it("plan items of the owner's zone are the lines that mention it, except «Зона владельца: нет»", () => {
     expect(planOwnerZone("## План\n1. PLG-7 API\n2. Публикация в Play (зона владельца: публичное)")).toEqual(["2. Публикация в Play (зона владельца: публичное)"]);
     expect(planOwnerZone("## План\n1. PLG-7\nЗона владельца: нет")).toEqual([]);

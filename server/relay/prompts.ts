@@ -346,7 +346,8 @@ export function ladderAnswer(body: string, roles: readonly string[]): { role: st
 // A role's comment that passes the question up: «Директор: в пачку владельцу …», «Продакт: к
 // директору …» — also further on in the first sentence (PLG-125, AUT-11 28.12: «Директор: срочным
 // сообщением владельца не бужу — в пачку владельцу 28.12, 19:00, …» was taken for an answer and
-// the question went back to Todo without the owner). The role, or null.
+// the question went back to Todo without the owner), or a comment that says the question still
+// waits for the owner (PLG-204). The role, or null.
 export function ladderHandoff(body: string, roles: readonly string[]): string | null {
   const reply = ladderReply(body, roles);
   return reply && passesUp(reply.text) ? reply.role : null;
@@ -378,8 +379,23 @@ function firstSentence(text: string): string {
 const PASS_UP_START = /^(?:к|несу|несём|несем|передаю|передаём|передаем|отдаю|поднимаю|вопрос)\s+(?:владельцу|директору|продакту)(?![а-яё])|^в\s+пачк[уе](?![а-яё])/i;
 const PASS_UP_INSIDE = /(?<![а-яё])(?:в\s+пачк[уе]|(?:к|несу|несём|несем|передаю|передаём|передаем|отдаю|поднимаю)\s+(?:владельцу|директору))(?![а-яё])/gi;
 
+// Anywhere in the comment, the role says the question still waits for the owner (PLG-204, PLG-171
+// 29.12: «Директор: принял уточнение продакта — в пачке 29.12 … Метка question остаётся до ответа
+// владельца.» sent the task to Todo and an executor started with no «да»): «question остаётся /
+// оставляю / не снимаю», «до ответа владельца», «ждёт ответа владельца» — unless negated («не ждёт
+// владельца»).
+const WAITS_FOR_OWNER = /(?<![а-яёa-z])(?:[`«"]?question[`»"]?\s+(?:остаётся|остается|оставляю|оставлена|оставлен|не\s+снимаю|не\s+снята)|до\s+ответа\s+владельца|(?:жду|ждёт|ждет|ждём|ждем|ожидаю|ожидает|ожидаем)\s+(?:ответа\s+|решения\s+|«?да»?\s+)?(?:от\s+)?владельца)(?![а-яё])/gi;
+
+function waitsForOwner(text: string): boolean {
+  for (const match of text.matchAll(WAITS_FOR_OWNER)) {
+    if (/(?<![а-яё])не\s+$/i.test(text.slice(0, match.index ?? 0))) continue;
+    return true;
+  }
+  return false;
+}
+
 function passesUp(text: string): boolean {
-  if (PASS_UP_START.test(text)) return true;
+  if (PASS_UP_START.test(text) || waitsForOwner(text)) return true;
   const sentence = firstSentence(text);
   for (const match of sentence.matchAll(PASS_UP_INSIDE)) {
     const at = match.index ?? 0;
