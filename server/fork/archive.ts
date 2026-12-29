@@ -36,6 +36,8 @@ const archiveSchema = z.object({
   afterDays: z.number().min(0).default(3),
   // A workspace of no task (scheduled runs, one-off sessions), local only, without activity this long.
   untrackedAfterDays: z.number().min(0).default(7),
+  // Folders whose workspaces of no task stay whatever their age (the owner's own chats): a path and all below it.
+  untrackedKeepDirs: z.array(z.string().min(1)).default([]),
   intervalMinutes: z.number().min(1).default(15),
   // A worktree's branch counts as merged when it is in one of these (local or origin/), in the base
   // the relay recorded for the task, or in the repository's origin/HEAD.
@@ -585,6 +587,7 @@ async function untrackedWorkspaces(deps: ArchivePassDeps, own: Ownership, agents
     if (ws.archived || own.tasksOfWorkspace.has(ws.id)) continue;
     // A worktree of no task is never touched; neither is a workspace the owner pinned.
     if (!ws.kind || !LOCAL_WORKSPACE_KINDS.has(ws.kind) || ws.pinned) continue;
+    if (ws.directory && settings.untrackedKeepDirs.some((keep) => within(ws.directory!, keep))) continue;
     const inside = agents.filter((a) => a.workspaceId === ws.id);
     // An agent of a task in it: the workspace is that task's, whatever Paseo's records say.
     if (inside.some((a) => ownedAgents.has(a.id))) continue;
@@ -615,6 +618,11 @@ async function untrackedWorkspaces(deps: ArchivePassDeps, own: Ownership, agents
     }
   }
   return out;
+}
+
+function within(path: string, dir: string): boolean {
+  const base = dir.replace(/\/+$/, "");
+  return path === base || path.startsWith(`${base}/`);
 }
 
 // ── Plan file and text ─────────────────────────────────────────────────
@@ -658,7 +666,9 @@ export function planText(plan: ArchivePlan): string {
     lines.push(`${title} (${items.length}):`);
     for (const t of items) {
       lines.push(`  ${t.key} ${t.status} ${t.closedAt.slice(0, 10)} — ${t.title}${t.action === "keep" ? ` — ${t.reason}` : ""}`);
-      for (const w of t.workspaces) lines.push(wsLine(w));
+      for (const w of t.workspaces) if (w.outcome !== "gone") lines.push(wsLine(w));
+      const gone = t.workspaces.filter((w) => w.outcome === "gone").length;
+      if (gone > 0) lines.push(`    уже в архиве рабочих мест: ${gone}`);
     }
     lines.push("");
   };

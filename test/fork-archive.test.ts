@@ -175,15 +175,20 @@ describe("PLG-159: archive of closed tasks and their workspaces", () => {
   it("58: dry-run only lists — nothing archived, the task stays on the board", async () => {
     const task = card("done");
     const { workspaceId, agentId } = session(task.id);
+    const old = session(task.id, { archived: true });
+    fake.agents.delete(old.agentId);
     const plan = await pass({ mode: "dry-run" });
     const entry = plan.tasks.find((t) => t.key === task.key)!;
     expect(entry.action).toBe("hide");
-    expect(entry.workspaces).toEqual([expect.objectContaining({ workspaceId, outcome: "ready", agentIds: [agentId] })]);
+    expect(entry.workspaces).toEqual([expect.objectContaining({ workspaceId, outcome: "ready", agentIds: [agentId] }), expect.objectContaining({ workspaceId: old.workspaceId, outcome: "gone" })]);
     expect(fake.archivedAgents).toEqual([]);
     expect(fake.archivedWorkspaces).toEqual([]);
     expect(archivedAt(task.id)).toBeNull();
     expect(board_()).toContain(task.key);
     expect(planText(plan)).toContain(`${task.key} done`);
+    // Workspaces archived before are a count, not a line each.
+    expect(planText(plan)).toContain("уже в архиве рабочих мест: 1");
+    expect(planText(plan)).not.toContain(old.workspaceId);
   });
 
   it("50, 55: Done longer than afterDays — agents and the local workspace archived without a branch check, task hidden; list --archived shows it", async () => {
@@ -365,10 +370,13 @@ describe("PLG-159: archive of closed tasks and their workspaces", () => {
     fake.workspaces.set("ws-pinned", { kind: "directory", dir, archived: false, activityAt: OLD, pinnedAt: OLD });
     fake.workspaces.set("ws-busy", { kind: "directory", dir, archived: false, activityAt: OLD });
     fake.agents.set("agent-busy", { id: "agent-busy", status: "running", workspaceId: "ws-busy", updatedAt: OLD, archivedAt: null, pendingPermissions: [] });
-    const dry = await pass({ mode: "dry-run" });
+    // The owner's own chats stay (untrackedKeepDirs).
+    await mkdir(join(dir, "chats", "a"), { recursive: true });
+    fake.workspaces.set("ws-chat", { kind: "directory", dir: join(dir, "chats", "a"), archived: false, activityAt: OLD });
+    const dry = await pass({ mode: "dry-run", untrackedKeepDirs: [join(dir, "chats")] });
     expect(dry.untracked.map((u) => [u.workspaceId, u.outcome])).toEqual([["ws-quiet", "ready"], ["ws-busy", "kept"]]);
     expect(fake.archivedWorkspaces).toEqual([]);
-    await pass({ mode: "live" });
+    await pass({ mode: "live", untrackedKeepDirs: [join(dir, "chats/")] });
     expect(fake.archivedWorkspaces).toEqual(["ws-quiet"]);
     expect(fake.archivedAgents).toEqual(["agent-quiet"]);
   });
