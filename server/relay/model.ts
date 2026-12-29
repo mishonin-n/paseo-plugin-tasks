@@ -45,6 +45,8 @@ export interface LiveAgent {
   id: string;
   status: string;
   pendingPermissionIds: string[];
+  // What each waiting request asks for, by id (permission.ts, PLG-141); absent: not known.
+  pendingPermissionWhat?: Record<string, string>;
   provider: string | null;
   workspaceId: string | null;
   updatedAt: string;

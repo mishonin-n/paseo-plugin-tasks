@@ -326,7 +326,7 @@ export function decide(s: ChainSnapshot): Action[] {
     const stillAtWork = () => {
       if (!agent || (!WORKING.has(agent.status) && agent.pendingPermissionIds.length === 0)) return false;
       holdSlot(run, task);
-      notifyPermissions(task, agent.pendingPermissionIds);
+      notifyPermissions(task, agent);
       return true;
     };
     switch (task.status) {
@@ -421,7 +421,7 @@ export function decide(s: ChainSnapshot): Action[] {
       return;
     }
     holdSlot(run, task);
-    notifyPermissions(task, agent.pendingPermissionIds);
+    notifyPermissions(task, agent);
     if (WORKING.has(agent.status) || agent.pendingPermissionIds.length > 0) return;
     if (run.lastTurn === "completed" && run.lastTurnAt && now - Date.parse(run.lastTurnAt) >= chain.reportGraceMinutes * MINUTE) {
       actions.push({ kind: "send", agentId: agent.id, text: REPORT_REQUEST, onceKey: `report-request:${run.id}`, nudgeTaskId: task.id });
@@ -442,11 +442,13 @@ export function decide(s: ChainSnapshot): Action[] {
   };
 
   // Relay agents should not ask (preset modes); a request is a feed event, and one hanging
-  // longer than 30 minutes goes into the daily digest.
-  const notifyPermissions = (task: TaskView, ids: readonly string[]) => {
-    for (const id of ids) {
-      journal(`${task.key}: агент ждёт разрешения.`, `permission:${id}`, "note", task.id);
-      digest(task.key, `${task.key} «${task.title}»: агент ждёт разрешения.`, `notify:permission:${id}`, 30);
+  // longer than 30 minutes goes into the daily digest. Both say what the agent asks for (PLG-141).
+  const notifyPermissions = (task: TaskView, agent: LiveAgent) => {
+    for (const id of agent.pendingPermissionIds) {
+      const what = agent.pendingPermissionWhat?.[id];
+      const asks = what ? `агент ждёт разрешения: ${what}` : "агент ждёт разрешения.";
+      journal(`${task.key}: ${asks}`, `permission:${id}`, "note", task.id);
+      digest(task.key, `${task.key} «${task.title}»: ${asks}`, `notify:permission:${id}`, 30);
     }
   };
 
@@ -539,7 +541,7 @@ export function decide(s: ChainSnapshot): Action[] {
     }
     if (!agent) return fail("сессия проверяющего закрыта без вердикта");
     holdSlot(run, task);
-    notifyPermissions(task, agent.pendingPermissionIds);
+    notifyPermissions(task, agent);
     if (WORKING.has(agent.status) || agent.pendingPermissionIds.length > 0) return;
     if (run.lastTurn === "completed") {
       if (run.nudgeTurns === null) {
@@ -629,7 +631,7 @@ export function decide(s: ChainSnapshot): Action[] {
     }
     if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
     if (!agent) return fail("сессия передающего закрыта без ответа");
-    if (agent.pendingPermissionIds.length > 0) notifyPermissions(home, agent.pendingPermissionIds);
+    if (agent.pendingPermissionIds.length > 0) notifyPermissions(home, agent);
     if (now - Date.parse(run.startedAt) > chain.handoffTimeoutMinutes * MINUTE && agent.pendingPermissionIds.length === 0) {
       return fail(`молчит дольше ${chain.handoffTimeoutMinutes} мин`);
     }
@@ -733,7 +735,7 @@ export function decide(s: ChainSnapshot): Action[] {
     }
     if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
     if (!agent) return fail("сессия продакта закрыта без ответа");
-    if (task && agent.pendingPermissionIds.length > 0) notifyPermissions(task, agent.pendingPermissionIds);
+    if (task && agent.pendingPermissionIds.length > 0) notifyPermissions(task, agent);
     if (now - Date.parse(run.startedAt) > 2 * chain.handoffTimeoutMinutes * MINUTE && agent.pendingPermissionIds.length === 0) {
       return fail(`молчит дольше ${2 * chain.handoffTimeoutMinutes} мин`);
     }
@@ -767,7 +769,7 @@ export function decide(s: ChainSnapshot): Action[] {
     }
     if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
     if (!agent) return fail("сессия закрыта без ответа");
-    if (task && agent.pendingPermissionIds.length > 0) notifyPermissions(task, agent.pendingPermissionIds);
+    if (task && agent.pendingPermissionIds.length > 0) notifyPermissions(task, agent);
     if (now - Date.parse(run.startedAt) > 2 * chain.handoffTimeoutMinutes * MINUTE && agent.pendingPermissionIds.length === 0) {
       return fail(`молчит дольше ${2 * chain.handoffTimeoutMinutes} мин`);
     }
@@ -804,7 +806,7 @@ export function decide(s: ChainSnapshot): Action[] {
     }
     if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
     if (!agent) return fail("сессия ведущего закрыта до конца хода");
-    if (task && agent.pendingPermissionIds.length > 0) notifyPermissions(task, agent.pendingPermissionIds);
+    if (task && agent.pendingPermissionIds.length > 0) notifyPermissions(task, agent);
     // A plan takes reading and thinking: twice the product's time (2 × handoffTimeoutMinutes there, 4 × here).
     if (now - Date.parse(run.startedAt) > 4 * chain.handoffTimeoutMinutes * MINUTE && agent.pendingPermissionIds.length === 0) {
       return fail(`молчит дольше ${4 * chain.handoffTimeoutMinutes} мин`);

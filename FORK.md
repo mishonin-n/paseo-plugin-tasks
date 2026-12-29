@@ -23,7 +23,8 @@ Its tables (`relay_runs`, `relay_chain_state`, `relay_once`, `relay_resume`, and
 there. Every relay launch takes its preset from `server/relay/choose.ts` (`choosePreset`), the
 one place to change when presets become per role with provider by quota (design §19a). It also
 remembers a provider's "usage limit" refusal for 30 minutes and sends fresh launches to another
-provider's preset meanwhile (`server/relay/provider-limit.ts`, PLG-36). A refusal is no failure of
+provider's preset meanwhile (`server/relay/provider-limit.ts`, PLG-36). A waiting permission request is
+named in the feed and the notice — tool and command or path, 200 characters (`server/relay/permission.ts`, PLG-141). A refusal is no failure of
 the task (PLG-80): with no preset of another provider the launch waits (`hold`), and ZeroSub's free
 accounts (`zerosubRoom` in `server/zerosub-usage.ts`: the candidates of ZeroSub's own `chooseAccount`,
 paid API keys with its `paidApiFallback`) decide whether a refused provider is tried again at once or

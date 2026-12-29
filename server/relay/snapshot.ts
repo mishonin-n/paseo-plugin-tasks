@@ -8,6 +8,7 @@ import { labelName, type ChainConfig, type RelayConfig } from "./config";
 import { CONTINUED_FROM_LABEL } from "./continuation";
 import type { ChainSnapshot, LiveAgent, PresetView, TaskView } from "./model";
 import type { RelayRun, RelayState } from "./state";
+import { describePermission, type RawPermission } from "./permission";
 import { dayKey } from "./time";
 
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -23,17 +24,19 @@ type RawAgent = {
   title?: string | null;
   labels?: Record<string, unknown> | null;
   archivedAt?: string | null;
-  pendingPermissions?: readonly { id?: string }[] | null;
+  pendingPermissions?: readonly RawPermission[] | null;
 };
 
 function toLive(agent: RawAgent): LiveAgent {
   // The label that says this agent carries another one's session on (PLG-94): without it the relay
   // cannot tell a continuation from any other agent of the workspace.
   const continuedFrom = agent.labels?.[CONTINUED_FROM_LABEL];
+  const pending = (agent.pendingPermissions ?? []).map((p, i) => ({ id: p.id ?? `${agent.id}:${i}`, what: describePermission(p) }));
   return {
     id: agent.id,
     status: agent.status,
-    pendingPermissionIds: (agent.pendingPermissions ?? []).map((p, i) => p.id ?? `${agent.id}:${i}`),
+    pendingPermissionIds: pending.map((p) => p.id),
+    pendingPermissionWhat: Object.fromEntries(pending.map((p) => [p.id, p.what])),
     provider: agent.provider ?? null,
     workspaceId: agent.workspaceId ?? null,
     updatedAt: agent.updatedAt,

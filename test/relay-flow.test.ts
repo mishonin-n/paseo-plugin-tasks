@@ -22,7 +22,7 @@ type Agent = {
   workspaceId: string;
   updatedAt: string;
   archivedAt: string | null;
-  pendingPermissions: { id: string }[];
+  pendingPermissions: { id: string; name?: string; input?: Record<string, unknown> }[];
   // As the daemon's agent: the labels (PLG-94 reads ZeroSub's) and what the last turn did.
   labels?: Record<string, string>;
   createdAt?: string;
@@ -409,13 +409,14 @@ describe("relay flow", () => {
     start();
     await relay!.reconcileNow();
     const executor = fake.created[0]!;
-    fake.agents.get(executor.agentId)!.pendingPermissions = [{ id: "perm-7" }];
+    fake.agents.get(executor.agentId)!.pendingPermissions = [{ id: "perm-7", name: "Bash", input: { command: "rm -rf /mnt/d/tmp/x/*" } }];
     await relay!.reconcileNow();
     await relay!.reconcileNow();
     expect(notices).toHaveLength(0);
-    expect(relay!.state.listEvents({ type: "note" }).filter((e) => e.text.includes("ждёт разрешения"))).toHaveLength(1);
-    const held = store.db.prepare<[], { channel: string; hold_minutes: number }>("SELECT channel, hold_minutes FROM relay_outbox WHERE key LIKE 'notify:permission:%'").all();
-    expect(held).toEqual([{ channel: "digest", hold_minutes: 30 }]);
+    const asked = relay!.state.listEvents({ type: "note" }).filter((e) => e.text.includes("ждёт разрешения"));
+    expect(asked.map((e) => e.text)).toEqual([`${work.key}: агент ждёт разрешения: Bash: \`rm -rf /mnt/d/tmp/x/*\``]);
+    const held = store.db.prepare<[], { channel: string; hold_minutes: number; text: string }>("SELECT channel, hold_minutes, text FROM relay_outbox WHERE key LIKE 'notify:permission:%'").all();
+    expect(held).toEqual([{ channel: "digest", hold_minutes: 30, text: `${work.key} «Work»: агент ждёт разрешения: Bash: \`rm -rf /mnt/d/tmp/x/*\`` }]);
     fake.agents.get(executor.agentId)!.pendingPermissions = [];
     await turnEnds(executor.agentId, null, "failed");
     await relay!.reconcileNow(); // closes the run: Todo + retry record
