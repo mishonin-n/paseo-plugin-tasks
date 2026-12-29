@@ -6,7 +6,7 @@ import { choosePreset } from "../server/relay/choose";
 import { buildQueue, decide, executorDayLimit, pickReviewPreset, WAITS_FOR_TIME, type DeferredItem } from "../server/relay/decide";
 import { formatWaitTime, localTimeZone } from "../server/fork/wait-until";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "../server/relay/model";
-import { executorInstructions, HANDOFF_PLAN_REASON, handoffInstructions, handoffWakeText, isOwnerYes, ownerAnswerFor, ownerReplyText, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "../server/relay/prompts";
+import { executorInstructions, HANDOFF_PLAN_REASON, handoffInstructions, handoffRunOf, handoffRunReason, handoffWakeText, isOwnerYes, ownerAnswerFor, ownerReplyText, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "../server/relay/prompts";
 import type { RelayRun, ResumeRow } from "../server/relay/state";
 import { dayKey, inWorkHours } from "../server/relay/time";
 
@@ -471,6 +471,30 @@ describe("relay: handoff", () => {
     expect(retry).toMatchObject({ attempt: 2, retryOfRunId: failed.id, planChanged: true });
     const other = { ...failed, reason: null };
     expect(of(decide(snap({ cfg, planMtime: 42, state: seen, taskRuns: new Map([["t-PLG-1", [other]]]) })), "launchHandoff")[0]!.planChanged).toBeUndefined();
+  });
+
+  it("PLG-137: the retry of a handoff woken by owner replies gets them again; new replies join, the cursor does not go back", () => {
+    const reply = comment({ kind: "user", authorName: "You", body: "Делай вариант А", createdAt: iso(20 * MIN) });
+    const asked = task("PLG-5", { status: "on_hold", labels: ["question"], comments: [reply] });
+    // The first launch moved the cursor to the reply.
+    const seen = { chainId: "factory", asleepSince: null, firstTaskId: null, planMtimeSeen: null, lastJournal: null, refillSeen: null, ownerSeen: reply.createdAt, paused: null, pausedAt: null, pausedBy: null };
+    const failed = run({ role: "handoff", taskId: "t-PLG-1", outcome: "failed", endedAt: iso(MIN), reason: handoffRunReason({ ownerReplies: [reply.id] }) });
+    const retry = of(decide(snap({ tasks: [asked], state: seen, taskRuns: new Map([["t-PLG-1", [failed]]]) })), "launchHandoff")[0]!;
+    expect(retry).toMatchObject({ attempt: 2, retryOfRunId: failed.id, ownerReplies: [reply.id] });
+    expect(retry.ownerSeen).toBeUndefined();
+    expect(retry.planChanged).toBeUndefined();
+
+    // A newer reply since the first launch goes along and moves the cursor.
+    const later = comment({ kind: "user", authorName: "You", body: "и PRO тоже", createdAt: iso(5 * MIN) });
+    const both = of(decide(snap({ tasks: [{ ...asked, comments: [reply, later] }], state: seen, taskRuns: new Map([["t-PLG-1", [failed]]]) })), "launchHandoff")[0]!;
+    expect(both).toMatchObject({ ownerReplies: [reply.id, later.id], ownerSeen: later.createdAt });
+
+    // Plan and replies together are both read back; a run without a reason carries nothing.
+    expect(handoffRunOf({ reason: handoffRunReason({ planChanged: true, ownerReplies: ["c1", "c2"] }) })).toEqual({ planChanged: true, ownerReplies: ["c1", "c2"] });
+    expect(handoffRunOf({ reason: HANDOFF_PLAN_REASON })).toEqual({ planChanged: true, ownerReplies: [] });
+    expect(handoffRunReason({})).toBeNull();
+    const plain = of(decide(snap({ tasks: [asked], state: seen, taskRuns: new Map([["t-PLG-1", [{ ...failed, reason: null }]]]) })), "launchHandoff")[0]!;
+    expect(plain.ownerReplies).toBeUndefined();
   });
 });
 

@@ -52,7 +52,7 @@ it guards, no retry starts beside it; a reviewer stopped on its account's limit 
 (`index.ts` reads live agents first). A continuation of an agent of the card the relay did not start (by hand,
 the Telegram bridge) is work on the task and is attached to the card (`attachContinuation`). Tests: «PLG-95».
 The product, the lead of an epic, the director and the handoff are carried on the same way (PLG-136): the
-continuation gets a run of the same role and `reason` (`product:…`, `lead:…`, `urgent:…`, `handoff:plan`),
+continuation gets a run of the same role and `reason` (`product:…`, `lead:…`, `urgent:…`, `handoff:plan;owner=…`),
 no retry starts beside it, its answer is the role's; their agents stopped on a limit wait
 `CONTINUATION_WAIT_MS`, and the handoff's retry after a limit waits for the next pass. A product's turn on
 several questions goes on while any of them is open (its first task may be closed); a continuation at work

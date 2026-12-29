@@ -7,7 +7,7 @@ import { agentLabel, continuationOf, continuationsOf, isAtWork, keptForContinuat
 import { orphanOf, sessionsText } from "./orphan";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "./model";
 import { chatIncoming, isOwnerComment, isQuestionComment, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, leadQuestion, PLAN_OWNER_ZONE_LINE, leadRunOf, ownerAnswers, planDecision, openQuestion, productRunOf, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type UrgentStage } from "./ladder";
-import { HANDOFF_PLAN_REASON, isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
+import { handoffRunOf, isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
 import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
 
 export { nextReviewPreset, pickReviewPreset } from "./choose";
@@ -1440,9 +1440,10 @@ export function decide(s: ChainSnapshot): Action[] {
 
   // ── Handoff ──────────────────────────────────────────────────────────
   const hours = inWorkHours(now, chain.workHours);
-  // A retry of a handoff woken by the plan still carries it (PLG-70): the first launch moved planMtimeSeen.
-  const planChanged =
-    (chain.planFile !== null && s.planMtime !== null && s.planMtime !== s.state.planMtimeSeen) || handoffRetryOf?.reason === HANDOFF_PLAN_REASON;
+  // A retry of a handoff woken by the plan or by owner replies still carries them (PLG-70, PLG-137):
+  // the first launch moved planMtimeSeen and ownerSeen.
+  const retryWake = handoffRunOf(handoffRetryOf);
+  const planChanged = (chain.planFile !== null && s.planMtime !== null && s.planMtime !== s.state.planMtimeSeen) || retryWake.planChanged;
   // Refill only when the handoff can see something new since it last refilled what it could (PLG-66):
   // its own choice leaving Todo, or any task leaving Backlog and Todo, is not new.
   const seen = readBaseline(refillSeen);
@@ -1451,7 +1452,14 @@ export function decide(s: ChainSnapshot): Action[] {
   const refillNeeded = refillWanted && (seen === null ? refillSeen !== legacyFingerprint : boardNew || !seen.short);
   const inbox = untriagedInbox(s).filter((t) => !triagedNow.has(t.id));
   // Owner replies (§10.3): a new owner comment on a task that waits on the owner, or in the home task.
-  const replies = ownerReplies(s, has);
+  const freshReplies = ownerReplies(s, has);
+  const carriedReplies = retryWake.ownerReplies.flatMap((id) => {
+    if (freshReplies.some((r) => r.comment.id === id)) return [];
+    const host = s.tasks.find((t) => t.status !== "done" && t.status !== "canceled" && t.comments.some((c) => c.id === id));
+    const comment = host?.comments.find((c) => c.id === id);
+    return comment ? [comment] : [];
+  });
+  const replies = [...carriedReplies, ...freshReplies.map((r) => r.comment)];
   if (s.state.ownerSeen === null) actions.push({ kind: "chainState", patch: { ownerSeen: new Date(now).toISOString() } });
   // Every handoff counts against launchesPerDay and the provider's quota (PLG-30): reports and
   // refill wake it only when its answer can change what runs next.
@@ -1526,7 +1534,8 @@ export function decide(s: ChainSnapshot): Action[] {
         refill: refillAsk(),
         ...(planChanged ? { planChanged: true } : {}),
         ...(inbox.length > 0 ? { inbox: inbox.map((t) => t.id) } : {}),
-        ...(replies.length > 0 ? { ownerReplies: replies.map((r) => r.comment.id), ownerSeen: replies.map((r) => r.comment.createdAt).sort().at(-1)! } : {}),
+        ...(replies.length > 0 ? { ownerReplies: replies.map((c) => c.id) } : {}),
+        ...(freshReplies.length > 0 ? { ownerSeen: freshReplies.map((r) => r.comment.createdAt).sort().at(-1)! } : {}),
         ...(retry ? { retryOfRunId: retry.id } : {}),
       });
     }
