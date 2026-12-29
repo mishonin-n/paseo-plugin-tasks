@@ -1348,7 +1348,8 @@ export function decide(s: ChainSnapshot): Action[] {
     if (has(task, "question") || has(task, "owner") || has(task, "waiting") || has(task, "ask-lead")) continue;
     if (s.openRuns.some((r) => r.taskId === task.id)) continue;
     if (task.threads.some((t) => { const a = s.live.get(t.threadId); return a ? WORKING.has(a.status) || a.pendingPermissionIds.length > 0 : false; })) continue;
-    const subs = s.tasks.filter((t) => t.parentId === task.id);
+    // Not the home task: the relay writes its journal there on every pass (PLG-19 has PLG-4, the home).
+    const subs = tasks.filter((t) => t.parentId === task.id);
     if (subs.some((t) => OPEN_SUB.has(t.status))) continue;
     const inProgressAt = lastStatusChange(task, "in_progress")?.at ?? task.updatedAt;
     const leads = leadRuns.filter((r) => r.taskId === task.id).sort((a, b) => a.startedAt.localeCompare(b.startedAt));

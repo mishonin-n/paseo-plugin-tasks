@@ -450,6 +450,11 @@ describe("epic lead: an epic In Progress with nothing moving (PLG-154)", () => {
     expect(actions.findIndex((a) => a.kind === "comment" && a.taskId === "t-PLG-51")).toBeLessThan(actions.findIndex((a) => a.kind === "launchLead"));
     expect(of(actions, "journal").find((j) => j.taskId === "t-PLG-51" && j.event === "status")?.text).toBe("PLG-51: эпик In Progress 60 мин без ведущего и открытых подзадач, план одобрен (владелец) — ведущий на нарезку.");
     expect(of(actions, "notify")).toHaveLength(0);
+    // The home task as a sub-task (PLG-19 has PLG-4): the journal written there every pass is no activity.
+    const homeSub = task("PLG-1", { status: "backlog", title: "Home", parentId: "t-PLG-51", updatedAt: iso(MIN) });
+    expect(launches(decide(snap({ cfg: withProduct(), tasks: [e, homeSub], taskRuns: runs() })))).toEqual([expect.objectContaining({ phase: "slice" })]);
+    // An ordinary sub-task changed a minute ago: not quiet yet.
+    expect(launches(decide(snap({ cfg: withProduct(), tasks: [e, { ...oldSub(), updatedAt: iso(MIN) }], taskRuns: runs() })))).toHaveLength(0);
 
     // Next pass: the hand-over is there and the slicing lead at work → nothing new.
     const handed = stood([...byHand("Владелец 28.12: «да»."), relay(comments[0]!.body, iso(MIN))]);
