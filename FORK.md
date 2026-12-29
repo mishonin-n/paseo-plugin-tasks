@@ -304,8 +304,15 @@ git merge upstream/main          # resolve conflicts, keep both sides
 npm ci && npx tsc --noEmit
 ELECTRON_RUN_AS_NODE=1 /opt/Paseo/Paseo.bin node_modules/vitest/vitest.mjs run   # node:sqlite needs Node >= 22
 git push
+/mnt/d/Source/factory/board/scripts/plugin-backup.sh tasks <KEY>   # data copy, see below
 paseo plugin update tasks --ref feat/quota-fallback
 ```
+
+Before every `paseo plugin update|install|remove` take the data copy with
+`/mnt/d/Source/factory/board/scripts/plugin-backup.sh tasks <KEY>` only (PLG-142): it skips
+`review-copies`, snapshots `tasks.db` with `sqlite3 .backup` and keeps the last three copies in
+`$PASEO_HOME/plugin-data-backups/tasks/`. Hand copies (`cp -a plugin-data/tasks …`) are never cleaned
+up and filled the system disk. Details — factory `README.md`, «Выкладка плагина».
 
 Merging (not rebasing) keeps the pushed branch history, so no force-push is needed.
 `main` of the fork stays equal to upstream `main`.
