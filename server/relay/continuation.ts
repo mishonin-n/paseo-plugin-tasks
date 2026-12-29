@@ -8,7 +8,7 @@
 // continuation was working. So the relay reads that label: the continuation is the same work.
 import type { LiveAgent } from "./model";
 import { isLimitRefusal, providerKey } from "./provider-limit";
-import { leadRunOf, productRunOf, urgentRunOf } from "./ladder";
+import { LEAD_STEP, leadRunOf, productRunOf, urgentRunOf } from "./ladder";
 import type { RelayRun, RunRole, TurnOutcome } from "./state";
 
 /** ZeroSub's label on the new agent: the id of the agent whose session it carries on. */
@@ -97,7 +97,7 @@ export function roleWho(role: RunRole, reason: string | null, form: "genitive" |
   const urgent = urgentRunOf({ reason });
   if (urgent) return urgent.stage === "director" ? (g ? "директора по срочному" : "директором по срочному") : `${g ? "продакта" : "продактом"} ${urgent.prefix} по срочному`;
   const lead = leadRunOf({ reason });
-  if (lead) return `${g ? "ведущего" : "ведущим"} эпика (${lead.phase === "plan" ? "план" : "нарезка"})`;
+  if (lead) return `${g ? "ведущего" : "ведущим"} эпика (${LEAD_STEP[lead.phase]})`;
   switch (role) {
     case "reviewer":
       return g ? "проверяющего" : "проверяющим";

@@ -7,8 +7,9 @@ import { agentLabel, continuationOf, continuationsOf, isAtWork, keptForContinuat
 import { orphanOf, pastText, sessionsText } from "./orphan";
 import { CLOSED_WITH_DAEMON, closedWithDaemon, isClosedWithDaemon } from "./restart";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "./model";
-import { chatIncoming, isOwnerComment, isQuestionComment, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, leadQuestion, PLAN_OWNER_ZONE_LINE, leadRunOf, ownerAnswers, planDecision, openQuestion, productRunOf, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type UrgentStage } from "./ladder";
-import { handoffRunOf, isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
+import { chatIncoming, isOwnerComment, isQuestionComment, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, LEAD_STEP, leadQuestion, PLAN_OWNER_ZONE_LINE, leadRunOf, ownerAnswers, planDecision, openQuestion, productRunOf, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type UrgentStage } from "./ladder";
+import { handoffRunOf, isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST, askLeadHoldText, leadAnswerText, ASK_LEAD_NO_EPIC } from "./prompts";
+import { allClosedAt, epicInbox, leadAsk, wakes, type LeadItem } from "./epic-run";
 import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
 
 export { nextReviewPreset, pickReviewPreset } from "./choose";
@@ -29,6 +30,10 @@ export const WAITS_FOR_TASK = "ждёт другую задачу";
 export const WAITS_FOR_PEOPLE = "ждёт людей (On Hold)";
 // … or until a time (PLG-35, relay_waits): carried on the same way once the time comes.
 export const WAITS_FOR_TIME = "ждёт срока";
+// … or for its lead's answer longer than askLeadHoldMinutes (PLG-158): carried on when the answer comes.
+export const WAITS_FOR_LEAD = "ждёт ответа ведущего";
+// The lead's answer reaches the executor by --notify; no turn of the executor this long after it → the relay hands it over.
+const LEAD_ANSWER_GRACE_MS = 2 * MINUTE;
 // A lead's «Вопрос:» and its label may land a little after the relay saw the turn end (PLG-85).
 const LEAD_QUESTION_SLACK = 5 * MINUTE;
 // An epic In Progress with no open sub-task and no lead this long stands still (PLG-154).
@@ -368,6 +373,12 @@ export function decide(s: ChainSnapshot): Action[] {
         if (stillAtWork()) return;
         // Waits for another task (§15): blocked tasks stay in Todo; stage 1 marks them with `waiting`.
         // Once unblocked, the queue carries it on as a continuation (PLG-111, «Waited for another task»).
+        if (has(task, "ask-lead") && !has(task, "waiting") && openBlockers(task).length === 0) {
+          // Stopped itself to wait for its lead (PLG-158): carried on in its workspace once answered.
+          const fields = report();
+          actions.push({ kind: "putResume", resume: { taskId: task.id, reason: "ask-lead", workspaceId: run.workspaceId ?? executorWorkspace(task.id), reportCommentId: fields.reportCommentId ?? executorReport(task.id), note: null } });
+          return close(run, "waiting", { ...fields, detail: WAITS_FOR_LEAD });
+        }
         if (blockedInTodo(task)) return close(run, "waiting", { ...report(), detail: task.wait && has(task, "waiting") ? WAITS_FOR_TIME : WAITS_FOR_TASK });
         return close(run, "canceled", { detail: `задачу вернули в ${STATUS_LABELS[task.status]}` });
       case "backlog":
@@ -433,9 +444,45 @@ export function decide(s: ChainSnapshot): Action[] {
     holdSlot(run, task);
     notifyPermissions(task, agent);
     if (WORKING.has(agent.status) || agent.pendingPermissionIds.length > 0) return;
+    if (has(task, "ask-lead")) return waitForLead(run, task, agent, report);
     if (run.lastTurn === "completed" && run.lastTurnAt && now - Date.parse(run.lastTurnAt) >= chain.reportGraceMinutes * MINUTE) {
       actions.push({ kind: "send", agentId: agent.id, text: REPORT_REQUEST, onceKey: `report-request:${run.id}`, nudgeTaskId: task.id });
     }
+  };
+
+  // ── Waiting for the lead (PLG-158, §16.3) ───────────────────────────
+  // The executor asked («Ведущему:» + ask-lead) and ended its turn, In Progress: it keeps its place,
+  // no «отчитайся». The lead's answer with --notify wakes it (upstream); an answer that woke nobody is
+  // handed over by the relay. No answer longer than askLeadHoldMinutes → «отчёт и закончи»; after that
+  // turn the task goes to Todo + ask-lead with its resume, the session to the archive (its workspace
+  // stays) — the answer carries it on through the queue, not the old session beside a new executor.
+  const leadAgents = new Set(recentRuns.filter((r) => leadRunOf(r) !== null && r.agentId).map((r) => r.agentId!));
+  const askLeadLabel = label("ask-lead");
+  const handLeadAnswer = (run: RelayRun, task: TaskView, agent: LiveAgent, answer: CommentView) => {
+    const turnAfter = run.lastTurnAt !== null && run.lastTurnAt > answer.createdAt;
+    if (!turnAfter && now - Date.parse(answer.createdAt) >= LEAD_ANSWER_GRACE_MS) {
+      actions.push({ kind: "send", agentId: agent.id, text: leadAnswerText(task.key, answer), onceKey: `lead-answer-send:${answer.id}`, nudgeTaskId: task.id });
+    }
+  };
+  const waitForLead = (run: RelayRun, task: TaskView, agent: LiveAgent, report: () => ReturnType<typeof reportFields>) => {
+    const ask = leadAsk(task, leadAgents, askLeadLabel);
+    if (ask?.answer) return handLeadAnswer(run, task, agent, ask.answer);
+    const askedAt = ask?.question.createdAt ?? run.lastTurnAt ?? run.startedAt;
+    if (now - Date.parse(askedAt) < chain.askLeadHoldMinutes * MINUTE) return;
+    if (run.nudgeTurns === null) {
+      actions.push({ kind: "send", agentId: agent.id, text: askLeadHoldText(chain.askLeadHoldMinutes), onceKey: `ask-lead-hold:${run.id}`, nudgeRunId: run.id, nudgeTurns: run.turns });
+      journal(`${task.key}: ответа ведущего нет дольше ${chain.askLeadHoldMinutes} мин — исполнителю «отчёт и закончи»; затем Todo + ask-lead, ответ продолжит задачу через очередь.`, `ask-lead-hold-line:${run.id}`, "note", task.id);
+      return;
+    }
+    if (run.turns <= run.nudgeTurns && !(run.lastTurnAt && now - Date.parse(run.lastTurnAt) > chain.handoffTimeoutMinutes * MINUTE)) return;
+    const fields = report();
+    chainWorking -= 1;
+    busy.delete(task.id);
+    close(run, "waiting", { ...fields, detail: WAITS_FOR_LEAD });
+    setStatus(task, { status: "todo" });
+    actions.push({ kind: "putResume", resume: { taskId: task.id, reason: "ask-lead", workspaceId: run.workspaceId ?? executorWorkspace(task.id), reportCommentId: fields.reportCommentId ?? executorReport(task.id), note: null } });
+    archive(run, false);
+    journal(`${task.key}: исполнитель не дождался ведущего — отчёт${fields.reportCommentId ? ` (комментарий ${fields.reportCommentId})` : ""}, место свободно; Todo + ask-lead, сессия в архив, рабочее место остаётся.`, `ask-lead-released:${run.id}`, "status", task.id);
   };
 
   // Two attempts failed: an automation failure, not the owner's decision. The task waits in Todo
@@ -553,6 +600,13 @@ export function decide(s: ChainSnapshot): Action[] {
     holdSlot(run, task);
     notifyPermissions(task, agent);
     if (WORKING.has(agent.status) || agent.pendingPermissionIds.length > 0) return;
+    // The reviewer asked its lead (PLG-158, §16.3): it waits for the answer up to askLeadHoldMinutes
+    // without the verdict request; then the usual reminder.
+    if (run.lastTurn === "completed" && has(task, "ask-lead") && run.nudgeTurns === null) {
+      const ask = leadAsk(task, leadAgents, askLeadLabel);
+      if (ask?.answer && !(run.lastTurnAt && run.lastTurnAt > ask.answer.createdAt)) return handLeadAnswer(run, task, agent, ask.answer);
+      if (ask && !ask.answer && now - Date.parse(ask.question.createdAt) < chain.askLeadHoldMinutes * MINUTE) return;
+    }
     if (run.lastTurn === "completed") {
       if (run.nudgeTurns === null) {
         actions.push({ kind: "send", agentId: agent.id, text: VERDICT_REQUEST, onceKey: `verdict-request:${run.id}`, nudgeRunId: run.id, nudgeTurns: run.turns });
@@ -801,7 +855,7 @@ export function decide(s: ChainSnapshot): Action[] {
     const of = leadRunOf(run)!;
     const task = byId.get(run.taskId);
     const key = task?.key ?? run.taskId;
-    const step = of.phase === "plan" ? "план" : "нарезка";
+    const step = LEAD_STEP[of.phase];
     const agent = run.agentId ? s.live.get(run.agentId) : undefined;
     const turnDone = !agent || (!WORKING.has(agent.status) && agent.pendingPermissionIds.length === 0);
     const fail = (why: string) => {
@@ -823,8 +877,16 @@ export function decide(s: ChainSnapshot): Action[] {
     }
     if (turnDone && run.lastTurn === "completed") {
       close(run, "reported");
-      archive(run, false);
+      // After slicing one session goes on between turns (PLG-158, §16.5) up to lead.maxTurns; the
+      // wrap turn ends it. Plan and slice: one session per step, as before.
+      const keep = of.phase === "run" || of.phase === "final";
+      if (!keep) archive(run, false);
       const where = task ? STATUS_LABELS[task.status] : "не найден";
+      if (of.phase === "wrap") {
+        const turns = recentRuns.filter((r) => r.agentId === run.agentId && leadRunOf(r) !== null).length;
+        journal(`Ведущий эпика ${key} заменён после ${turns} ходов (предел ${chain.lead.maxTurns}): журнал дописан, сессия ${run.agentId ?? "?"} в архив; следующее событие эпика получит нового ведущего.`, `lead-replaced:${run.id}`, "run", run.taskId, run.agentId ?? undefined);
+        return;
+      }
       journal(`Ведущий эпика ${key} закончил ход (${step}): эпик ${where}.`, `lead-done:${run.id}`, "run", run.taskId, run.agentId ?? undefined);
       // The plan step ends with the epic In Review (or a question in it); anything else stalls the epic.
       if (task && of.phase === "plan" && task.status !== "in_review" && !has(task, "question")) {
@@ -1327,7 +1389,8 @@ export function decide(s: ChainSnapshot): Action[] {
   // comment above (plan approved → slicing, remarks → the plan again). One lead per step; a failed
   // launch or turn is retried once on the fallback preset, a second failure goes to the director.
   const leadRuns = recentRuns.filter((r) => leadRunOf(r) !== null);
-  const leadWanted: { task: TaskView; phase: LeadPhase; attempt: number; previous: string | null }[] = [];
+  // After slicing (PLG-158): items the epic owes the lead; agentId — the session of the last turn goes on.
+  const leadWanted: { task: TaskView; phase: LeadPhase; attempt: number; previous: string | null; items?: LeadItem[]; agentId?: string | null; turns?: number; successor?: boolean }[] = [];
   for (const task of tasks) {
     if (!has(task, "epic") || touched.has(task.id) || !inChain(task) || leadOpen.has(task.id)) continue;
     if (task.status !== "todo" && task.status !== "in_progress") continue;
@@ -1360,10 +1423,90 @@ export function decide(s: ChainSnapshot): Action[] {
     // In Progress with no step handed over, no answered question and no failed lead: moved there by hand — not ours.
     if (task.status === "in_progress" && !handover && !asked?.resumedAt && tried.length === 0) continue;
     if (tried.length >= 2) {
-      decision(task, `ведущий эпика дважды не справился (${phase === "plan" ? "план" : "нарезка"}) — решает директор.`, `notify:lead-failed:${task.id}:${since}`);
+      decision(task, `ведущий эпика дважды не справился (${LEAD_STEP[phase]}) — решает директор.`, `notify:lead-failed:${task.id}:${since}`);
       continue;
     }
     leadWanted.push({ task, phase, attempt: tried.length + 1, previous: tried.at(-1)?.presetName ?? null });
+  }
+
+  // ── The epic after slicing (PLG-158, design §16.3–§16.5, epic-run.ts) ──
+  // Sliced and In Progress: the relay brings its lead what the epic owes it — a «Ведущему:» of a
+  // sub-task without an answer, a verdict of a sub-task's check, the answer up the ladder to the lead's
+  // own «Вопрос:» — and, when all sub-tasks are closed, the final step. One session of the lead goes on
+  // between these turns (a new run on it, the prompt sent) up to lead.maxTurns; then it writes its
+  // journal («wrap») and goes to the archive, the next event starts a new lead with the description and
+  // what is still unanswered. A failed turn is retried once by a new session (the fallback preset); a
+  // second failure goes to the director. An epic the relay never led gets the questions only.
+  const RUNNING_PHASES: ReadonlySet<LeadPhase> = new Set<LeadPhase>(["run", "final", "wrap"]);
+  const phaseOf = (r: RelayRun) => leadRunOf(r)!.phase;
+  for (const task of tasks) {
+    if (!has(task, "epic") || task.status !== "in_progress" || touched.has(task.id) || !inChain(task) || leadOpen.has(task.id)) continue;
+    if (leadWanted.some((w) => w.task.id === task.id) || has(task, "owner") || has(task, "waiting")) continue;
+    if (s.openRuns.some((r) => r.taskId === task.id)) continue;
+    const subs = tasks.filter((t) => t.parentId === task.id && t.id !== home.id);
+    if (subs.length === 0) continue;
+    const leads = leadRuns.filter((r) => r.taskId === task.id).sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+    const running = leads.filter((r) => RUNNING_PHASES.has(phaseOf(r)));
+    // The start of the newest turn that took what was owed (not failed; the wrap takes nothing).
+    const cursor = leads.filter((r) => r.outcome !== "failed" && phaseOf(r) !== "wrap").at(-1)?.startedAt ?? null;
+    // The lead's own «Вопрос:» asked in a turn after slicing; the plan's and the slicing's are above.
+    const turns = running.map((r) => ({ from: r.startedAt, to: new Date((r.endedAt ? Date.parse(r.endedAt) : now) + LEAD_QUESTION_SLACK).toISOString() }));
+    const asked = turns.length > 0 ? leadQuestion(config, s.tasks, task, turns, questionLabel) : null;
+    if (has(task, "question")) {
+      if (!asked?.resumedAt) continue; // waits for the answer up the ladder
+      setStatus(task, { remove: ["question"] });
+      journal(`${task.key}: ответ (${asked.answer?.who ?? "метку сняли"}) на вопрос ведущего эпика — question снята, ответ ведущему.`, `lead-answer:${asked.answer?.comment.id ?? `${task.id}:${asked.resumedAt}`}`, "status", task.id);
+    }
+    const answer = asked?.resumedAt ? { at: asked.resumedAt, answer: asked.answer, removedBy: asked.answer ? null : "метку question сняли" } : null;
+    const items = epicInbox({ subs, runsOf: allRuns, leadAgents, askLeadLabel, cursor, answer });
+    const closedAt = cursor !== null ? allClosedAt(subs) : null;
+    const wantFinal = closedAt !== null && !leads.some((r) => phaseOf(r) === "final" && r.outcome !== "failed" && r.startedAt >= closedAt);
+    // The session of the last turn after slicing, idle: it goes on, or it made maxTurns and is replaced.
+    const last = running.at(-1);
+    const session = last && last.outcome === "reported" && last.agentId && phaseOf(last) !== "wrap" ? s.live.get(last.agentId) : undefined;
+    const idle = session && !WORKING.has(session.status) && session.status !== "error" && session.pendingPermissionIds.length === 0 ? session : undefined;
+    const sessionTurns = idle ? leads.filter((r) => r.agentId === idle.id).length : 0;
+    if (idle && sessionTurns >= chain.lead.maxTurns) {
+      leadWanted.push({ task, phase: "wrap", attempt: 1, previous: last!.presetName, agentId: idle.id, turns: sessionTurns });
+      continue;
+    }
+    if (!wantFinal && !wakes(items)) continue;
+    const phase: LeadPhase = wantFinal ? "final" : "run";
+    const failed = running.filter((r) => phaseOf(r) !== "wrap" && r.outcome === "failed" && (cursor === null || r.startedAt >= cursor));
+    if (failed.length >= 2) {
+      decision(task, `ведущий эпика дважды не справился (${LEAD_STEP[phase]}) — решает директор: ответь в подзадачах сам или поручи продакту.`, `notify:lead-failed:${task.id}:${cursor ?? "-"}:${phase}`);
+      continue;
+    }
+    const goOn = failed.length === 0 ? idle : undefined;
+    leadWanted.push({
+      task,
+      phase,
+      attempt: failed.length + 1,
+      previous: failed.at(-1)?.presetName ?? null,
+      items,
+      agentId: goOn?.id ?? null,
+      turns: goOn ? sessionTurns : undefined,
+      successor: !goOn && running.length > 0,
+    });
+  }
+
+  // «Ведущему:» answered (PLG-158): ask-lead goes; a Todo task is carried on by the queue with its
+  // resume. A task with no epic of the relay to ask: told once to ask up the ladder instead.
+  for (const task of tasks) {
+    if (!has(task, "ask-lead") || touched.has(task.id) || !inChain(task) || task.status === "done" || task.status === "canceled") continue;
+    const ask = leadAsk(task, leadAgents, askLeadLabel);
+    if (ask?.answer) {
+      setStatus(task, { remove: ["ask-lead"] });
+      journal(`${task.key}: ведущий ответил на «Ведущему:» (комментарий ${ask.answer.id}) — ask-lead снята${task.status === "todo" ? ", продолжение — по очереди в том же рабочем месте" : ""}.`, `ask-lead-answered:${ask.answer.id}`, "status", task.id);
+      continue;
+    }
+    const epic = task.parentId ? byId.get(task.parentId) : undefined;
+    if (epic && has(epic, "epic") && inChain(epic)) continue;
+    const key = `ask-lead-no-epic:${ask?.question.id ?? task.id}`;
+    actions.push({ kind: "comment", taskId: task.id, onceKey: key, body: ASK_LEAD_NO_EPIC });
+    const open = s.openRuns.find((r) => r.taskId === task.id && r.agentId && r.role !== "product");
+    if (open?.agentId) actions.push({ kind: "send", agentId: open.agentId, text: ASK_LEAD_NO_EPIC, onceKey: `${key}:send`, nudgeTaskId: task.id });
+    journal(`${task.key}: «Ведущему:» + ask-lead, а эпика с ведущим нет — сказано спросить по лестнице («Вопрос:»).`, key, "note", task.id);
   }
 
   // ── An epic In Progress with nothing moving (PLG-154, design §16) ────
@@ -1698,6 +1841,21 @@ export function decide(s: ChainSnapshot): Action[] {
   for (const want of leadWanted) {
     const { task, phase } = want;
     const prefix = task.prefix.toUpperCase();
+    const running = { items: want.items, successor: want.successor, maxTurns: chain.lead.maxTurns };
+    if (want.agentId) {
+      // The session of the last turn goes on (PLG-158): no preset to choose, the same limits.
+      if (paused) blocked.add("paused");
+      else if (!hours) blocked.add("hours");
+      else if (launchesLeft <= 0) blocked.add("launches");
+      else if (boardWorking() >= config.maxAgents) blocked.add("maxAgents");
+      else {
+        launchesLeft -= 1;
+        launched += 1;
+        leadOpen.add(task.id);
+        actions.push({ kind: "launchLead", taskId: task.id, prefix, phase, presetName: want.previous ?? "", why: "та же сессия ведущего", attempt: want.attempt, agentId: want.agentId, turns: want.turns, ...running });
+      }
+      continue;
+    }
     const choice = choosePreset({ role: "product", prefix, attempt: want.attempt, previous: want.previous }, chooseCtx);
     if (typeof choice === "string") {
       journal(`${task.key}: эпику нужен ведущий, а заготовки продакта нет (presets.product).`, `nolead:${task.id}:${today}`, "error", task.id);
@@ -1715,7 +1873,7 @@ export function decide(s: ChainSnapshot): Action[] {
       launched += 1;
       leadOpen.add(task.id);
       launchedOn(choice);
-      actions.push({ kind: "launchLead", taskId: task.id, prefix, phase, presetName: choice.presetName, why: choice.why, attempt: want.attempt });
+      actions.push({ kind: "launchLead", taskId: task.id, prefix, phase, presetName: choice.presetName, why: choice.why, attempt: want.attempt, ...(want.items ? running : {}) });
     }
   }
 
@@ -1900,9 +2058,10 @@ export function decide(s: ChainSnapshot): Action[] {
 
 // Todo that waits for another task (§15) or must be rethought before it runs: the `waiting` label
 // (a text wait or a wait until a time, §15a), `rethink`, or open blocked-by rows (task_blocks, PLG-157)
-// — those keep it off the queue even with the label taken off by hand.
+// — those keep it off the queue even with the label taken off by hand. `ask-lead` in Todo (PLG-158): the
+// executor stopped waiting for its lead's answer; the answer takes the label off and the queue carries it on.
 function isBlocked(task: TaskView, has: (task: TaskView, key: LabelKey) => boolean): boolean {
-  return task.status === "todo" && (has(task, "waiting") || has(task, "rethink") || (task.blocks?.open.length ?? 0) > 0);
+  return task.status === "todo" && (has(task, "waiting") || has(task, "rethink") || has(task, "ask-lead") || (task.blocks?.open.length ?? 0) > 0);
 }
 
 // A task whose wait for other tasks ended (all Done, or taken off by hand) after its last executor

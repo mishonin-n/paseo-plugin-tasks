@@ -49,8 +49,15 @@ const chainSchema = z.object({
     fallbackPreset: z.string().nullable().default(null),
     triageBatch: z.number().int().min(1).default(10),
   }),
-  // Epic lead: stage 4, accepted and ignored for now.
-  lead: z.unknown().optional(),
+  // Epic lead (PLG-85, PLG-158): the product of the epic's project (presets.product). maxTurns — after
+  // so many turns of one session in the running phase it writes the journal and is replaced (§16.5).
+  // Other keys of the old plan (preset, fallbackPreset) are accepted and ignored.
+  lead: z
+    .object({ maxTurns: z.number().int().min(1).default(40) })
+    .passthrough()
+    .nullable()
+    .optional()
+    .transform((lead) => ({ maxTurns: lead?.maxTurns ?? 40 })),
   // Product of a direction (PLG-49): woken by questions from below, one per project at a time.
   product: z.object({ preset: z.string().min(1), fallbackPreset: z.string().nullable().default(null) }).nullable().default(null),
   // Director (PLG-57): woken at once by «К директору: срочно» in a task with urgent; starts in

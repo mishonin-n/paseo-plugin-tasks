@@ -2,6 +2,8 @@
 import type { ZerosubRoomAccount } from "../zerosub-usage";
 import type { TaskPriority, TaskStatus } from "../../shared/constants";
 import type { ChainConfig, LabelKey, RelayConfig } from "./config";
+import type { LeadItem } from "./epic-run";
+import type { LeadPhase } from "./ladder";
 import type { ChainState, EventType, RelayRun, ResumeRow, RunOutcome, TurnOutcome } from "./state";
 
 export interface CommentView {
@@ -143,8 +145,25 @@ export type Action =
   | { kind: "launchProduct"; prefix: string; presetName: string; why?: string; attempt: number; taskIds: string[] }
   // Urgent from below (PLG-57): the product of the task's project, or the director, at once on one task.
   | { kind: "launchUrgent"; stage: "product" | "director"; taskId: string; prefix: string; presetName: string; why: string; attempt: number }
-  // The lead of an epic (PLG-85): the product of the epic's project on the epic, for its plan or slicing.
-  | { kind: "launchLead"; taskId: string; prefix: string; phase: "plan" | "slice"; presetName: string; why: string; attempt: number }
+  // The lead of an epic (PLG-85): the product of the epic's project on the epic, for its plan or slicing;
+  // after slicing (PLG-158) for what the epic owes it (items), the final step, or the wrap before its
+  // replacement. `agentId`: the lead's session of the last turn goes on (a new run on it, the prompt
+  // sent), instead of a new session; `turns`: turns that session made so far; `successor`: a new
+  // session after an earlier lead of the running phase (replaced, closed, failed).
+  | {
+      kind: "launchLead";
+      taskId: string;
+      prefix: string;
+      phase: LeadPhase;
+      presetName: string;
+      why: string;
+      attempt: number;
+      items?: LeadItem[];
+      agentId?: string | null;
+      turns?: number;
+      successor?: boolean;
+      maxTurns?: number;
+    }
   // ZeroSub carried a failed executor's or reviewer's session on in a new agent (PLG-94, PLG-95): that
   // agent gets a run of its own in the same role (the failed one keeps its facts; a reviewer's copy and
   // the head it guards pass to the new run) and is attached to the task like an agent the relay

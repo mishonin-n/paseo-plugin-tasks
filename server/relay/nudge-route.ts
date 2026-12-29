@@ -12,12 +12,13 @@
 // - `listStoppableTasks`: a card's threads that are sessions of closed runs of a live chain are left
 //   out when another thread is left (the agent of the open run, an agent started by hand). The sweep
 //   then reads quiet, nudges and puts in Stopped by those only — the agent the relay counts as at work.
+// - an epic In Progress and a task with ask-lead are quiet (PLG-158): left out of the sweep altogether.
 // - nobody else on the card: its threads stay (Stopped as upstream), and `getTaskNudgedAt` — asked
 //   right before the nudge only — writes upstream's «no agent could be nudged» itself and answers with
 //   the time: nobody is nudged, the task goes to Stopped (Needs you), as when a session cannot be nudged.
 import { type TasksApiStore } from "../domain";
 import { closedAt, closedRunOf, ROLE } from "./comment-route";
-import { readRelayConfig, type RelayConfig } from "./config";
+import { labelName, readRelayConfig, type RelayConfig } from "./config";
 import type { RelayRun, RelayState } from "./state";
 
 export interface NudgePlan {
@@ -66,7 +67,15 @@ export function guardSilenceNudge(deps: NudgeGuardDeps): () => void {
       const config = liveConfig(deps);
       if (!config) return candidates;
       const liveChains = new Set(config.chains.filter((c) => c.enabled && c.mode === "live").map((c) => c.id));
-      return candidates.map((task) => {
+      // Quiet cards (PLG-158, §16.1): an epic In Progress (its lead's session idles between events) and a
+      // task that waits for its lead (ask-lead) are not nudged and not Stopped; one Stopped before is not any more.
+      const quietLabels = new Set([labelName(config, "epic"), labelName(config, "ask-lead")]);
+      const quiet = (taskId: string) => deps.store.tasks.listLabelsForTask(taskId).some((l) => quietLabels.has(l.name));
+      return candidates.filter((task) => {
+        if (!quiet(task.taskId)) return true;
+        if (task.stoppedSince !== null) deps.store.tasks.setTaskStoppedSince(task.taskId, null);
+        return false;
+      }).map((task) => {
         const plan = planNudge(task.threads.map((t) => t.threadId), (id) => deps.state.listRunsOfAgent(id), liveChains);
         if (!plan) return task;
         if (plan.allowed.length === 0) {

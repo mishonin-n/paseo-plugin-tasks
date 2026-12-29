@@ -201,7 +201,8 @@ export async function buildSnapshot(input: SnapshotInput): Promise<ChainSnapshot
   const openRuns = state.listOpenRuns(chain.id);
   const openTaskIds = new Set(openRuns.map((r) => r.taskId));
   const homeKey = chain.homeTask.toUpperCase();
-  const ownerLabels = OWNER_WAIT_LABEL_KEYS.map((key) => labelName(config, key));
+  // A task that waits for its lead (ask-lead, PLG-158) carries its comments too: the «Ведущему:» and the answer.
+  const ownerLabels = [...OWNER_WAIT_LABEL_KEYS.map((key) => labelName(config, key)), labelName(config, "ask-lead")];
 
   const tasks: TaskView[] = [];
   // Waits until a time (PLG-35): read with the tasks, the decider takes them off when due.

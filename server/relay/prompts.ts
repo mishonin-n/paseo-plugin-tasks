@@ -2,6 +2,8 @@
 // parsing of the lines the code reads (design/README.md §9, §10, §14, §19).
 // Rules for the roles live in skills, not here.
 import type { CopiedRepo } from "../fork/review-copy";
+import { VERDICT_WORDS, type LeadItem } from "./epic-run";
+import type { LeadPhase } from "./ladder";
 
 // JS \b is ASCII-only, so Cyrillic words need explicit boundaries.
 const END = String.raw`(?=$|[\s.,;:!?)\]»"'—–-])`;
@@ -127,6 +129,8 @@ const RESUME_REASONS: Record<string, string> = {
   // PLG-110: the task stood In Progress with its sessions closed or in error (a provider's limit).
   orphan: "прошлый исполнитель упал (сессия закрыта или в ошибке — например, по лимиту провайдера) и не вернулся; задача стояла в In Progress без исполнителя",
   // PLG-140: the executor's session was closed with the daemon (the Paseo app started again).
+  // PLG-158: the executor asked its lead («Ведущему:» + ask-lead) and did not wait for the answer.
+  "ask-lead": "ты спросил ведущего эпика («Ведущему:»), прошлый исполнитель не дождался ответа и закончил с отчётом; ответ ведущего — в комментариях задачи после вопроса (начинается с «Ведущий:»), работай с ним",
   restart: "демон Paseo перезапустили, и сессия прошлого исполнителя закрылась на середине работы; посмотри в ветке и рабочем месте, что уже сделано, и продолжи",
 };
 
@@ -502,35 +506,96 @@ export interface LeadPromptInput {
   prefix: string;
   key: string;
   title: string;
-  phase: "plan" | "slice";
+  phase: LeadPhase;
+  // After slicing (PLG-158): what the epic owes the lead.
+  items?: readonly LeadItem[];
+  // A new session after an earlier lead of the running phase (replaced, closed by its owner, failed).
+  successor?: boolean;
+  // The same session goes on: a short prompt, the head and the rules are already in its context.
+  continued?: boolean;
+  // wrap: how many turns the session made, and the limit.
+  turns?: number;
+  maxTurns?: number;
+}
+
+const short = (text: string, max = 1500) => (text.length > max ? `${text.slice(0, max)}…` : text);
+
+// One line per item the lead is owed (PLG-158, design §16.3–§16.4).
+export function leadItemLines(items: readonly LeadItem[]): string[] {
+  return items.map((item) => {
+    if (item.kind === "question") {
+      return `- ${item.fresh ? "Вопрос" : "Ещё без ответа — вопрос"} из ${item.key} (комментарий ${item.commentId}): «${short(item.text)}». Ответь комментарием в ${item.key}, который начинается с «Ведущий:», с \`--notify\` (\`paseo-tasks comment ${item.key} --notify --body "Ведущий: …"\`) — ответ дойдёт до того, кто спросил. Решить не можешь — вопрос выше комментарием «Вопрос:» в эпике и метка question на эпике, а в ${item.key} — «Ведущий: вопрос ушёл выше, жди ответа» с \`--notify\`.`;
+    }
+    if (item.kind === "verdict") {
+      return `- Вердикт проверяющего по ${item.key}: ${VERDICT_WORDS[item.verdict]}${item.detail ? ` (${item.detail})` : ""}${item.commentId ? `, комментарий ${item.commentId}` : ""}. Строка в журнал решений (дата, ${item.key}, итог). Выяснилось новое — подзадача-продолжение; меняется сам план — новое одобрение.`;
+    }
+    return `- Ответ на твой «Вопрос:» в эпике (${item.who}${item.commentId ? `, комментарий ${item.commentId}` : ""}): «${short(item.text)}». Действуй по нему, строка в журнал решений.`;
+  });
 }
 
 // The lead of an epic (PLG-85, design §16): the product of the epic's project, one turn per step.
 // "plan" — the plan for approval (from Todo, or again after remarks); "slice" — the approved plan
-// cut into sub-tasks. The epic's description is the lead's memory between turns.
+// cut into sub-tasks; after slicing (PLG-158) "run" — questions, verdicts, answers; "final" — all
+// sub-tasks closed; "wrap" — the journal before the session is replaced. The epic's description is
+// the lead's memory between sessions; in the running phase one session goes on up to lead.maxTurns turns.
 export function leadInstructions(input: LeadPromptInput): string {
   const head = `Ты — ведущий эпика ${input.key} «${input.title}» (продакт ${input.prefix}). Работай по навыку \`${input.skill}\` (раздел «Режим „ведущий эпика“»). Эстафета «${input.chain}».`;
-  const step =
-    input.phase === "plan"
-      ? [
-          "Шаг: план. Прочитай эпик целиком (описание и комментарии: если там правки к плану — переделай план по ним; если там ответ на прежний «Вопрос:» — пиши план с ним).",
-          `В описание эпика (\`paseo-tasks update ${input.key} --description-file …\`, прежний текст сохрани) — разделы «План» (подзадачи, порядок, «Готово, когда» каждой, нужна ли финальная проверка) и «Журнал решений». Пункты зоны владельца (ahq-owner-zones) пометь в разделе «План» словами «зона владельца»; нет таких или владелец уже ответил на них — строка «Зона владельца: нет» (ответ владельца — отдельной строкой, без этих слов). Журнал решений код не читает. Техническую сторону сверяй по навыку \`ahq-architect\`.`,
-          `Затем \`paseo-tasks update ${input.key} --status in_review\`: код поставит approve и передаст план директору (владельцу — через директора, если в плане его зона). Подзадачи до одобрения не заводи.`,
-          `Без решения выше план не написать — комментарий в эпике, который начинается с «Вопрос:», и \`paseo-tasks update ${input.key} --add-label question\`; статус не меняй. Ответ вернёт тебя на этот шаг.`,
-        ]
-      : [
-          "Шаг: нарезка. План одобрен (комментарий «Эстафета: план одобрен» в эпике).",
-          `Строка в журнал решений, затем подзадачи по плану: \`paseo-tasks create --parent ${input.key} --project ${input.prefix} --label task\` (или bug), в описании каждой — «## Готово, когда» из плана. Первые шаги — \`--status todo\`, ждущие другую подзадачу — Todo, метка waiting и комментарий «Ждёт KEY: причина».`,
-          `Подзадачи, уже заведённые у эпика (раздел подзадач в \`paseo-tasks show ${input.key}\`), заново не заводи — дорежь только недостающие: ты мог вернуться в нарезку после ответа на свой «Вопрос:».`,
-          "Раздел «План» не меняй: новый план — новое одобрение. Эпик оставь In Progress.",
-          `Без решения выше нарезать нельзя — комментарий в эпике, который начинается с «Вопрос:», и \`paseo-tasks update ${input.key} --add-label question\`; статус не меняй. Ответ на прежний «Вопрос:» — в комментариях эпика, учти его.`,
-        ];
-  return [
-    head,
-    step.join("\n"),
-    "Код задач не пиши, других агентов не запускай, к задачам не прикрепляйся: сессию уже привязала эстафета. Закончи ход, когда шаг сделан.",
-  ].join("\n\n");
+  const successor = input.successor ? `Ты новый ведущий эпика ${input.key}: прежний ведущий заменён или его сессия закрыта. План и журнал решений — в описании эпика (\`paseo-tasks show ${input.key}\`), неотвеченное — ниже.` : null;
+  const items = leadItemLines(input.items ?? []);
+  const escalate = `Без решения выше — комментарий в эпике, который начинается с «Вопрос:», и \`paseo-tasks update ${input.key} --add-label question\`; статус эпика не меняй. Ответ вернёт тебя в эпик.`;
+  let step: string[];
+  if (input.phase === "plan") {
+    step = [
+      "Шаг: план. Прочитай эпик целиком (описание и комментарии: если там правки к плану — переделай план по ним; если там ответ на прежний «Вопрос:» — пиши план с ним).",
+      `В описание эпика (\`paseo-tasks update ${input.key} --description-file …\`, прежний текст сохрани) — разделы «План» (подзадачи, порядок, «Готово, когда» каждой, нужна ли финальная проверка) и «Журнал решений». Пункты зоны владельца (ahq-owner-zones) пометь в разделе «План» словами «зона владельца»; нет таких или владелец уже ответил на них — строка «Зона владельца: нет» (ответ владельца — отдельной строкой, без этих слов). Журнал решений код не читает. Техническую сторону сверяй по навыку \`ahq-architect\`.`,
+      `Затем \`paseo-tasks update ${input.key} --status in_review\`: код поставит approve и передаст план директору (владельцу — через директора, если в плане его зона). Подзадачи до одобрения не заводи.`,
+      `Без решения выше план не написать — комментарий в эпике, который начинается с «Вопрос:», и \`paseo-tasks update ${input.key} --add-label question\`; статус не меняй. Ответ вернёт тебя на этот шаг.`,
+    ];
+  } else if (input.phase === "slice") {
+    step = [
+      "Шаг: нарезка. План одобрен (комментарий «Эстафета: план одобрен» в эпике).",
+      `Строка в журнал решений, затем подзадачи по плану: \`paseo-tasks create --parent ${input.key} --project ${input.prefix} --label task\` (или bug), в описании каждой — «## Готово, когда» из плана. Первые шаги — \`--status todo\`, ждущие другую подзадачу — \`create\` и сразу \`paseo-tasks block НОВАЯ --by KEY --reason "…"\`.`,
+      `Подзадачи, уже заведённые у эпика (раздел подзадач в \`paseo-tasks show ${input.key}\`), заново не заводи — дорежь только недостающие: ты мог вернуться в нарезку после ответа на свой «Вопрос:».`,
+      "Раздел «План» не меняй: новый план — новое одобрение. Эпик оставь In Progress.",
+      `Без решения выше нарезать нельзя — комментарий в эпике, который начинается с «Вопрос:», и \`paseo-tasks update ${input.key} --add-label question\`; статус не меняй. Ответ на прежний «Вопрос:» — в комментариях эпика, учти его.`,
+    ];
+  } else if (input.phase === "run") {
+    step = [
+      "Шаг: ход эпика. Подзадачи идут через очередь эстафеты, их принимает проверяющий — ты в приёмке не участвуешь. Пришло:",
+      items.length > 0 ? items.join("\n") : "- (пусто — прочитай эпик и подзадачи, проверь, не ждёт ли кто тебя)",
+      escalate,
+      "Эпик оставь In Progress, раздел «План» не меняй.",
+    ];
+  } else if (input.phase === "final") {
+    step = [
+      `Шаг: финал. Все подзадачи эпика закрыты (Done или Canceled, \`paseo-tasks show ${input.key}\`).${items.length > 0 ? " Ещё пришло:" : ""}`,
+      ...(items.length > 0 ? [items.join("\n")] : []),
+      `План требует «Проверку эпика», а её ещё нет — заведи подзадачу \`paseo-tasks create --parent ${input.key} --project ${input.prefix} --label task --status todo --title "Проверка эпика: …"\` с «## Готово, когда» по плану и закончи ход: тяжёлую проверку (сборка, сквозные тесты) делает исполнитель через очередь, эстафета вернёт тебя на итог, когда она закроется.`,
+      `Иначе (проверка не нужна или уже прошла) — итог комментарием в эпике: что сделано, что нет, ветки и задачи; строка в журнал решений; \`paseo-tasks update ${input.key} --status done\`. Итог в зоне владельца (ahq-owner-zones) — не Done, а комментарий «Вопрос: директору — приёмка эпика: …» в эпике и метка question; статус не меняй.`,
+    ];
+  } else {
+    step = [
+      `Шаг: замена ведущего. Ты сделал ${input.turns ?? "?"} ходов${input.maxTurns ? ` (предел ${input.maxTurns})` : ""}: эстафета заменяет ведущего, чтобы не переполнять контекст. Допиши журнал решений в описании эпика — всё, что решил и не записал (строка с датой и ключом подзадачи), — и закончи ход. Новых действий не начинай: следующее событие эпика получит новый ведущий с описанием эпика.`,
+    ];
+  }
+  const tail = "Код задач не пиши, других агентов не запускай, к задачам не прикрепляйся: сессию уже привязала эстафета. Закончи ход, когда шаг сделан.";
+  if (input.continued) return [`Эпик ${input.key}, эстафета «${input.chain}».`, step.join("\n"), "Закончи ход, когда сделано."].join("\n\n");
+  return [head, ...(successor ? [successor] : []), step.join("\n"), tail].join("\n\n");
 }
+
+// The executor or the reviewer waits for its lead longer than askLeadHoldMinutes (PLG-158, §16.3 п. 4).
+export function askLeadHoldText(minutes: number): string {
+  return `Эстафета: ответа ведущего пока нет (ждёшь дольше ${minutes} мин). Напиши отчёт комментарием в задаче: что успел, ветка и коммит, что осталось и какой ответ нужен — и закончи ход; статус и метку ask-lead не меняй. Ответ ведущего получит новый исполнитель в том же рабочем месте и ветке.`;
+}
+
+// The lead answered, but the executor's session did not take a turn (no --notify, PLG-158).
+export function leadAnswerText(key: string, answer: { id: string; body: string }): string {
+  return `Эстафета: ведущий эпика ответил в ${key} (комментарий ${answer.id}): ${short(answer.body, 3000)}\n\nПродолжай работу по задаче с этим ответом.`;
+}
+
+// «Ведущему:» + ask-lead on a task that has no epic led by the relay.
+export const ASK_LEAD_NO_EPIC =
+  "Эстафета: «Ведущему:» и метка ask-lead — только в подзадаче эпика, а у этой задачи эпика в работе нет. Спроси по лестнице: комментарий «Вопрос: <кому> — …», метка question, статус On Hold (навык исполнителя); ask-lead сними.";
 
 // What else woke the handoff besides reports and refill (PLG-66): a launch with no reason in the
 // feed can not be told from a wasted one. A retry says so in its preset reason.
