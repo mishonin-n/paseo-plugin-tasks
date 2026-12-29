@@ -12,6 +12,8 @@ import { continuationsOf, keptForContinuation } from "./continuation";
 import { registerActiveRelay, relayStatus, setRelayPaused, type PassSummary } from "./control";
 import { relayEventsRpc, relaySetPausedRpc, relayStatusRpc, relayWaitsRpc } from "../../shared/relay-contract";
 import { boardWaits } from "../fork/wait-until";
+import { boardBlocks, settleBlocks, watchBlocks } from "../fork/deps";
+import { taskBlocksRpc } from "../../shared/blocks-contract";
 import { relayEventsPage } from "./feed";
 import { decide } from "./decide";
 import { guardCommentDelivery } from "./comment-route";
@@ -166,6 +168,12 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
     }
     if (!paseo) return false;
     adoptOrphanRuns(deps.store, state);
+    // Waits for other tasks (§7 rule 3, §15): a change the watch missed is settled on the pass.
+    try {
+      settleBlocks(deps.store, deps.domain, now());
+    } catch (error) {
+      log(`зависимости не сверены: ${error instanceof Error ? error.message : String(error)}`);
+    }
     // Read before the clean-up below: a copy a continuation works in is not left over (PLG-95).
     const live = await loadLiveAgents(paseo);
     // Reviewer copies left by runs that ended without the usual archive (launch error, restart).
@@ -299,6 +307,9 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
   const unmarkUnanswered = markUnansweredComments({ store: deps.store, domain: deps.domain, state, log });
   // The silence nudge reaches only an agent the relay runs (PLG-112, §19j).
   const unguardNudge = guardSilenceNudge({ store: deps.store, state, log });
+  // Waits for other tasks (PLG-157, §15): settled after every change of a task, relay.json or not;
+  // installed before the relay's watch, so a reconcile sees the settled board.
+  const unwatchBlocks = watchBlocks(deps.store, deps.domain, log);
   const unwatch = watchDomain(deps.domain, () => schedule());
   const unsubscribe = [
     server.on("agent.turn_ended", ({ agent, outcome, timeline }) => {
@@ -320,6 +331,8 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
   server.handle?.(relayEventsRpc, (input) => relayEventsPage(deps.store, input, now(), state));
   // Waits until a time for the board's mark (PLG-35).
   server.handle?.(relayWaitsRpc, () => ({ waits: boardWaits(deps.store, state.listWaits()) }));
+  // Waits for other tasks for the board's mark (PLG-157).
+  server.handle?.(taskBlocksRpc, () => ({ blocks: boardBlocks(deps.store) }));
   registerActiveRelay({ state, summaries, schedule: (delay) => schedule(delay) });
   const interval = setInterval(() => schedule(0), deps.intervalMs ?? 15 * 60_000);
   schedule(5_000);
@@ -340,6 +353,7 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
       if (timer) clearTimeout(timer);
       clearInterval(interval);
       unwatch();
+      unwatchBlocks();
       unmarkUnanswered();
       unguard();
       unguardNudge();

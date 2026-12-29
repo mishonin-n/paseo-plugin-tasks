@@ -214,6 +214,30 @@ in `shared/relay-contract.ts`); tests `test/fork-wait-until.test.ts` and the PLG
 - `client/screen.tsx`: the import of `./wait-mark`; `useWaitMarks()` after `useEpicBoard`; `<WaitLine>` after
   `<EpicLine>` on board cards and in list rows.
 
+## Waits for other tasks (PLG-157, branch `feat/task-blocks`)
+
+A task waits for other tasks (design §15, §20 п. 30–36): `paseo-tasks block KEY --by KEY [--by …] --reason "…"`,
+`unblock KEY [--by KEY]`, `blocks KEY`; MCP `tasks_block`, `tasks_unblock`, `tasks_blocks`. The field blocked-by is the
+fork's own table `task_blocks`, created with `CREATE TABLE IF NOT EXISTS` by `server/fork/deps.ts` (outside `MIGRATIONS`
+and `FORK_COLUMNS`). `watchBlocks` (installed by `startRelay`, before the relay's own `watchDomain`, whether relay.json
+exists or not) settles the rows after every `updateTask`/`boardMove`/`deleteTask`/`moveTaskToProject`/`createTask`, and
+the relay pass settles them again: blocker Done → row closed, the last one → `waiting` off and «Дождалась …»; Canceled
+or deleted → `waiting` → `rethink`; a blocker gets the waiting task's priority, up the chain. The decider reads open
+rows in `isBlocked` (`TaskView.blocks`, `server/relay/snapshot.ts`) and puts a task whose wait ended into the
+continuations' group of the queue. Board: `client/block-mark.tsx`, `client/block-logic.ts` (RPC `tasks.blocks`,
+`shared/blocks-contract.ts`, registered by `startRelay`). Tests: `test/fork-deps.test.ts` and the PLG-157 cases in
+`test/relay-decide.test.ts`, `test/relay-flow.test.ts`.
+
+**Merge points in upstream files**, each marked `// fork: task blocks (FORK.md)`:
+
+- `server/cli-runner.ts`: the import of `./fork/deps`; `${BLOCKS_HELP}` in the help after `${WAIT_HELP}`; one dispatch
+  line `if (isBlocksCommand(cmd0)) return runBlocksCli(...)` right after the wait line.
+- `server/bridge.ts`: the import; `...BLOCKS_MCP_TOOLS` at the end of `MCP_TOOLS`; two lines after the wait line in
+  `executeMcpToolCall` (`blocksMcpArgv`, and a run of the CLI for a blocks tool).
+- `client/screen.tsx`: the import of `./block-mark`; `useBlockMarks()` after `useWaitMarks()`; `sinkBlocked(tasks, …)`
+  inside `pinEpics(…)` in `tasksByStatus` (and `blockMarks` in its deps); `<BlockLine>` after `<WaitLine>` on board
+  cards and in list rows.
+
 ## Epics and subtasks on the board (PLG-25, branch `feat/epic-board`)
 
 Subtasks show on the board in their own status columns with their epic (key and title,

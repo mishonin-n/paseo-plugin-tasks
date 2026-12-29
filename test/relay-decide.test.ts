@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 import { parseRelayConfig, stripJsonComments, type ChainConfig, type RelayConfig } from "../server/relay/config";
 import { choosePreset } from "../server/relay/choose";
-import { buildQueue, decide, executorDayLimit, pickReviewPreset, WAITS_FOR_TIME, type DeferredItem } from "../server/relay/decide";
+import { buildQueue, decide, executorDayLimit, pickReviewPreset, WAITS_FOR_TASK, WAITS_FOR_TIME, type DeferredItem } from "../server/relay/decide";
 import { formatWaitTime, localTimeZone } from "../server/fork/wait-until";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "../server/relay/model";
 import { executorInstructions, HANDOFF_PLAN_REASON, handoffInstructions, handoffRunOf, handoffRunReason, handoffWakeText, isOwnerYes, ownerAnswerFor, ownerReplyText, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "../server/relay/prompts";
@@ -1042,6 +1042,73 @@ describe("relay: blocked tasks stay in Todo, On Hold only for people (owner's co
     const actions = decide(snap({ tasks: [t, task("PLG-6")], live: new Map([["m-1", agent("m-1")]]) }));
     expect(of(actions, "launchExecutor")).toHaveLength(0); // concurrency 1 is taken
     expect(of(actions, "journal").filter((j) => j.onceKey === "manual-blocked:t-PLG-5:m-1")).toHaveLength(1);
+  });
+});
+
+describe("relay: a task waits for other tasks — task_blocks (PLG-157, §20 п. 30–36)", () => {
+  const blocks = (open: string[], lastResolution: string | null = null, resolvedAt: string | null = null) => ({
+    open: open.map((key) => ({ taskId: `t-${key}`, key, status: "in_progress" as const })),
+    lastResolution,
+    resolvedAt,
+  });
+
+  it("30: the executor called block → its run closes as waiting for another task; the task is out of the queue and todoMin", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-5", agentId: "a-5", workspaceId: "w-5" });
+    const t = task("PLG-5", { labels: ["waiting"], blocks: blocks(["PLG-9"]), comments: [comment({ body: "Передаю: ветка feat/x.\nПредлагаю следующим: PLG-9", threadId: "a-5" })] });
+    const actions = decide(snap({ tasks: [t, task("PLG-9", { status: "in_progress" }), task("PLG-8", { status: "backlog" })], openRuns: [r], cfg: config({ todoMin: 1 }) }));
+    expect(of(actions, "closeRun")[0]).toMatchObject({ outcome: "waiting", detail: WAITS_FOR_TASK, suggestion: "PLG-9" });
+    expect(of(actions, "launchExecutor").map((a) => a.taskId)).not.toContain(t.id);
+    expect(of(actions, "launchHandoff")[0]?.refill).toEqual({ todo: 0, min: 1 });
+  });
+
+  it("34: an open row keeps it off the queue even with `waiting` taken off by hand", () => {
+    const t = task("PLG-5", { blocks: blocks(["PLG-6"], "done", iso(MIN)) });
+    expect(buildQueue(snap({ tasks: [t, task("PLG-7")] })).map((i) => i.task.key)).toEqual(["PLG-7"]);
+  });
+
+  it("33: all blockers Done → first among ordinary tasks (with the continuations), one line in the feed; not after its executor started again", () => {
+    const resolvedAt = iso(5 * MIN);
+    const unblocked = task("PLG-5", { priority: "low", blocks: blocks([], "done", resolvedAt) });
+    const high = task("PLG-6", { priority: "urgent" });
+    const s = snap({ tasks: [high, unblocked] });
+    expect(buildQueue(s).map((i) => [i.task.key, i.group])).toEqual([["PLG-5", 3], ["PLG-6", 4]]);
+    const actions = decide(s);
+    expect(of(actions, "launchExecutor").map((a) => a.taskId)).toEqual([unblocked.id]);
+    expect(of(actions, "journal").filter((j) => j.onceKey === `unblocked:${unblocked.id}:${resolvedAt}`)).toEqual([
+      expect.objectContaining({ event: "status", text: "PLG-5: дождалась блокирующих задач (все Done) — `waiting` снята, задача первой в очереди." }),
+    ]);
+    // Its executor ran after: an ordinary task again.
+    const after = new Map([[unblocked.id, [run({ role: "executor", taskId: unblocked.id, startedAt: iso(MIN), endedAt: iso(0), outcome: "canceled" })]]]);
+    expect(buildQueue(snap({ tasks: [high, unblocked], taskRuns: after })).map((i) => i.task.key)).toEqual(["PLG-6", "PLG-5"]);
+  });
+
+  it("33: the executor that stopped to wait is carried on in its workspace once the rows closed", () => {
+    const closed = run({ role: "executor", taskId: "t-PLG-5", endedAt: iso(10 * MIN), outcome: "waiting", detail: WAITS_FOR_TASK, workspaceId: "w-5", reportCommentId: "c-rep" });
+    const t = task("PLG-5", { blocks: blocks([], "done", iso(MIN)) });
+    const actions = decide(snap({ tasks: [t], taskRuns: new Map([[t.id, [closed]]]) }));
+    expect(of(actions, "putResume")).toEqual([expect.objectContaining({ resume: expect.objectContaining({ taskId: t.id, reason: "waiting", workspaceId: "w-5", reportCommentId: "c-rep" }) })]);
+  });
+
+  it("35: a blocker canceled → `rethink` keeps it off the queue; the handoff took `rethink` off → continuation as a rethink", () => {
+    const closed = run({ role: "executor", taskId: "t-PLG-5", endedAt: iso(10 * MIN), outcome: "waiting", detail: WAITS_FOR_TASK, workspaceId: "w-5" });
+    const rethink = task("PLG-5", { labels: ["rethink"], blocks: blocks([], "canceled", iso(MIN)) });
+    const before = decide(snap({ tasks: [rethink], taskRuns: new Map([[rethink.id, [closed]]]) }));
+    expect(of(before, "putResume")).toEqual([]);
+    expect(of(before, "launchExecutor")).toEqual([]);
+    expect(of(before, "journal").find((j) => j.taskId === rethink.id)?.text).toBe("PLG-5: блокирующую задачу отменили — `rethink`, в очередь после разбора.");
+    const triaged = { ...rethink, labels: [] };
+    expect(buildQueue(snap({ tasks: [triaged] })).map((i) => i.group)).toEqual([4]);
+    const after = decide(snap({ tasks: [triaged], taskRuns: new Map([[rethink.id, [closed]]]) }));
+    expect(of(after, "putResume")[0]?.resume.reason).toBe("rethink");
+  });
+
+  it("33a, 33b: started by hand while it waits — a note naming the blocker; On Hold is not touched", () => {
+    const t = task("PLG-5", { status: "in_progress", blocks: blocks(["PLG-9"]), threads: [{ threadId: "m-1", liveStatus: "working", workspaceId: null, presetName: "Dev", attachedAt: iso(MIN) }] });
+    const hold = task("PLG-6", { status: "on_hold", blocks: blocks(["PLG-9"]) });
+    const actions = decide(snap({ tasks: [t, hold], live: new Map([["m-1", agent("m-1")]]) }));
+    expect(of(actions, "journal").find((j) => j.onceKey === "manual-blocked:t-PLG-5:m-1")?.text).toBe("PLG-5 запущена вручную, хотя ждёт PLG-9.");
+    expect(of(actions, "setStatus").filter((a) => a.taskId === hold.id)).toEqual([]);
+    expect(buildQueue(snap({ tasks: [hold] }))).toEqual([]);
   });
 });
 

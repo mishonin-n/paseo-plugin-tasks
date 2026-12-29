@@ -1244,6 +1244,60 @@ describe("relay flow", () => {
     expect(fake.sent.filter(([id]) => id === old.agentId)).toEqual([]);
   });
 
+  it("PLG-157 (§20 п. 30, 32, 33): the executor calls block, its run closes as waiting; the blocker gets its priority; the blocker Done → «Дождалась», the task is carried on in the same workspace", async () => {
+    const { make } = board();
+    const work = make("Work", "todo", "high");
+    const next = make("Next", "backlog");
+    await writeConfig({ concurrency: 2 }, { maxAgents: 4 });
+    start();
+    const endHandoffs = async () => {
+      for (const h of fake.created.filter((c) => c.prompt.includes("Ты передающий"))) {
+        if (fake.agents.get(h.agentId)?.status === "running") await turnEnds(h.agentId, "Очередь ясна.\nПервой: нет");
+      }
+    };
+    await relay!.reconcileNow();
+    await endHandoffs();
+    await relay!.reconcileNow();
+    const old = fake.created.find((c) => executorsOn(work.key, c))!;
+    expect(old).toBeDefined();
+
+    const blocked = await runTasksCli(["block", work.key, "--by", next.key, "--reason", "нужен API из Next"], store, domain, { threadId: old.agentId });
+    expect(blocked.exitCode, blocked.stderr).toBe(0);
+    await agentSays(old.agentId, work.id, `Передаю: ветка feat/work, осталось подключить API.\nПредлагаю следующим: ${next.key}`);
+    await turnEnds(old.agentId);
+    expect(store.tasks.getTask(next.id)?.priority).toBe("high");
+    await relay!.reconcileNow();
+    expect(relay!.state.listRunsForTask(work.id).find((r) => r.agentId === old.agentId)).toMatchObject({ outcome: "waiting", detail: "ждёт другую задачу" });
+    await endHandoffs();
+    await relay!.reconcileNow();
+    expect(fake.created.filter((c) => executorsOn(work.key, c))).toHaveLength(1);
+
+    // Next is Done (by hand here): the watch settles at once, the pass carries the task on.
+    domain.updateTask({ taskId: next.id, status: "done", authorName: "You" });
+    expect(store.tasks.listLabelsForTask(work.id).map((l) => l.name)).toEqual([]);
+    expect(store.tasks.listComments(work.id).some((c) => c.body.startsWith(`Дождалась ${next.key}:`))).toBe(true);
+    await relay!.reconcileNow();
+    await endHandoffs();
+    await relay!.reconcileNow();
+    const carried = fake.created.filter((c) => executorsOn(work.key, c)).slice(1);
+    expect(carried).toHaveLength(1);
+    expect(carried[0]!.workspaceId).toBe(old.workspaceId);
+    expect(carried[0]!.prompt).toContain("Продолжение: дождались блокирующих задач.");
+    expect(relay!.state.listEvents({ type: "status" }).some((e) => e.taskKey === work.key && e.text.startsWith(`${work.key}: дождалась блокирующих задач (все Done)`))).toBe(true);
+  });
+
+  it("PLG-157 (§20 п. 36): without relay.json the watch still settles — `waiting` off when the blocker is Done", async () => {
+    const { make } = board();
+    const work = make("Work");
+    const next = make("Next");
+    start();
+    expect((await runTasksCli(["block", work.key, "--by", next.key, "--reason", "r"], store, domain, {})).exitCode).toBe(0);
+    expect(store.tasks.listLabelsForTask(work.id).map((l) => l.name)).toEqual(["waiting"]);
+    domain.updateTask({ taskId: next.id, status: "done" });
+    expect(store.tasks.listLabelsForTask(work.id).map((l) => l.name)).toEqual([]);
+    expect(await server.call("tasks.blocks")).toEqual({ blocks: [] });
+  });
+
   it("PLG-111: a comment for an agent of a closed run goes to the one at work on the task — after «вернуть», not to the reviewer but to the continuation", async () => {
     const { make } = board();
     const work = make("Work");

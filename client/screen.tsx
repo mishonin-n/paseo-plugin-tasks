@@ -75,6 +75,7 @@ import { RelayControl } from "./relay-control"; // fork: relay (FORK.md)
 import { EpicLine, EpicMark, SubtasksToggle, useEpicBoard } from "./epic-board"; // fork: epic board (FORK.md)
 import { pinEpics } from "./epic-logic"; // fork: epic board (FORK.md)
 import { useWaitMarks, WaitLine } from "./wait-mark"; // fork: wait until (FORK.md)
+import { BlockLine, sinkBlocked, useBlockMarks } from "./block-mark"; // fork: task blocks (FORK.md)
 
 const SORT_LABELS: Readonly<Record<TaskSort, string>> = {
   manual: "Manual",
@@ -303,14 +304,15 @@ function TasksBoardAndListShell({
 
   const epics = useEpicBoard(tasks, labelById); // fork: epic board (FORK.md)
   const waitMarks = useWaitMarks(); // fork: wait until (FORK.md)
+  const blockMarks = useBlockMarks(); // fork: task blocks (FORK.md)
   const tasksByStatus = useMemo(() => {
     const map = new Map<TaskStatus, Task[]>();
     for (const s of TASK_STATUSES) map.set(s, []);
-    for (const t of pinEpics(tasks, epics.isEpic)) { // fork: epic board (FORK.md)
+    for (const t of pinEpics(sinkBlocked(tasks, blockMarks), epics.isEpic)) { // fork: epic board, task blocks (FORK.md)
       map.get(t.status)?.push(t);
     }
     return map;
-  }, [tasks, epics]);
+  }, [tasks, epics, blockMarks]); // fork: task blocks (FORK.md)
 
   // Needs you groups tasks by why they need the user, most urgent first.
   const listGroups = useMemo(() => {
@@ -2034,6 +2036,7 @@ function TasksBoardAndListShell({
 
                                     <EpicLine task={task} epics={epics} theme={theme} onOpenTask={setSelectedTaskKey} />{/* fork: epic board (FORK.md) */}
                                     <WaitLine task={task} waits={waitMarks} theme={theme} />{/* fork: wait until (FORK.md) */}
+                                    <BlockLine task={task} blocks={blockMarks} theme={theme} />{/* fork: task blocks (FORK.md) */}
                                     <AgentLine task={task} theme={theme} />
                                     <PlaybookStageLine stage={stageByTask[task.id]} theme={theme} />
 
@@ -2266,6 +2269,7 @@ function TasksBoardAndListShell({
                                       </Text>
                                       <EpicLine task={task} epics={epics} theme={theme} onOpenTask={setSelectedTaskKey} />{/* fork: epic board (FORK.md) */}
                                       <WaitLine task={task} waits={waitMarks} theme={theme} />{/* fork: wait until (FORK.md) */}
+                                      <BlockLine task={task} blocks={blockMarks} theme={theme} />{/* fork: task blocks (FORK.md) */}
                                       <AgentLine task={task} theme={theme} />
                                       <PlaybookStageLine stage={stageByTask[task.id]} theme={theme} />
                                     </View>

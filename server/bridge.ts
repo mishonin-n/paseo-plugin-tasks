@@ -6,6 +6,7 @@ import { runTasksCli } from "./cli-runner";
 import type { TasksApiStore, TasksDomain } from "./domain";
 import { IDEAS_MCP_LIST_PROPERTIES, IDEAS_MCP_UPDATE_PROPERTIES, ideasMcpArgs } from "./fork/ideas"; // fork: ideas (FORK.md)
 import { WAIT_MCP_UPDATE_PROPERTIES, waitMcpArgs } from "./fork/wait-until"; // fork: wait until (FORK.md)
+import { BLOCKS_MCP_TOOLS, blocksMcpArgv } from "./fork/deps"; // fork: task blocks (FORK.md)
 
 export interface TasksBridgeHandle {
   readonly url: string;
@@ -318,6 +319,7 @@ const MCP_TOOLS = [
       additionalProperties: false,
     },
   },
+  ...BLOCKS_MCP_TOOLS, // fork: task blocks (FORK.md)
 ] as const;
 
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
@@ -352,6 +354,8 @@ async function executeMcpToolCall(
 
   argv.push(...ideasMcpArgs(name, args)); // fork: ideas (FORK.md)
   argv.push(...waitMcpArgs(name, args)); // fork: wait until (FORK.md)
+  const blocksArgv = blocksMcpArgv(name, args); // fork: task blocks (FORK.md)
+  if (blocksArgv) { const res = await runTasksCli(blocksArgv, store, domain, { threadId }); return { isError: res.exitCode !== 0, content: [{ type: "text", text: res.stdout || res.stderr || "" }] }; } // fork: task blocks (FORK.md)
   switch (name) {
     case "tasks_projects":
       argv.push("project", "list", "--json");
