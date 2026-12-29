@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runTasksCli } from "../server/cli-runner";
 import { createApiStore, createDomainHandlers, type TasksApiStore, type TasksDomain } from "../server/domain";
-import { BLOCKS_MCP_TOOLS, blocksMcpArgv, blocksTable, boardBlocks, settleBlocks, watchBlocks } from "../server/fork/deps";
+import { BLOCKS_MCP_TOOLS, blocksByTask, blocksMcpArgv, blocksTable, boardBlocks, episodeOutcome, lastEpisode, pendingTimeWait, settleBlocks, watchBlocks, type BlockRow } from "../server/fork/deps";
 import { openTasksDatabase } from "../server/sqlite";
 import { blockText, sinkBlocked } from "../client/block-logic";
 
@@ -168,6 +168,89 @@ describe("block / unblock / blocks (PLG-157)", () => {
     expect(comments(two.id).at(-1)).toContain(`${deleted.key} удалена — пересмотри`);
     expect(comments(two.id).at(-1)).toContain(`Ещё ждёт ${still.key}.`);
     expect(boardBlocks(store)).toEqual([{ taskId: two.id, blockers: [{ key: still.key, status: "backlog" }] }]);
+  });
+
+  it("PLG-157 review 1: a wait until a time still ahead keeps `waiting` when the blockers are Done and on unblock; --no-wait keeps it while a blocker is open", async () => {
+    const plg = project();
+    const a = make(plg.id, "A", "todo");
+    const api = make(plg.id, "API");
+    expect((await cli("update", a.key, "--wait-until", "14d", "--reason", "замер")).exitCode).toBe(0);
+    expect((await cli("block", a.key, "--by", api.key, "--reason", "API")).exitCode).toBe(0);
+    domain.updateTask({ taskId: api.id, status: "done" });
+    expect(labelsOf(a.id)).toEqual(["waiting"]);
+    expect(comments(a.id).at(-1)).toMatch(new RegExp(`^Дождалась ${api.key}: все блокирующие задачи Done\\. \`waiting\` остаётся: ещё ждёт срока .+ \\(\`--wait-until\`\\)\\.$`));
+    expect(pendingTimeWait(store, a.id)).not.toBeNull();
+    expect(blocksByTask(store).get(a.id)).toMatchObject({ open: [], lastResolution: "done" });
+
+    // Manual unblock: the same.
+    const b = make(plg.id, "B", "todo");
+    const ui = make(plg.id, "UI");
+    await cli("update", b.key, "--wait-until", "2d");
+    await cli("block", b.key, "--by", ui.key, "--reason", "UI");
+    const off = await cli("unblock", b.key);
+    expect(off.exitCode, off.stderr).toBe(0);
+    expect(off.stdout).toContain(`Ожидание ${ui.key} снято вручную. \`waiting\` остаётся: ещё ждёт срока`);
+    expect(labelsOf(b.id)).toEqual(["waiting"]);
+
+    // A time wait that is over (or none) does not hold the label: «Дождалась», `waiting` off.
+    const c = make(plg.id, "C", "todo");
+    const db = make(plg.id, "DB");
+    await cli("block", c.key, "--by", db.key, "--reason", "DB");
+    store.db.prepare("INSERT INTO relay_waits (task_id, until, reason, set_at, set_by) VALUES (?, ?, NULL, ?, 'cli')").run(c.id, new Date(Date.now() - 60_000).toISOString(), new Date().toISOString());
+    domain.updateTask({ taskId: db.id, status: "done" });
+    expect(labelsOf(c.id)).toEqual([]);
+
+    // --no-wait on a task that still waits for another: the time wait goes, the label stays.
+    const d = make(plg.id, "D", "todo");
+    const e = make(plg.id, "E");
+    await cli("update", d.key, "--wait-until", "3d");
+    await cli("block", d.key, "--by", e.key, "--reason", "E");
+    const noWait = await cli("update", d.key, "--no-wait");
+    expect(noWait.exitCode, noWait.stderr).toBe(0);
+    expect(noWait.stdout).toContain("Задача ещё ждёт других задач — `waiting` остаётся");
+    expect(labelsOf(d.id)).toEqual(["waiting"]);
+    expect(pendingTimeWait(store, d.id)).toBeNull();
+  });
+
+  it("PLG-157 review 2: a blocker canceled or deleted, then the other Done — `rethink` stays, no «все Done», the wait ends as a rethink", async () => {
+    const plg = project();
+    for (const end of ["canceled", "removed"] as const) {
+      const a = make(plg.id, `A ${end}`, "todo");
+      const b = make(plg.id, `B ${end}`);
+      const c = make(plg.id, `C ${end}`);
+      await cli("block", a.key, "--by", b.key, "--by", c.key, "--reason", "r");
+      if (end === "canceled") domain.updateTask({ taskId: b.id, status: "canceled" });
+      else await domain.deleteTask({ taskId: b.id });
+      expect(labelsOf(a.id)).toEqual(["rethink", "waiting"]);
+      domain.updateTask({ taskId: c.id, status: "done" });
+      expect(labelsOf(a.id)).toEqual(["rethink"]);
+      const last = comments(a.id).at(-1)!;
+      expect(last).not.toContain("все блокирующие задачи Done");
+      expect(last).toBe(`Дождалась ${c.key}, но ${b.key} ${end === "canceled" ? "отменена" : "удалена"} раньше — пересмотр остаётся: в очередь после разбора (снять \`rethink\` или отложить). Блокирующих задач больше нет, \`waiting\` снята.`);
+      expect(blocksByTask(store).get(a.id)).toMatchObject({ open: [], lastResolution: end });
+    }
+    // A new wait after the old one ended is its own: Done there is «все Done».
+    const t = make(plg.id, "T", "todo");
+    const x = make(plg.id, "X");
+    const y = make(plg.id, "Y");
+    await cli("block", t.key, "--by", x.key, "--reason", "r");
+    domain.updateTask({ taskId: x.id, status: "canceled" });
+    domain.updateTask({ taskId: t.id, labelIds: [] });
+    await new Promise((r) => setTimeout(r, 5));
+    await cli("block", t.key, "--by", y.key, "--reason", "r2");
+    domain.updateTask({ taskId: y.id, status: "done" });
+    expect(blocksByTask(store).get(t.id)).toMatchObject({ lastResolution: "done" });
+    expect(comments(t.id).at(-1)).toContain("все блокирующие задачи Done");
+  });
+
+  it("lastEpisode / episodeOutcome: a wait goes on while a row is open; canceled outweighs Done; closed alone is «closed»", () => {
+    const row = (id: number, createdAt: string, resolvedAt: string | null, resolution: BlockRow["resolution"]): BlockRow => ({ id, taskId: "t", blockerId: `b${id}`, blockerKey: `K-${id}`, reason: null, createdByThreadId: null, createdAt, resolvedAt, resolution });
+    const rows = [row(1, "01", "02", "done"), row(2, "03", "05", "canceled"), row(3, "04", "06", "done")];
+    expect(lastEpisode(rows).map((r) => r.id)).toEqual([2, 3]);
+    expect(episodeOutcome(lastEpisode(rows))).toEqual({ resolution: "canceled", at: "06" });
+    expect(episodeOutcome([row(1, "01", "02", "unblocked"), row(2, "01", "03", "done")])).toEqual({ resolution: "done", at: "03" });
+    expect(episodeOutcome([row(1, "01", null, null)])).toBeNull();
+    expect(episodeOutcome([row(1, "01", "02", "closed")])).toEqual({ resolution: "closed", at: "02" });
   });
 
   it("unblock takes one blocker or all off; the waiting task closed or deleted closes its rows silently", async () => {

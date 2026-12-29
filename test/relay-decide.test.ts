@@ -1102,6 +1102,29 @@ describe("relay: a task waits for other tasks — task_blocks (PLG-157, §20 п.
     expect(of(after, "putResume")[0]?.resume.reason).toBe("rethink");
   });
 
+  it("PLG-157 review 1: blockers Done but a wait until a time still ahead — `waiting` stays, out of the queue, the wait row kept; the feed says so", () => {
+    const resolvedAt = iso(MIN);
+    const wait = { until: new Date(NOW + 14 * 24 * 60 * MIN).toISOString(), reason: "замер" };
+    const t = task("PLG-5", { labels: ["waiting"], wait, blocks: blocks([], "done", resolvedAt) });
+    const s = snap({ tasks: [t, task("PLG-6")] });
+    expect(buildQueue(s).map((i) => i.task.key)).toEqual(["PLG-6"]);
+    const actions = decide(s);
+    expect(of(actions, "clearWait")).toEqual([]);
+    expect(of(actions, "setStatus").filter((a) => a.taskId === t.id)).toEqual([]);
+    expect(of(actions, "launchExecutor").map((a) => a.taskId)).not.toContain(t.id);
+    expect(of(actions, "journal").find((j) => j.onceKey === `unblocked:${t.id}:${resolvedAt}`)?.text).toMatch(/^PLG-5: дождалась блокирующих задач \(все Done\), но ещё ждёт срока .+ — `waiting` остаётся\.$/);
+  });
+
+  it("PLG-157 review 1: the time is over while a blocker is open — the wait row goes, `waiting` stays, no continuation yet", () => {
+    const closed = run({ role: "executor", taskId: "t-PLG-5", endedAt: iso(10 * MIN), outcome: "waiting", detail: WAITS_FOR_TIME, workspaceId: "w-5" });
+    const t = task("PLG-5", { labels: ["waiting"], wait: { until: iso(MIN), reason: null }, blocks: blocks(["PLG-9"]) });
+    const actions = decide(snap({ tasks: [t, task("PLG-9", { status: "in_progress" })], taskRuns: new Map([[t.id, [closed]]]) }));
+    expect(of(actions, "clearWait")).toEqual([{ kind: "clearWait", taskId: t.id }]);
+    expect(of(actions, "setStatus").filter((a) => a.taskId === t.id)).toEqual([]);
+    expect(of(actions, "putResume")).toEqual([]);
+    expect(of(actions, "comment").find((c) => c.taskId === t.id)?.body).toMatch(/^Срок .+ прошёл, но задача ещё ждёт PLG-9 — `waiting` остаётся до их Done\.$/);
+  });
+
   it("33a, 33b: started by hand while it waits — a note naming the blocker; On Hold is not touched", () => {
     const t = task("PLG-5", { status: "in_progress", blocks: blocks(["PLG-9"]), threads: [{ threadId: "m-1", liveStatus: "working", workspaceId: null, presetName: "Dev", attachedAt: iso(MIN) }] });
     const hold = task("PLG-6", { status: "on_hold", blocks: blocks(["PLG-9"]) });

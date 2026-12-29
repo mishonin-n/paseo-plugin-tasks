@@ -14,6 +14,8 @@ import type { PluginDatabase } from "../sqlite";
 import type { Task as ApiTask } from "../../shared/contract";
 import { STATUS_LABELS, TASK_PRIORITIES, type TaskPriority, type TaskStatus } from "../../shared/constants";
 import { labelName, readRelayConfig, type LabelKey } from "../relay/config";
+import { formatWaitTime } from "../../shared/wait-time";
+import { waitTimeZone } from "./wait-until";
 
 // done / canceled / removed — the blocker closed or is gone; unblocked — taken off by hand;
 // closed — the waiting task itself was closed or deleted.
@@ -121,27 +123,58 @@ export function blocksTable(db: PluginDatabase): BlocksTable {
 export interface TaskBlocks {
   // Open rows: what the task still waits for.
   open: { taskId: string; key: string; status: TaskStatus | null; reason: string | null }[];
-  // The last row closed (when nothing is open): how the wait ended.
+  // How the last whole wait ended (when nothing is open) — see `episodeOutcome`.
   lastResolution: BlockResolution | null;
   resolvedAt: string | null;
 }
 
-/** Per task with a row: open blockers and how the last wait ended. */
+/**
+ * The last wait of a task: its rows from the one opened after all earlier rows had closed. A wait
+ * opened by `block` while another row is open goes on as the same wait. Rows of the task in creation
+ * order (`historyOf`).
+ */
+export function lastEpisode(rows: readonly BlockRow[]): BlockRow[] {
+  let start = 0;
+  let closedBy: string | null = "";
+  rows.forEach((row, index) => {
+    // All rows before this one had closed when it was written: a new wait starts here.
+    if (index > 0 && closedBy !== null && row.createdAt >= closedBy) start = index;
+    closedBy = row.resolvedAt === null || closedBy === null ? null : row.resolvedAt > closedBy ? row.resolvedAt : closedBy;
+  });
+  return rows.slice(start);
+}
+
+/**
+ * How a whole wait ended (nothing open): a blocker canceled or deleted on the way outweighs the others
+ * Done (§15, п. 35 — the task is rethought, not «все Done»); else Done, or taken off by hand. The time is
+ * the last row's. Null while a row is open or for a wait closed only with its task.
+ */
+export function episodeOutcome(rows: readonly BlockRow[]): { resolution: BlockResolution; at: string } | null {
+  if (rows.length === 0 || rows.some((r) => r.resolvedAt === null)) return null;
+  const at = rows.reduce((max, r) => (r.resolvedAt! > max ? r.resolvedAt! : max), rows[0]!.resolvedAt!);
+  const gone = rows.filter((r) => r.resolution === "canceled" || r.resolution === "removed").at(-1);
+  if (gone) return { resolution: gone.resolution!, at };
+  if (rows.some((r) => r.resolution === "done")) return { resolution: "done", at };
+  if (rows.some((r) => r.resolution === "unblocked")) return { resolution: "unblocked", at };
+  return { resolution: "closed", at };
+}
+
+/** Per task with a row: open blockers and how the last whole wait ended. */
 export function blocksByTask(store: TasksApiStore): Map<string, TaskBlocks> {
   ensureBlocksTable(store.db);
-  const rows = store.db.prepare("SELECT * FROM task_blocks ORDER BY id").all() as RawRow[];
+  const rows = (store.db.prepare("SELECT * FROM task_blocks ORDER BY id").all() as RawRow[]).map(toRow);
+  const byTask = new Map<string, BlockRow[]>();
+  for (const row of rows) byTask.set(row.taskId, [...(byTask.get(row.taskId) ?? []), row]);
   const out = new Map<string, TaskBlocks>();
-  for (const raw of rows) {
-    const row = toRow(raw);
-    const entry = out.get(row.taskId) ?? { open: [], lastResolution: null, resolvedAt: null };
-    if (row.resolvedAt === null) {
-      const blocker = store.tasks.getTask(row.blockerId);
-      entry.open.push({ taskId: row.blockerId, key: blocker?.key ?? row.blockerKey, status: blocker?.status ?? null, reason: row.reason });
-    } else if (entry.resolvedAt === null || row.resolvedAt >= entry.resolvedAt) {
-      entry.lastResolution = row.resolution;
-      entry.resolvedAt = row.resolvedAt;
-    }
-    out.set(row.taskId, entry);
+  for (const [taskId, history] of byTask) {
+    const open = history
+      .filter((r) => r.resolvedAt === null)
+      .map((r) => {
+        const blocker = store.tasks.getTask(r.blockerId);
+        return { taskId: r.blockerId, key: blocker?.key ?? r.blockerKey, status: blocker?.status ?? null, reason: r.reason };
+      });
+    const outcome = open.length === 0 ? episodeOutcome(lastEpisode(history)) : null;
+    out.set(taskId, { open, lastResolution: outcome?.resolution ?? null, resolvedAt: outcome?.at ?? null });
   }
   return out;
 }
@@ -163,6 +196,24 @@ function labelId(store: TasksApiStore, projectId: string, key: LabelKey): string
   const name = loaded.status === "ok" ? labelName(loaded.config, key) : key;
   const found = store.tasks.listLabels(projectId).find((l) => l.name.toLowerCase() === name.toLowerCase());
   return found ? found.id : store.tasks.createLabel({ projectId, name, color: key === "rethink" ? "orange" : "gray" }).id;
+}
+
+/**
+ * The wait until a time (PLG-35, `relay_waits`) still ahead for the task: its time, else null. `waiting`
+ * is one label for both waits — the end of one keeps it while the other is on (§15, §15a).
+ */
+export function pendingTimeWait(store: TasksApiStore, taskId: string, now = Date.now()): string | null {
+  const exists = store.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'relay_waits'").get();
+  if (!exists) return null;
+  const row = store.db.prepare("SELECT until FROM relay_waits WHERE task_id = ?").get(taskId) as { until: string } | undefined;
+  return row && Date.parse(row.until) > now ? row.until : null;
+}
+
+function timeNote(store: TasksApiStore, task: Pick<ApiTask, "projectId">, until: string | null): string {
+  if (!until) return "";
+  const prefix = store.tasks.getProject(task.projectId)?.prefix;
+  const zone = prefix === undefined ? waitTimeZone(store.dataDir) : waitTimeZone(store.dataDir, prefix);
+  return ` \`waiting\` остаётся: ещё ждёт срока ${formatWaitTime(until, zone)} (\`--wait-until\`).`;
 }
 
 function comment(store: TasksApiStore, taskId: string, body: string, authorName = DEPS_AUTHOR): void {
@@ -244,22 +295,42 @@ export function settleBlocks(store: TasksApiStore, domain: TasksDomain, now = Da
     const left = table.openFor(taskId);
     const labels = new Set(store.tasks.listTaskLabels(taskId).map((l) => l.labelId));
     const waiting = labelId(store, task.projectId, "waiting");
+    // A wait until a time still ahead keeps the shared label (PLG-35): the relay takes it off at the time.
+    const until = left.length === 0 ? pendingTimeWait(store, taskId, now) : null;
     const gone = closed.filter((c) => c.resolution !== "done");
     if (gone.length > 0) {
       labels.add(labelId(store, task.projectId, "rethink"));
-      if (left.length === 0) labels.delete(waiting);
+      if (left.length === 0 && !until) labels.delete(waiting);
       domain.updateTask({ taskId, labelIds: [...labels], authorName: DEPS_AUTHOR });
       const what = gone.map((c) => `${c.row.blockerKey} ${c.resolution === "canceled" ? "отменена" : "удалена"}`).join(", ");
+      const doneNow = closed.filter((c) => c.resolution === "done").map((c) => c.row.blockerKey);
+      const also = doneNow.length > 0 ? ` ${doneNow.join(", ")} — Done.` : "";
       const still = left.length > 0 ? ` Ещё ждёт ${left.map((r) => r.blockerKey).join(", ")}.` : "";
-      const text = `${what} — пересмотри, нужна ли задача и что делать без неё. Метка \`rethink\`: в очередь — после разбора (снять \`rethink\` или отложить).${still}`;
+      const text = `${what} — пересмотри, нужна ли задача и что делать без неё. Метка \`rethink\`: в очередь — после разбора (снять \`rethink\` или отложить).${also}${still}${timeNote(store, task, until)}`;
       comment(store, taskId, text);
       changes.push({ taskId, kind: "rethink", text });
       continue;
     }
     if (left.length > 0) continue; // п. 34: one of two is Done — waits on, no comment
-    labels.delete(waiting);
+    if (!until) labels.delete(waiting);
     domain.updateTask({ taskId, labelIds: [...labels], authorName: DEPS_AUTHOR });
-    const text = `Дождалась ${closed.map((c) => c.row.blockerKey).join(", ")}: все блокирующие задачи Done, \`waiting\` снята — задача снова к работе${task.status === "todo" ? " (первой в очереди эстафеты, продолжение в том же рабочем месте и ветке)" : ""}.`;
+    const keys = closed.map((c) => c.row.blockerKey).join(", ");
+    // A blocker canceled or deleted earlier in this wait: not «все Done» — the task is still rethought (п. 35).
+    const episode = lastEpisode(table.historyOf(taskId));
+    const outcome = episodeOutcome(episode);
+    const earlier = episode.filter((r) => r.resolution === "canceled" || r.resolution === "removed");
+    let text: string;
+    if (outcome && (outcome.resolution === "canceled" || outcome.resolution === "removed")) {
+      const what = earlier.map((r) => `${r.blockerKey} ${r.resolution === "canceled" ? "отменена" : "удалена"}`).join(", ");
+      const rethinkOn = labels.has(labelId(store, task.projectId, "rethink"));
+      text = `Дождалась ${keys}, но ${what} раньше — пересмотр остаётся: ${rethinkOn ? "в очередь после разбора (снять `rethink` или отложить)" : "`rethink` уже снят, продолжение — пересмотром"}.${until ? timeNote(store, task, until) : " Блокирующих задач больше нет, `waiting` снята."}`;
+      comment(store, taskId, text);
+      changes.push({ taskId, kind: "rethink", text });
+      continue;
+    }
+    text = until
+      ? `Дождалась ${keys}: все блокирующие задачи Done.${timeNote(store, task, until)}`
+      : `Дождалась ${keys}: все блокирующие задачи Done, \`waiting\` снята — задача снова к работе${task.status === "todo" ? " (первой в очереди эстафеты, продолжение в том же рабочем месте и ветке)" : ""}.`;
     comment(store, taskId, text);
     changes.push({ taskId, kind: "waited", text });
   }
@@ -388,16 +459,18 @@ export function runBlocksCli(cmd0: string, target: string | undefined, ctx: Bloc
     const rows = wanted.length > 0 ? open.filter((r) => wanted.includes(r.blockerId)) : open;
     if (rows.length === 0) ctx.fail(`${task.key} does not wait for ${wanted.length > 0 ? "these tasks" : "other tasks"}`, "not_blocked");
     const left = open.filter((r) => !rows.includes(r));
+    // A wait until a time still ahead keeps `waiting` (PLG-35).
+    const until = left.length === 0 ? pendingTimeWait(ctx.store, task.id, now) : null;
     const updated = ctx.store.transaction(() => {
       for (const row of rows) table.resolve(row.id, "unblocked", at);
-      if (left.length > 0) return null;
+      if (left.length > 0 || until) return null;
       const labels = new Set(ctx.store.tasks.listTaskLabels(task.id).map((l) => l.labelId));
       labels.delete(labelId(ctx.store, task.projectId, "waiting"));
       const result = ctx.domain.updateTask({ taskId: task.id, labelIds: [...labels], authorName });
       if (!result.ok) throw new Error(result.error.message);
       return result.task;
     });
-    const text = `Ожидание ${rows.map((r) => r.blockerKey).join(", ")} снято вручную${left.length > 0 ? `; ещё ждёт ${left.map((r) => r.blockerKey).join(", ")}` : " — `waiting` снята, задача снова к работе"}.`;
+    const text = `Ожидание ${rows.map((r) => r.blockerKey).join(", ")} снято вручную${left.length > 0 ? `; ещё ждёт ${left.map((r) => r.blockerKey).join(", ")}` : until ? "" : " — `waiting` снята, задача снова к работе"}.${timeNote(ctx.store, task, until)}`;
     comment(ctx.store, task.id, text, authorName);
     return out({ key: task.key, task: updated, waitsFor: left.map((r) => r.blockerKey) }, `${task.key}: ${text}`);
   }

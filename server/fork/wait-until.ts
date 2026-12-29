@@ -174,10 +174,14 @@ export function runWaitCli(target: string | undefined, ctx: WaitCliContext): Cli
   if (off) {
     const had = state.getWait(task.id);
     state.takeWait(task.id);
-    labels.delete(labelId);
+    // Still waits for other tasks (PLG-157, task_blocks): the shared label stays until they are Done.
+    const blocked = ctx.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_blocks'").get()
+      && ctx.store.db.prepare("SELECT 1 FROM task_blocks WHERE task_id = ? AND resolved_at IS NULL").get(task.id);
+    if (!blocked) labels.delete(labelId);
     const updated = ctx.domain.updateTask({ taskId: task.id, labelIds: [...labels], authorName });
     if (!updated.ok) ctx.fail(updated.error.message, "update_failed");
-    const text = had ? `Ожидание до ${formatWaitTime(had.until, tz)} снято раньше срока.` : "Ожидания по сроку не было; метка `waiting` снята.";
+    const text = (had ? `Ожидание до ${formatWaitTime(had.until, tz)} снято раньше срока.` : blocked ? "Ожидания по сроку не было." : "Ожидания по сроку не было; метка `waiting` снята.")
+      + (blocked ? " Задача ещё ждёт других задач — `waiting` остаётся (`paseo-tasks blocks` / `unblock`)." : "");
     ctx.store.tasks.createComment({ taskId: task.id, kind: "system", authorName, presetName: null, threadId: null, body: text });
     return { exitCode: 0, stdout: ctx.wantJson ? JSON.stringify({ task: (updated as { task: ApiTask }).task, wait: null }) : `${task.key}: ${text}` };
   }
