@@ -239,6 +239,93 @@ describe("PLG-161: «влить и закрыть»", () => {
     expect(body).toContain("expected 1 to be 2");
   });
 
+  // PLG-178: the base moved while the tests ran — the tested pair is gone, so nothing goes into the base.
+  // The fake tests commit onto main: in the folder where main is checked out, or straight into the ref.
+  const movingBase = (root: string, checkedOut: boolean): RunTests => async (command, cwd, ms) => {
+    const result = await fakeTests(command, cwd, ms);
+    if (checkedOut) {
+      await writeFile(join(root, "c.txt"), "c\n");
+      git(root, "add", "c.txt");
+      git(root, "commit", "-qm", "base moved during the tests");
+    } else {
+      const commit = git(root, "commit-tree", git(root, "rev-parse", "main^{tree}"), "-p", "main", "-m", "base moved during the tests");
+      git(root, "update-ref", "refs/heads/main", commit);
+    }
+    return result;
+  };
+  const isAncestor = (root: string, a: string, b: string) => {
+    try {
+      git(root, "merge-base", "--is-ancestor", a, b);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const BASE_MOVED = "База изменилась, пока шли тесты, — нажмите «влить и закрыть» ещё раз";
+
+  it("PLG-178: the base checked out in the main folder moved during the tests — refused, the base and the branch untouched, a comment, the status kept", async () => {
+    const root = await repo();
+    const { task, path } = await codeTask(root);
+    const head = git(path, "rev-parse", "HEAD");
+    const result = await mergeAndClose({ ...deps(), runTests: movingBase(root, true) }, task.id, "владелец, кнопка");
+    expect(result).toMatchObject({ kind: "refused", key: task.key });
+    expect(testCalls).toHaveLength(1);
+    // main is where the other commit put it: the task's branch is not in it.
+    expect(git(root, "log", "-1", "--format=%s", "main")).toBe("base moved during the tests");
+    expect(isAncestor(root, head, "main")).toBe(false);
+    expect(git(root, "status", "--porcelain")).toBe("");
+    expect(git(path, "rev-parse", "HEAD")).toBe(head);
+    expect(store.tasks.getTask(task.id)!.status).toBe("in_review");
+    expect(labels(task.id)).toEqual(["code"]);
+    expect(state.listResumes().find((r) => r.taskId === task.id)).toBeUndefined();
+    expect(fake.archivedWorkspaces).toEqual([]);
+    const [body] = comments(task.id);
+    expect(body).toContain(BASE_MOVED);
+    expect(body).toContain("ничего не менялось");
+  });
+
+  it("PLG-178: the base checked out nowhere moved during the tests after it was merged into the branch — refused, the ref untouched, the branch back where it was", async () => {
+    const root = await repo();
+    git(root, "switch", "-q", "-c", "other");
+    const { task, path } = await codeTask(root);
+    // The base moved before the button too: it goes into the branch first, and that is taken back.
+    const b = git(root, "commit-tree", git(root, "rev-parse", "main^{tree}"), "-p", "main", "-m", "base moved before");
+    git(root, "update-ref", "refs/heads/main", b);
+    const head = git(path, "rev-parse", "HEAD");
+    const result = await mergeAndClose({ ...deps(), runTests: movingBase(root, false) }, task.id, "CLI");
+    expect(result.kind).toBe("refused");
+    expect(git(root, "log", "-1", "--format=%s", "main")).toBe("base moved during the tests");
+    expect(git(root, "rev-parse", "main^")).toBe(b);
+    expect(isAncestor(root, head, "main")).toBe(false);
+    expect(git(path, "rev-parse", "HEAD")).toBe(head);
+    expect(git(path, "status", "--porcelain")).toBe("");
+    expect(git(root, "rev-parse", "--abbrev-ref", "HEAD")).toBe("other");
+    expect(store.tasks.getTask(task.id)!.status).toBe("in_review");
+    expect(comments(task.id)[0]).toContain(BASE_MOVED);
+  });
+
+  it("PLG-178: a base moved after the check is not overwritten — update-ref with the old value refuses", async () => {
+    const root = await repo();
+    git(root, "switch", "-q", "-c", "other");
+    const { task, path } = await codeTask(root);
+    const head = git(path, "rev-parse", "HEAD");
+    let moved = "";
+    // The base moves between the check and update-ref: git itself refuses the move.
+    const racing = async (dirArg: string, args: string[]): Promise<string> => {
+      if (args[0] === "update-ref" && args.includes("refs/heads/main") && !moved) {
+        moved = git(root, "commit-tree", git(root, "rev-parse", "main^{tree}"), "-p", "main", "-m", "raced");
+        git(root, "update-ref", "refs/heads/main", moved);
+      }
+      return execFileSync("git", ["-C", dirArg, ...args], { encoding: "utf8" });
+    };
+    const result = await mergeAndClose({ ...deps(), git: racing }, task.id, "CLI");
+    expect(result.kind).toBe("refused");
+    expect(git(root, "rev-parse", "main")).toBe(moved);
+    expect(isAncestor(root, head, "main")).toBe(false);
+    expect(store.tasks.getTask(task.id)!.status).toBe("in_review");
+    expect(comments(task.id)[0]).toContain(BASE_MOVED);
+  });
+
   it("the branch is in the base already: only Done and the archive, no tests", async () => {
     const root = await repo();
     const { task, branch, workspaceId } = await codeTask(root, { status: "done" });

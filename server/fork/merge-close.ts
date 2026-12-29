@@ -7,8 +7,9 @@
 // The order keeps the base safe: when the base moved since the branch left it, the base is merged into the
 // branch first (in the task's worktree); a conflict there is aborted and nothing changes. The tests run on
 // that merged state in the task's worktree. Only green tests let the branch into the base: a merge commit
-// in the base's own worktree when the base is checked out somewhere (it must be clean), else a merge commit
-// written with `git merge-tree` + `commit-tree` and moved with `update-ref <new> <old>`. Red tests take the
+// of the base the tests ran on and the branch, written with `git merge-tree` + `commit-tree`: a fast-forward
+// in the base's own worktree when the base is checked out somewhere (it must be clean), else `update-ref
+// <new> <old>`. A base that moved during the tests is refused, nothing merged (PLG-178). Red tests take the
 // branch back to where it was (`reset --keep`). A conflict or red tests: a comment with the reason, the task
 // back to its executor (Todo, `rework`, a relay continuation in the same workspace). Nothing is pushed.
 import { spawn } from "node:child_process";
@@ -315,7 +316,7 @@ export async function prepareMerge(deps: MergeDeps, taskId: string): Promise<Pre
 
 export type MergeResult =
   // Nothing changed: the button can not be used now.
-  | { kind: "refused"; key: string | null; reason: string }
+  | { kind: "refused"; key: string | null; reason: string; commentId?: string | null }
   // Done: merged (or was), tests green, workspaces archived (some may stay, `workspaces` says why).
   | { kind: "merged"; key: string; base: string; branch: string; commit: string; already: boolean; workspaces: WorkspaceOutcome[]; agents: number; commentId: string | null }
   // Back to the executor: a conflict with the base or red tests.
@@ -405,25 +406,36 @@ export async function mergeAndClose(deps: MergeDeps, taskId: string, by: string,
       const after = tookBase ? ` после слияния с ${plan.base} (слияние отменено, ветка как была)` : "";
       return backToExecutor(deps, plan, config, by, why + after, `Команда: \`${plan.tests}\` в \`${dir}\`, ${Math.round(run.ms / 1000)} с.\n\nКонец вывода:\n\`\`\`\n${tail(run.output)}\n\`\`\``);
     }
-    // 3. The branch into the base.
+    // 3. The branch into the base — the base the tests ran on (`baseBefore`), not the one there is now (PLG-178):
+    // a base that moved during the tests would take a combination nobody tested, without any conflict.
     step("слияние в базу");
     const message = `Merge branch '${plan.branch}' into ${plan.base} (${plan.key})`;
     const head = (await git(dir, ["rev-parse", "HEAD"])).trim();
+    const baseMoved = async (): Promise<MergeResult> => {
+      if (tookBase) await git(dir, ["reset", "--keep", before]).catch(() => "");
+      const now = (await git(plan.root, ["rev-parse", `refs/heads/${plan.base}`]).catch(() => "?")).trim();
+      const commentId = comment(store, plan.taskId, `Влить и закрыть (${by}): не влито, ничего не менялось. База изменилась, пока шли тесты, — нажмите «влить и закрыть» ещё раз.\n\n${plan.base}: тесты прошли на ${baseBefore.slice(0, 9)}, сейчас ${now.slice(0, 9)}; ветка ${plan.branch}${tookBase ? " как была (слияние с базой отменено)" : " не тронута"}, задача в своём статусе.`);
+      deps.log?.(`${plan.key}: не влито — база ${plan.base} изменилась, пока шли тесты`);
+      return { kind: "refused", key: plan.key, reason: `база ${plan.base} изменилась, пока шли тесты, — нажмите «влить и закрыть» ещё раз`, commentId };
+    };
+    const where = plan.baseWorktree ?? plan.root;
+    const baseNow = (await git(where, ["rev-parse", plan.baseWorktree ? "HEAD" : `refs/heads/${plan.base}`])).trim();
+    if (baseNow !== baseBefore) return baseMoved();
     try {
+      // The merge commit of the tested pair: the base as it was before the tests and the branch's head.
+      const tree = (await git(plan.root, ["merge-tree", "--write-tree", baseBefore, head])).split("\n")[0]!.trim();
+      commit = (await git(plan.root, [...id, "commit-tree", tree, "-p", baseBefore, "-p", head, "-m", message])).trim();
       if (plan.baseWorktree) {
-        await git(plan.baseWorktree, [...id, "merge", "--no-ff", "--no-edit", "-m", message, head]);
-        commit = (await git(plan.baseWorktree, ["rev-parse", "HEAD"])).trim();
+        // Checked out: the folder moves with the ref; only from where it is, never over a newer base.
+        await git(plan.baseWorktree, ["merge", "--ff-only", "--no-edit", commit]);
       } else {
-        const baseNow = (await git(plan.root, ["rev-parse", `refs/heads/${plan.base}`])).trim();
-        const tree = (await git(plan.root, ["merge-tree", "--write-tree", baseNow, head])).split("\n")[0]!.trim();
-        commit = (await git(plan.root, [...id, "commit-tree", tree, "-p", baseNow, "-p", head, "-m", message])).trim();
-        // Moves only if nobody moved the base meanwhile.
-        await git(plan.root, ["update-ref", "-m", `влить и закрыть ${plan.key}`, `refs/heads/${plan.base}`, commit, baseNow]);
+        // Moves only if nobody moved the base since the tests.
+        await git(plan.root, ["update-ref", "-m", `влить и закрыть ${plan.key}`, `refs/heads/${plan.base}`, commit, baseBefore]);
       }
     } catch (error) {
-      if (plan.baseWorktree) await git(plan.baseWorktree, ["merge", "--abort"]).catch(() => "");
-      // The base moved during the tests and no longer takes the branch cleanly: nothing is in the base.
-      return { kind: "refused", key: plan.key, reason: `слияние в ${plan.base} не прошло (база изменилась во время тестов?): ${(error as Error).message.split("\n").slice(0, 2).join(" ")} — нажмите ещё раз` };
+      if ((await git(where, ["rev-parse", plan.baseWorktree ? "HEAD" : `refs/heads/${plan.base}`]).catch(() => "")).trim() !== baseBefore) return baseMoved();
+      if (tookBase) await git(dir, ["reset", "--keep", before]).catch(() => "");
+      return { kind: "refused", key: plan.key, reason: `слияние в ${plan.base} не прошло: ${(error as Error).message.split("\n").slice(0, 2).join(" ")} — нажмите ещё раз` };
     }
   }
   // 4. Done and the archive of its workspaces and agents, now.
