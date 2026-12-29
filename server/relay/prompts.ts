@@ -126,6 +126,8 @@ const RESUME_REASONS: Record<string, string> = {
   rethink: "блокирующую задачу отменили — пересмотри задачу",
   // PLG-110: the task stood In Progress with its sessions closed or in error (a provider's limit).
   orphan: "прошлый исполнитель упал (сессия закрыта или в ошибке — например, по лимиту провайдера) и не вернулся; задача стояла в In Progress без исполнителя",
+  // PLG-140: the executor's session was closed with the daemon (the Paseo app started again).
+  restart: "демон Paseo перезапустили, и сессия прошлого исполнителя закрылась на середине работы; посмотри в ветке и рабочем месте, что уже сделано, и продолжи",
 };
 
 export function executorInstructions(input: ExecutorPromptInput): string {

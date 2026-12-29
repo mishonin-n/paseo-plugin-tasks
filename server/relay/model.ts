@@ -92,6 +92,8 @@ export interface ChainSnapshot {
   dryRun: boolean;
   // ZeroSub's free accounts per provider (PLG-80, zerosub-usage.ts zerosubRoom); null: not known.
   accountRoom?: ReadonlyMap<string, readonly ZerosubRoomAccount[]> | null;
+  // When the relay started in this daemon (PLG-140, restart.ts): a run opened before it whose agent is gone was closed with the daemon.
+  relayStartedAt?: string | null;
 }
 
 export type LaunchKind = "executor" | "reviewer" | "handoff" | "product";

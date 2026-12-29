@@ -116,6 +116,8 @@ function lastAssistantText(timeline: readonly unknown[]): string | null {
 export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pick<PluginServerContext, "handle">>, deps: RelayDeps): RelayHandle {
   const state = createRelayState(deps.store.db);
   const now = deps.now ?? Date.now;
+  // The relay starts with the daemon: a run opened before this whose agent is gone was closed with it (PLG-140).
+  const startedAt = new Date(now()).toISOString();
   const log = deps.log ?? ((message: string) => console.info(`Tasks relay: ${message}`));
   const debounceMs = deps.debounceMs ?? 3_000;
   let stopped = false;
@@ -193,7 +195,7 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
           log(`[${chain.id}] у проекта ${project.prefix} включён автозапуск по Todo — в проектах цепочки его нужно выключить (его запуски считаются работающими).`);
         }
       }
-      const snapshot = await buildSnapshot({ store: deps.store, state, config, chain, live, now: at, gitHead: (run) => headOfRun(paseo!, run) });
+      const snapshot = await buildSnapshot({ store: deps.store, state, config, chain, live, now: at, gitHead: (run) => headOfRun(paseo!, run), relayStartedAt: startedAt });
       const actions = decide(snapshot);
       // A wait until a time due before the next interval pass (PLG-35): look again right then.
       const nextWait = Math.min(...snapshot.tasks.map((t) => (t.wait ? Date.parse(t.wait.until) : Infinity)).filter((t) => t > at));

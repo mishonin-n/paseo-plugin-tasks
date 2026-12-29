@@ -183,6 +183,8 @@ export interface SnapshotInput {
   gitHead: (run: RelayRun) => Promise<string | null>;
   // ZeroSub's free accounts per provider (PLG-80); reads ZeroSub's files unless given.
   accountRoom?: (now: number) => Promise<Map<string, ZerosubRoomAccount[]> | null>;
+  // When the relay started in this daemon (PLG-140, restart.ts).
+  relayStartedAt?: string | null;
 }
 
 export async function buildSnapshot(input: SnapshotInput): Promise<ChainSnapshot> {
@@ -273,5 +275,6 @@ export async function buildSnapshot(input: SnapshotInput): Promise<ChainSnapshot
     reviewHeads,
     dryRun: chain.mode === "dry-run",
     accountRoom: await (input.accountRoom ?? readZerosubRoom)(now).catch(() => null),
+    relayStartedAt: input.relayStartedAt ?? null,
   };
 }
