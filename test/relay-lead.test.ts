@@ -4,7 +4,7 @@
 import { describe, expect, it } from "vitest";
 import { parseRelayConfig, type ChainConfig, type RelayConfig } from "../server/relay/config";
 import { decide } from "../server/relay/decide";
-import { leadRunOf, leadRunReason } from "../server/relay/ladder";
+import { leadRunOf, leadRunReason, type LeadPhase } from "../server/relay/ladder";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "../server/relay/model";
 import { leadInstructions } from "../server/relay/prompts";
 import type { RelayRun } from "../server/relay/state";
@@ -150,7 +150,7 @@ const statusTo = (status: string, createdAt: string) => comment({ kind: "system"
 
 const withProduct = () => config({ product: { preset: "Product", fallbackPreset: "Product B" } });
 const epic = (patch: Partial<TaskView> = {}) => task("PLG-51", { labels: ["epic"], title: "Stats dashboard", ...patch });
-const leadRun = (phase: "plan" | "slice", patch: Partial<RelayRun> = {}) =>
+const leadRun = (phase: LeadPhase, patch: Partial<RelayRun> = {}) =>
   run({ role: "product", taskId: "t-PLG-51", reason: leadRunReason("PLG", "t-PLG-51", phase), presetName: "Product", startedAt: iso(10 * MIN), ...patch });
 const ended = (r: RelayRun, outcome: "reported" | "failed" = "reported"): RelayRun => ({ ...r, endedAt: iso(2 * MIN), outcome });
 const launches = (actions: Action[]) => of(actions, "launchLead");
@@ -512,12 +512,18 @@ describe("epic lead: an epic In Progress with nothing moving (PLG-154)", () => {
     }
   });
 
-  it("sliced, all sub-tasks closed → one decision (the summary is not the relay's yet); the lead's own end is not told twice", () => {
+  it("sliced, all sub-tasks closed → the final step (PLG-158); after it the epic still In Progress → one decision; the lead's own end is not told twice", () => {
     const handover = relay("Эстафета: план одобрен (владелец) 2026-12-25. Ведущему: строка в журнал решений, режь подзадачи по плано.", iso(10 * HOUR));
     const sliced: RelayRun = { ...ended(leadRun("slice", { startedAt: iso(10 * HOUR - MIN) })), endedAt: iso(10 * HOUR - 5 * MIN) };
     const e = stood([...byHand("Владелец 28.12: «да».", 11 * HOUR), handover]);
     const subs = [task("PLG-60", { status: "done", parentId: "t-PLG-51", createdAt: iso(10 * HOUR - 3 * MIN), updatedAt: iso(2 * HOUR) })];
-    const actions = decide(snap({ cfg: withProduct(), tasks: [e, ...subs], taskRuns: new Map([["t-PLG-51", [planRun(), sliced]]]) }));
+    // The relay leads the epic and every sub-task is closed: its lead gets the final step first.
+    const before = decide(snap({ cfg: withProduct(), tasks: [e, ...subs], taskRuns: new Map([["t-PLG-51", [planRun(), sliced]]]) }));
+    expect(launches(before)).toEqual([expect.objectContaining({ phase: "final", attempt: 1 })]);
+    expect(of(before, "notify")).toHaveLength(0);
+    // The final turn ended 80 minutes ago and the epic is still In Progress: the director is told.
+    const final: RelayRun = { ...ended(leadRun("final", { startedAt: iso(90 * MIN) })), endedAt: iso(80 * MIN) };
+    const actions = decide(snap({ cfg: withProduct(), tasks: [e, ...subs], taskRuns: new Map([["t-PLG-51", [planRun(), sliced, final]]]) }));
     expect(launches(actions)).toHaveLength(0);
     expect(of(actions, "notify")).toEqual([expect.objectContaining({ message: expect.stringContaining("план одобрен (владелец) и нарезан, все подзадачи закрыты") })]);
     // The slicing lead made nothing: the same notice, «передан ведущему, а подзадач нет».

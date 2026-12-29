@@ -45,14 +45,20 @@ export function urgentRunOf(run: { reason: string | null }): { stage: UrgentStag
 // The lead of an epic (PLG-85, design §16): the product of the epic's project, launched by the
 // relay on the epic itself. "lead:PREFIX:taskId:phase" — "plan" writes the plan for approval,
 // "slice" cuts the approved plan into sub-tasks. Role "product": the same preset and skill.
-export type LeadPhase = "plan" | "slice";
+// After slicing (PLG-158, §16.3–§16.5): "run" — questions «Ведущему:» from sub-tasks, verdicts of their
+// checks, the answer to the lead's own question; "final" — all sub-tasks closed; "wrap" — the lead
+// made lead.maxTurns turns: it writes the journal and ends, the next event starts a new lead.
+export type LeadPhase = "plan" | "slice" | "run" | "final" | "wrap";
+
+// The step in words, for the feed and the prompts.
+export const LEAD_STEP: Record<LeadPhase, string> = { plan: "план", slice: "нарезка", run: "ход эпика", final: "финал", wrap: "замена ведущего" };
 
 export function leadRunReason(prefix: string, taskId: string, phase: LeadPhase): string {
   return `lead:${prefix.toUpperCase()}:${taskId}:${phase}`;
 }
 
 export function leadRunOf(run: { reason: string | null }): { prefix: string; taskId: string; phase: LeadPhase } | null {
-  const match = /^lead:([^:]+):([^:]+):(plan|slice)$/.exec(run.reason ?? "");
+  const match = /^lead:([^:]+):([^:]+):(plan|slice|run|final|wrap)$/.exec(run.reason ?? "");
   return match ? { prefix: match[1]!.toUpperCase(), taskId: match[2]!, phase: match[3] as LeadPhase } : null;
 }
 

@@ -6,7 +6,8 @@ import type { TasksApiStore, TasksDomain } from "../domain";
 import { join } from "node:path";
 import { copyHeads, createReviewCopy, findReviewTargets, removeReviewCopy, type ReviewCopy } from "../fork/review-copy";
 import { agentLabel, roleWho } from "./continuation";
-import { leadRunReason, openQuestion, productRunReason, questionText, URGENT_LINE, urgentRunReason } from "./ladder";
+import { LEAD_STEP, leadRunReason, openQuestion, productRunReason, questionText, URGENT_LINE, urgentRunReason } from "./ladder";
+import { leadCarries } from "./epic-run";
 import { refCommit, resolveTaskBase, reviewBase, taskBaseBranch, worktreeStart } from "../fork/task-base";
 import { reviewSource, taskProjectRoot } from "./review-source";
 import { putNotice } from "./outbox";
@@ -117,7 +118,7 @@ function describe(action: Action, snapshot: ChainSnapshot): string {
     case "launchProduct":
       return `запустить продакта ${action.prefix} «${action.presetName}» на вопросы: ${action.taskIds.map(key).join(", ")}`;
     case "launchLead":
-      return `запустить ведущего эпика ${key(action.taskId)} (продакт ${action.prefix} «${action.presetName}», ${action.phase === "plan" ? "план" : "нарезка"})`;
+      return `запустить ведущего эпика ${key(action.taskId)} (продакт ${action.prefix} «${action.presetName}», ${LEAD_STEP[action.phase]})`;
     case "launchUrgent":
       return `срочно: запустить ${action.stage === "director" ? "директора" : `продакта ${action.prefix}`} «${action.presetName}» на ${key(action.taskId)} (${action.why})`;
     case "adoptContinuation":
@@ -609,10 +610,41 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       // delegate moves a Todo epic to In Progress — the plan phase (§16.1); it stays there.
       const task = snapshot.tasks.find((t) => t.id === action.taskId);
       if (!task) return false;
+      const promptInput = {
+        chain: chain.id,
+        skill: config.skills.lead,
+        prefix: action.prefix,
+        key: task.key,
+        title: task.title,
+        phase: action.phase,
+        items: action.items ?? [],
+        successor: action.successor ?? false,
+        turns: action.turns,
+        maxTurns: action.maxTurns,
+      };
+      // What the turn carries, for the feed (PLG-158): «Вопрос из PLG-7», «вердикт PLG-8 (принято)».
+      const carries = leadCarries(action.items ?? []);
+      if (action.agentId) {
+        // The lead's session of the last turn goes on (§16.5): a new run on it and the prompt.
+        const before = state.listRunsOfAgent(action.agentId).at(-1);
+        const run = state.insertRun({ chainId: chain.id, role: "product", taskId: task.id, agentId: action.agentId, workspaceId: before?.workspaceId ?? null, presetName: before?.presetName ?? (action.presetName || null), provider: before?.provider ?? null, attempt: action.attempt, reason: leadRunReason(action.prefix, task.id, action.phase) });
+        try {
+          await paseo.agents.ref(action.agentId).send(leadInstructions({ ...promptInput, continued: true }));
+        } catch (error) {
+          state.closeRun(run.id, "failed", { detail: `сообщение ведущему не ушло: ${(error as Error).message}` });
+          throw error;
+        }
+        journal(
+          `Эпик ${task.key}: ведущему (та же сессия ${action.agentId}, ход ${(action.turns ?? 0) + 1}) — ${LEAD_STEP[action.phase]}${carries}.`,
+          undefined,
+          { type: "launch", taskId: task.id },
+        );
+        return;
+      }
       const preset = presetByName(action.presetName);
       if (!preset) throw new Error(`заготовка «${action.presetName}» не найдена`);
       const run = state.insertRun({ chainId: chain.id, role: "product", taskId: task.id, presetName: preset.name, provider: preset.providerId, attempt: action.attempt, reason: leadRunReason(action.prefix, task.id, action.phase) });
-      const extra = leadInstructions({ chain: chain.id, skill: config.skills.lead, prefix: action.prefix, key: task.key, title: task.title, phase: action.phase });
+      const extra = leadInstructions(promptInput);
       let started: { threadId: string; workspaceId: string | null };
       try {
         started = await domain.delegate({ taskId: task.id, presetId: preset.id, extraInstructions: extra }, paseo);
@@ -623,7 +655,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       const used = startedPreset(store, task.id, started.threadId) ?? preset;
       state.setRunAgent(run.id, { agentId: started.threadId, workspaceId: started.workspaceId, provider: used.providerId, presetName: used.name });
       journal(
-        `Эпик ${task.key}: запущен ведущий — продакт ${action.prefix} «${used.name}» (${used.providerId}), шаг: ${action.phase === "plan" ? "план на утверждение" : "нарезка подзадач"}${whyText(action.why, used, preset)}.`,
+        `Эпик ${task.key}: запущен ведущий — продакт ${action.prefix} «${used.name}» (${used.providerId}), шаг: ${action.phase === "plan" ? "план на утверждение" : action.phase === "slice" ? "нарезка подзадач" : LEAD_STEP[action.phase]}${action.successor ? " (новый ведущий)" : ""}${carries}${whyText(action.why, used, preset)}.`,
         undefined,
         { type: "launch", taskId: task.id },
       );

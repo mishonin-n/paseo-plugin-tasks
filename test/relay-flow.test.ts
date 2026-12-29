@@ -10,6 +10,7 @@ import { createApiStore, createDomainHandlers, NUDGE_MESSAGE, sweepStoppedTasks,
 import { startRelay, watchDomain, type RelayHandle } from "../server/relay";
 import { RELAY_AUTHOR } from "../server/relay/act";
 import { wasNoWork } from "../server/relay/decide";
+import { leadRunReason } from "../server/relay/ladder";
 import { flushOutbox, initOutbox, putNotice } from "../server/relay/outbox";
 import { confirmRunAgents, loadLiveAgents } from "../server/relay/snapshot";
 import { openTasksDatabase } from "../server/sqlite";
@@ -1533,6 +1534,33 @@ describe("relay flow", () => {
     expect(store.tasks.getTaskStoppedSince(dry.id)).not.toBeNull();
   });
 
+  it("PLG-158: an epic In Progress and a task with ask-lead are quiet — the sweep nudges neither, a Stopped one stops being Stopped", async () => {
+    const { make } = board();
+    await writeConfig({ concurrency: 0 });
+    start();
+    const idle = (id: string) => fake.agents.set(id, { id, status: "idle", provider: "claude", workspaceId: `ws-${id}`, updatedAt: new Date().toISOString(), archivedAt: null, pendingPermissions: [] });
+    const card = (title: string, agentId: string, label: string | null) => {
+      const task = make(title);
+      idle(agentId);
+      store.tasks.upsertTaskThread({ taskId: task.id, threadId: agentId, presetName: "Dev", title, liveStatus: "idle" });
+      const labelIds = label ? [store.tasks.createLabel({ projectId: task.projectId, name: label, color: "gray" }).id] : [];
+      domain.updateTask({ taskId: task.id, status: "in_progress", labelIds, authorName: "You" });
+      return task;
+    };
+    const epicCard = card("Epic", "agent-lead", "epic");
+    const asking = card("Asks", "agent-exec", "ask-lead");
+    const plain = card("Plain", "agent-plain", null);
+    store.tasks.setTaskStoppedSince(asking.id, new Date().toISOString());
+    const later = Date.now() + 11 * 60_000;
+    await sweepStoppedTasks(store, fake.paseo as never, later);
+    await sweepStoppedTasks(store, fake.paseo as never, later + 60_000);
+    const nudged = fake.sent.filter(([, text]) => text === NUDGE_MESSAGE).map(([id]) => id);
+    expect(nudged).toEqual(["agent-plain"]);
+    expect(store.tasks.getTaskStoppedSince(epicCard.id)).toBeNull();
+    expect(store.tasks.getTaskStoppedSince(asking.id)).toBeNull();
+    expect(store.tasks.getTaskStoppedSince(plain.id)).not.toBeNull();
+  });
+
   it("one workspace per card: a manual delegate reuses the task's live workspace, a new one only without it", async () => {
     const { make } = board();
     const work = make("Work");
@@ -1737,6 +1765,60 @@ describe("relay flow", () => {
     await relay!.reconcileNow();
     expect(fake.created.filter((c) => c.prompt.includes("Ты — ведущий эпика"))).toHaveLength(2);
     expect(relay!.state.listEvents({ type: "run" }).filter((e) => e.text.startsWith(`Ведущий эпика ${epic.key} закончил ход`))).toHaveLength(2);
+  });
+
+  it("PLG-158: «Ведущему:» in a sub-task → «Вопрос из …» to the lead, its answer with --notify reaches the executor; a verdict goes to the same lead session", async () => {
+    const { project, make } = board();
+    preset("Product", "claude");
+    const epic = make("Board alive");
+    const epicLabel = store.tasks.createLabel({ projectId: project.id, name: "epic", color: "purple" });
+    const askLead = store.tasks.createLabel({ projectId: project.id, name: "ask-lead", color: "gray" });
+    domain.updateTask({ taskId: epic.id, status: "in_progress", description: "## План\n1. Sub\n2. Done one\nЗона владельца: нет", labelIds: [epicLabel.id], authorName: "agent (pm)" });
+    const sub = domain.createTask({ projectId: project.id, title: "Sub", status: "todo", parentTaskId: epic.id });
+    const doneOne = domain.createTask({ projectId: project.id, title: "Done one", status: "in_review", parentTaskId: epic.id });
+    if (!sub.ok || !doneOne.ok) throw new Error("sub-task");
+    await writeConfig({ product: { preset: "Product" }, concurrency: 1, todoMin: 0, reportGraceMinutes: 0, askLeadHoldMinutes: 30 }, { skills: { executor: "relay-executor", reviewer: "relay-reviewer", handoff: "relay-handoff", lead: "ahq-product" } });
+    start();
+    // The relay's lead sliced the epic an hour ago.
+    const sliced = relay!.state.insertRun({ chainId: "factory", role: "product", taskId: epic.id, agentId: "lead-old", reason: leadRunReason("PLG", epic.id, "slice"), startedAt: new Date(Date.now() - 3600_000).toISOString() });
+    relay!.state.closeRun(sliced.id, "reported", { endedAt: new Date(Date.now() - 3500_000).toISOString() });
+    domain.updateTask({ taskId: doneOne.task.id, status: "todo", authorName: "You" });
+    domain.updateTask({ taskId: doneOne.task.id, status: "backlog", authorName: "You" });
+    await relay!.reconcileNow();
+    const exec = fake.created.find((c) => c.prompt.includes(`Задача ${sub.task.key},`))!;
+    expect(exec).toBeDefined();
+
+    // The executor asks its lead and ends its turn In Progress.
+    await agentSays(exec.agentId, sub.task.id, "Ведущему: делать проверку сейчас или после архива?");
+    domain.updateTask({ taskId: sub.task.id, labelIds: [askLead.id], authorName: `agent (${exec.agentId})` });
+    await turnEnds(exec.agentId);
+    await relay!.reconcileNow();
+    const lead = fake.created.find((c) => c.prompt.includes(`Ты — ведущий эпика ${epic.key}`))!;
+    expect(lead).toBeDefined();
+    expect(lead.prompt).toContain(`Вопрос из ${sub.task.key}`);
+    expect(lead.prompt).toContain(`paseo-tasks comment ${sub.task.key} --notify`);
+    expect(relay!.state.listEvents({ type: "launch" }).some((e) => e.taskKey === epic.key && e.text.includes(`Вопрос из ${sub.task.key}`))).toBe(true);
+    // No «отчитайся» while it waits.
+    expect(fake.sent.filter(([id]) => id === exec.agentId)).toHaveLength(0);
+
+    // The lead answers in the sub-task with --notify: upstream hands it to the executor.
+    await domain.createComment({ taskId: sub.task.id, body: "Ведущий: после архива.", notify: true, kind: "agent", authorName: `agent (${lead.agentId})`, threadId: lead.agentId, awaitDelivery: true }, fake.paseo as never);
+    expect(fake.sent.filter(([id, text]) => id === exec.agentId && text.includes("Ведущий: после архива."))).toHaveLength(1);
+    await turnEnds(lead.agentId);
+    await relay!.reconcileNow();
+    expect(store.tasks.listLabelsForTask(sub.task.id).map((l) => l.name)).not.toContain("ask-lead");
+    // The lead's session stays for the next event.
+    expect(fake.archivedAgents).not.toContain(lead.agentId);
+    expect(relay!.state.listOpenRuns("factory").some((r) => r.agentId === lead.agentId)).toBe(false);
+
+    // A verdict on a sub-task: the same session gets it — no new agent.
+    const review = relay!.state.insertRun({ chainId: "factory", role: "reviewer", taskId: doneOne.task.id, agentId: "rev-1" });
+    relay!.state.closeRun(review.id, "accepted", { reportCommentId: "c-verdict" });
+    await relay!.reconcileNow();
+    expect(fake.created.filter((c) => c.prompt.includes("Ты — ведущий эпика"))).toHaveLength(1);
+    const toLead = fake.sent.filter(([id]) => id === lead.agentId).map(([, text]) => text);
+    expect(toLead).toEqual([expect.stringContaining(`Вердикт проверяющего по ${doneOne.task.key}: принято (Done), комментарий c-verdict`)]);
+    expect(relay!.state.listEvents({ type: "launch" }).some((e) => e.text.startsWith(`Эпик ${epic.key}: ведущему (та же сессия ${lead.agentId}, ход 2)`) && e.text.includes(`вердикт ${doneOne.task.key} (принято)`))).toBe(true);
   });
 
   it("PLG-154: an epic moved In Progress by hand (approve off) on the owner's recorded «да» → after 30 min the relay hands over and the lead slices; without an approval → one decision", async () => {
