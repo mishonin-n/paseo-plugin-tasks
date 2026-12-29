@@ -802,6 +802,46 @@ describe("relay flow", () => {
     expect(relay!.state.listResumes()).toEqual([]);
   });
 
+  it("PLG-140: the daemon started again with the app — the executor's session closed with it goes back to the queue on the first pass, is carried on in its workspace at once, and does not count against the task's runs of the day", async () => {
+    const { make } = board();
+    const work = make("Work");
+    let shift = 0;
+    // One run a day per task: the killed run would leave none.
+    await writeConfig({ limits: { runsPerTaskPerDay: 1 } });
+    start({ now: () => Date.now() + shift });
+    await relay!.reconcileNow();
+    const first = fake.created.find((c) => executorsOn(work.key, c))!;
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+
+    // The app starts again (29.12 01:07): the daemon closes the agent at work, the relay starts with it.
+    relay!.stop();
+    relay = null;
+    fake.agents.get(first.agentId)!.status = "closed";
+    shift = 60_000;
+    start({ now: () => Date.now() + shift });
+    await relay!.reconcileNow();
+    // The first pass: back in Todo as a continuation — not 11–29 minutes later by the PLG-110 rule.
+    expect(store.tasks.getTask(work.id)?.status).toBe("todo");
+    expect(relay!.state.listRunsOfAgent(first.agentId)).toEqual([expect.objectContaining({ outcome: "silent", detail: "сессия закрыта перезапуском демона" })]);
+    expect(relay!.state.listResumes()).toEqual([expect.objectContaining({ taskId: work.id, reason: "restart", workspaceId: first.workspaceId })]);
+    expect(relay!.state.listEvents({ type: "status" }).some((e) => e.taskId === work.id && e.text.startsWith(`${work.key}: демон перезапущен в `))).toBe(true);
+    expect(relayComments(work.id).some((b) => b.startsWith("Эстафета: демон перезапущен в "))).toBe(true);
+    expect(relayComments(work.id).some((b) => b.includes("без отчёта"))).toBe(false);
+    // No report to hand off: the handoff is not woken by the killed run.
+    expect(relay!.state.listUnhandedReports("factory").map((r) => r.agentId)).not.toContain(first.agentId);
+
+    // The next pass: carried on in the same workspace although runsPerTaskPerDay is 1.
+    await relay!.reconcileNow();
+    const runs = fake.created.filter((c) => executorsOn(work.key, c));
+    expect(runs).toHaveLength(2);
+    expect(runs[1]!.workspaceId).toBe(first.workspaceId);
+    expect(runs[1]!.prompt).toContain("Продолжение: демон Paseo перезапустили");
+    expect(runs[1]!.prompt).toContain("Рабочее место и ветка те же");
+    expect(relay!.state.listEvents({ type: "launch" }).some((e) => e.text.includes(`на ${work.key} (продолжение: сессию закрыл перезапуск демона)`))).toBe(true);
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+    expect(relay!.state.listEvents({ type: "sleep" }).filter((e) => e.text.includes("запусков исполнителя сегодня"))).toEqual([]);
+  });
+
   // PLG-95: a reviewer's session ZeroSub carried on in the reviewer's own copy.
   const CODEX_OUT = "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro) or try again at Dec 30th, 2026 12:04 AM.";
   const reviewedInCopy = async () => {

@@ -4,7 +4,8 @@ import { STATUS_LABELS, TASK_PRIORITIES, type TaskStatus } from "../../shared/co
 import { choosePreset, type PresetRequest } from "./choose";
 import { labelName, projectLimit, type LabelKey } from "./config";
 import { agentLabel, continuationOf, continuationsOf, isAtWork, keptForContinuation, roleWho, turnOf, waitsForContinuation } from "./continuation";
-import { orphanOf, sessionsText } from "./orphan";
+import { orphanOf, pastText, sessionsText } from "./orphan";
+import { CLOSED_WITH_DAEMON, closedWithDaemon, isClosedWithDaemon } from "./restart";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "./model";
 import { chatIncoming, isOwnerComment, isQuestionComment, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, leadQuestion, PLAN_OWNER_ZONE_LINE, leadRunOf, ownerAnswers, planDecision, openQuestion, productRunOf, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type UrgentStage } from "./ladder";
 import { handoffRunOf, isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
@@ -223,6 +224,15 @@ export function decide(s: ChainSnapshot): Action[] {
   };
   const executorReport = (taskId: string): string | null =>
     allRuns(taskId).filter((r) => r.role === "executor" && r.reportCommentId).at(-1)?.reportCommentId ?? null;
+  // A task back on rework (label `rework`): the reviewer's remarks of the last return, for a
+  // continuation that starts again after the reworking executor was gone (PLG-140).
+  const reworkNote = (task: TaskView): string | null =>
+    has(task, "rework") ? allRuns(task.id).filter((r) => r.role === "reviewer" && r.outcome === "returned" && r.reportCommentId).at(-1)?.reportCommentId ?? null : null;
+  // «01:07» today, «2026-12-28 01:07» before: when the daemon started again.
+  const restartedAt = () => {
+    const at = s.relayStartedAt ?? new Date(now).toISOString();
+    return dayKey(at, tz) === today ? clock(at, tz) : `${dayKey(at, tz)} ${clock(at, tz)}`;
+  };
 
   const reportFields = (run: RelayRun, task: TaskView | undefined) => {
     const last = ownComments(task, run).at(-1);
@@ -381,6 +391,30 @@ export function decide(s: ChainSnapshot): Action[] {
       digest(task.key, `${task.key} «${task.title}»: исполнитель застрял, место освобождено.`, `notify:stuck:${run.id}`);
       return;
     }
+    if (!agent && closedWithDaemon(run, agent, s.relayStartedAt)) {
+      // Closed with the daemon (PLG-140, restart.ts): no work of the task, and nobody to wait for.
+      // Back to the queue as a continuation in this pass; the run is not counted against the day.
+      const fields = report();
+      close(run, "silent", { ...fields, detail: CLOSED_WITH_DAEMON });
+      setStatus(task, { status: "todo" });
+      actions.push({
+        kind: "putResume",
+        resume: { taskId: task.id, reason: "restart", workspaceId: run.workspaceId ?? executorWorkspace(task.id), reportCommentId: fields.reportCommentId ?? executorReport(task.id), note: reworkNote(task) },
+      });
+      actions.push({
+        kind: "comment",
+        taskId: task.id,
+        onceKey: `restart:${run.id}`,
+        body: `Эстафета: демон перезапущен в ${restartedAt()} — сессия исполнителя закрылась вместе с ним. Задача возвращена в Todo продолжением: новый исполнитель продолжит её в том же рабочем месте и ветке. Этот запуск в дневной лимит задачи не входит.`,
+      });
+      journal(
+        `${task.key}: демон перезапущен в ${restartedAt()} — сессия исполнителя (агент ${run.agentId ?? "?"}) закрыта вместе с ним. Возвращена в Todo продолжением; запуск не считается в дневной лимит задачи.`,
+        `restart-line:${run.id}`,
+        "status",
+        task.id,
+      );
+      return;
+    }
     if (!agent) {
       close(run, "silent", { ...report(), detail: "сессия закрыта без отчёта" });
       actions.push({ kind: "comment", taskId: task.id, onceKey: `silent:${run.id}`, body: "Эстафета: сессия исполнителя закрыта без отчёта и статуса." });
@@ -496,6 +530,13 @@ export function decide(s: ChainSnapshot): Action[] {
       return;
     }
     if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
+    if (!agent && closedWithDaemon(run, agent, s.relayStartedAt)) {
+      // Closed with the daemon (PLG-140): no failed check — the queue starts the check again; the run
+      // counts neither for «twice failed» nor against the day.
+      close(run, "failed", { detail: CLOSED_WITH_DAEMON });
+      journal(`${task.key}: демон перезапущен в ${restartedAt()} — сессия проверяющего (агент ${run.agentId ?? "?"}) закрыта вместе с ним; проверка запустится снова, в дневной лимит не входит.`, `restart-line:${run.id}`, "status", task.id);
+      return;
+    }
     if (!agent) return fail("сессия проверяющего закрыта без вердикта");
     holdSlot(run, task);
     notifyPermissions(task, agent.pendingPermissionIds);
@@ -609,7 +650,7 @@ export function decide(s: ChainSnapshot): Action[] {
     return (s.taskRuns.get(task.id) ?? []).filter((r) => r.role === "reviewer" && r.outcome === "failed" && r.startedAt >= since && dayKey(r.startedAt, tz) === today);
   };
   // Of them, the ones that count for «twice failed»: not the provider's refusals (PLG-80).
-  const failedChecks = (task: TaskView) => failedReviews(task).filter((r) => !isLimitRefusal(r));
+  const failedChecks = (task: TaskView) => failedReviews(task).filter((r) => !isLimitRefusal(r) && !isClosedWithDaemon(r));
   // A handoff whose first attempt failed (now, or in an earlier pass / before a restart) and was not retried yet.
   let handoffRetryOf: RelayRun | null = (() => {
     const runs = (s.taskRuns.get(home.id) ?? []).filter((r) => r.role === "handoff").sort((a, b) => a.startedAt.localeCompare(b.startedAt));
@@ -987,10 +1028,10 @@ export function decide(s: ChainSnapshot): Action[] {
       relayAuthor: RELAY_AUTHOR_NAME,
     });
     if (!orphan) continue;
-    const who = sessionsText(orphan.sessions);
+    const who = sessionsText(orphan.sessions) + pastText(orphan.past);
     const since = dayKey(orphan.since, tz) === today ? clock(orphan.since, tz) : `${dayKey(orphan.since, tz)} ${clock(orphan.since, tz)}`;
     setStatus(task, { status: "todo" });
-    actions.push({ kind: "putResume", resume: { taskId: task.id, reason: "orphan", workspaceId: orphan.workspaceId, reportCommentId: orphan.reportCommentId, note: null } });
+    actions.push({ kind: "putResume", resume: { taskId: task.id, reason: "orphan", workspaceId: orphan.workspaceId, reportCommentId: orphan.reportCommentId, note: reworkNote(task) } });
     for (const gone of orphan.sessions) {
       if (gone.errored) actions.push({ kind: "archiveAgent", runId: null, taskId: task.id, agentId: gone.agentId, workspaceId: null, archiveOwnWorkspace: false });
     }
@@ -1817,6 +1858,8 @@ export interface DeferredItem {
  */
 export function wasNoWork(run: RelayRun): boolean {
   if (isLimitRefusal(run)) return true;
+  // Closed with the daemon (PLG-140, restart.ts): the work was cut off, not done.
+  if (isClosedWithDaemon(run)) return true;
   return run.outcome === "failed" && (run.detail ?? "").startsWith("запуск не удался");
 }
 

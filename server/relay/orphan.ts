@@ -30,6 +30,8 @@ export interface Orphan {
   workspaceId: string | null;
   // The last comment of the gone sessions: what they did, for the next executor.
   reportCommentId: string | null;
+  // Idle sessions of earlier executor runs, closed before the last one (PLG-140): not counted as alive.
+  past: string[];
 }
 
 export interface OrphanInput {
@@ -50,7 +52,7 @@ export interface OrphanInput {
 /**
  * The task's sessions are all gone: closed or in error, their ZeroSub continuations too, and none
  * waits for a permission. null when one is alive (at work or idle: an idle one is upstream's —
- * nudged and then Stopped), when the task had no session, when it was moved In Progress by somebody
+ * nudged and then Stopped; idle sessions of earlier executor runs are not counted, PLG-140), when the task had no session, when it was moved In Progress by somebody
  * else than its own work (the owner, another agent) or stopped by the owner, or while the last trace
  * of work is fresher than ORPHAN_GRACE_MINUTES.
  */
@@ -58,7 +60,7 @@ export function orphanOf(input: OrphanInput): Orphan | null {
   const { task, runs, live, now } = input;
   if (task.status !== "in_progress") return null;
   if (runs.some((r) => !r.endedAt)) return null; // its open run decides
-  const executorRuns = runs.filter((r) => r.role === "executor");
+  const executorRuns = runs.filter((r) => r.role === "executor").sort((a, b) => a.startedAt.localeCompare(b.startedAt));
   if (executorRuns.at(-1)?.outcome === "canceled" && executorRuns.at(-1)?.detail === "ход остановлен владельцем") return null;
   // The relay's other roles on the task (product, director, reviewer) are not its executors: an idle
   // product that answered a question does not keep the task alive.
@@ -68,11 +70,22 @@ export function orphanOf(input: OrphanInput): Orphan | null {
   for (const t of task.threads) if (!otherRoles.has(t.threadId)) ids.add(t.threadId);
   if (ids.size === 0) return null;
   for (const id of [...ids]) for (const c of continuationsOf(live, id)) ids.add(c.id);
+  // Sessions of earlier executor runs (PLG-140, PRO-83 29.12): their runs closed with a report or a
+  // question, and a later run took the task. Idle, they stay on the card (the relay archives only
+  // sessions in error), but nobody works there: the task is not theirs any more. One at work, waiting
+  // for a permission or in error is read as before.
+  const lastAgent = executorRuns.at(-1)?.agentId ?? null;
+  const earlier = new Set(executorRuns.filter((r) => r.agentId && r.agentId !== lastAgent && r.endedAt).map((r) => r.agentId!));
+  const past: string[] = [];
 
   const sessions: DeadSession[] = [];
   let since = task.comments.at(-1)?.createdAt ?? task.updatedAt;
   for (const id of ids) {
     const agent = live.get(id);
+    if (agent && earlier.has(id) && agent.status !== "error" && !isAtWork(agent)) {
+      past.push(id);
+      continue;
+    }
     if (agent && (agent.status !== "error" || isAtWork(agent))) return null;
     if (agent && agent.updatedAt > since) since = agent.updatedAt;
     const run = executorRuns.findLast((r) => r.agentId === id);
@@ -80,6 +93,7 @@ export function orphanOf(input: OrphanInput): Orphan | null {
     const provider = agent?.provider ?? run?.provider ?? (thread?.presetName ? input.providerOfPreset(thread.presetName) : null);
     sessions.push({ agentId: id, provider: provider ? providerKey(provider) : null, errored: Boolean(agent), error: agent ? agent.lastError ?? null : null });
   }
+  if (sessions.length === 0) return null;
   if (now - Date.parse(since) < ORPHAN_GRACE_MINUTES * 60_000) return null;
   // The task was taken by its own work: a dispatch, the relay, or one of its sessions. Moved In Progress
   // by the owner («You») or by another agent (a director or product marking an umbrella task like
@@ -93,7 +107,12 @@ export function orphanOf(input: OrphanInput): Orphan | null {
   const workspaceId = [...threads].reverse().find((t) => t.workspaceId)?.workspaceId ?? executorRuns.at(-1)?.workspaceId ?? null;
   // Their last word: a signed comment of one of them, or an unsigned one (Codex over MCP, PLG-67).
   const report = task.comments.findLast((c) => (c.kind === "agent" && c.threadId !== null && ids.has(c.threadId)) || (c.kind === "user" && c.threadId === null && c.authorName === "cli"));
-  return { sessions, since, workspaceId, reportCommentId: report?.id ?? null };
+  return { sessions, since, workspaceId, reportCommentId: report?.id ?? null, past };
+}
+
+/** «; старые сессии прошлых запусков простаивают и не в счёт: ca9c0d44-…, 5d97bef1-…» (PLG-140), or "". */
+export function pastText(past: readonly string[]): string {
+  return past.length > 0 ? `; ${past.length > 1 ? "старые сессии прошлых запусков простаивают" : "старая сессия прошлого запуска простаивает"} и не в счёт: ${past.join(", ")}` : "";
 }
 
 /** «агент 227c14aa-… (claude) закрыт; агент 54fb6087-… (codex) в ошибке — лимит провайдера: «…»». */

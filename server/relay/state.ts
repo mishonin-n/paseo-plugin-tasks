@@ -3,6 +3,7 @@
 import { randomUUID } from "node:crypto";
 import type { PluginDatabase } from "../sqlite";
 import { initOutbox } from "./outbox";
+import { CLOSED_WITH_DAEMON } from "./restart";
 
 // "product": the product of a direction answering questions from below (PLG-49).
 export type RunRole = "executor" | "reviewer" | "handoff" | "product" | "director";
@@ -338,13 +339,15 @@ export function createRelayState(db: PluginDatabase) {
   // Closed runs whose report the next handoff has not read yet.
   function listUnhandedReports(chainId: string): RelayRun[] {
     return db
-      .prepare<[string], RunRow>(
+      .prepare<[string, string], RunRow>(
         `SELECT * FROM relay_runs WHERE chain_id = ? AND role = 'executor' AND ended_at IS NOT NULL
            AND handed_off_to IS NULL AND outcome <> 'canceled'
            -- a first attempt that failed was retried: the retry reports instead
-           AND NOT (outcome = 'failed' AND attempt = 1) ORDER BY ended_at`,
+           AND NOT (outcome = 'failed' AND attempt = 1)
+           -- closed with the daemon (PLG-140, restart.ts): no report, its continuation reports instead
+           AND COALESCE(detail, '') <> ? ORDER BY ended_at`,
       )
-      .all(chainId)
+      .all(chainId, CLOSED_WITH_DAEMON)
       .map(fromRow);
   }
 
