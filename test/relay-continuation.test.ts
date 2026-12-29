@@ -440,24 +440,50 @@ describe("relay: a project's own limit (relay.json projectLimits, PLG-94)", () =
     const tasks = [task("DST-7"), task("DST-8"), task("PLG-5"), task("PRO-2")];
     const actions = decide(snap({ cfg: wide(cfg), tasks }));
     expect(of(actions, "launchExecutor").map((a) => a.taskId)).toEqual(["t-DST-7", "t-PLG-5", "t-PRO-2"]);
-    expect(of(actions, "journal").filter((j) => j.onceKey === `project-limit:DST:${dayKey(NOW)}`)).toEqual([
-      expect.objectContaining({ event: "note", taskId: "t-DST-8", text: "DST: лимит проекта — одновременно не больше 1 исполнителя, DST-8 ждёт." }),
+    expect(of(actions, "journal").filter((j) => j.onceKey?.startsWith("hold:project-limit:"))).toEqual([
+      expect.objectContaining({ event: "note", taskId: "t-DST-8", text: "DST: DST-8 ждёт — лимит проекта, занято 1 из 1.", onceKey: "hold:project-limit:t-DST-8:none" }),
     ]);
     // Without the limit DST starts both, as before.
     expect(of(decide(snap({ cfg: wide(boardFile()), tasks })), "launchExecutor").map((a) => a.taskId)).toEqual(["t-DST-7", "t-DST-8", "t-PLG-5", "t-PRO-2"]);
   });
 
+  it("PLG-156: limit 1, two Todo of DST: the second waits, its feed line names the task and «занято 1 из 1» — once per task and reason, not every pass", () => {
+    const cfg = wide(limited(1));
+    // An executor of DST-7 at work: DST-8 and DST-9 wait, each named in its own line.
+    const r = run({ role: "executor", taskId: "t-DST-7" });
+    const pass = (patch: Partial<ChainSnapshot> = {}) =>
+      decide(snap({ cfg, tasks: [task("DST-7", { status: "in_progress" }), task("DST-8"), task("DST-9")], openRuns: [r], live: live(agent(r.agentId!)), ...patch }));
+    const holds = (actions: ReturnType<typeof decide>) => of(actions, "journal").filter((j) => j.onceKey?.startsWith("hold:project-limit:"));
+    const first = pass();
+    expect(of(first, "launchExecutor")).toEqual([]);
+    expect(holds(first).map((j) => [j.taskId, j.text, j.event])).toEqual([
+      ["t-DST-8", "DST: DST-8 ждёт — лимит проекта, занято 1 из 1.", "note"],
+      ["t-DST-9", "DST: DST-9 ждёт — лимит проекта, занято 1 из 1.", "note"],
+    ]);
+    // The next pass holds them again with the same keys: the feed (relay_once) says it once.
+    expect(holds(pass()).map((j) => j.onceKey)).toEqual(holds(first).map((j) => j.onceKey));
+    // A day later, the same wait: still the same key — not a line a day.
+    expect(holds(pass({ now: NOW + 24 * 60 * MIN })).map((j) => j.onceKey)).toEqual(holds(first).map((j) => j.onceKey));
+    // DST-8 ran since (its executor was sent back) and waits again: a new wait, a new line.
+    const before = run({ role: "executor", taskId: "t-DST-8", startedAt: iso(90 * MIN), endedAt: iso(60 * MIN), outcome: "reported" });
+    const again = holds(pass({ taskRuns: new Map([["t-DST-8", [before]]]) }));
+    expect(again.find((j) => j.taskId === "t-DST-8")!.onceKey).toBe(`hold:project-limit:t-DST-8:${before.id}`);
+    expect(again.find((j) => j.taskId === "t-DST-9")!.onceKey).toBe("hold:project-limit:t-DST-9:none");
+  });
+
   it("limit 2: two at a time, the third waits; an urgent bug waits too — the dev server and the test run are one set", () => {
     const cfg = wide(limited(2));
     const tasks = [task("DST-7"), task("DST-8"), task("DST-9")];
-    expect(of(decide(snap({ cfg, tasks })), "launchExecutor").map((a) => a.taskId)).toEqual(["t-DST-7", "t-DST-8"]);
+    const two = decide(snap({ cfg, tasks }));
+    expect(of(two, "launchExecutor").map((a) => a.taskId)).toEqual(["t-DST-7", "t-DST-8"]);
+    expect(text(two)).toContain("DST: DST-9 ждёт — лимит проекта, занято 2 из 2."); // this pass's launches count
 
     // Limit 1, an executor at work: an urgent bug goes over concurrency and maxAgents, not over the project.
     const r = run({ role: "executor", taskId: "t-DST-46" });
     const urgent = decide(snap({ cfg: wide(limited(1)), tasks: [task("DST-46", { status: "in_progress" }), task("DST-9", { labels: ["urgent", "bug"] })], openRuns: [r], live: live(agent(r.agentId!)) }));
     expect(of(urgent, "launchExecutor")).toEqual([]);
     expect(summaryOf(urgent).blocked).toEqual([]); // not the board's limit: the project's own
-    expect(text(urgent).some((line) => line === "DST: лимит проекта — одновременно не больше 1 исполнителя, DST-9 ждёт.")).toBe(true);
+    expect(text(urgent).some((line) => line === "DST: DST-9 ждёт — лимит проекта, занято 1 из 1.")).toBe(true);
   });
 
   it("an executor at work holds the project for the next executor, whatever the preset: the relay's own, one started by hand, a ZeroSub continuation", () => {
@@ -466,7 +492,7 @@ describe("relay: a project's own limit (relay.json projectLimits, PLG-94)", () =
     const r = run({ role: "executor", taskId: "t-DST-46" });
     const mine = decide(snap({ cfg, tasks: [task("DST-46", { status: "in_progress" }), task("DST-47")], openRuns: [r], live: live(agent(r.agentId!)) }));
     expect(of(mine, "launchExecutor")).toEqual([]);
-    expect(text(mine).some((line) => line.startsWith("DST: лимит проекта"))).toBe(true);
+    expect(text(mine).some((line) => line === "DST: DST-47 ждёт — лимит проекта, занято 1 из 1.")).toBe(true);
 
     // Started by hand on a DST task.
     const byHand = task("DST-46", { status: "in_progress", threads: [{ threadId: "h1", liveStatus: "running", workspaceId: null, presetName: null, attachedAt: iso(MIN) }] });
@@ -478,7 +504,7 @@ describe("relay: a project's own limit (relay.json projectLimits, PLG-94)", () =
     const cont = decide(snap({ cfg, tasks: [task("DST-46", { status: "in_progress" }), task("DST-47")], openRuns: [f], live: live(failedAgent(f), b) }));
     expect(of(cont, "launchExecutor")).toEqual([]);
     expect(of(cont, "adoptContinuation")).toHaveLength(1);
-    expect(text(cont).some((line) => line.startsWith("DST: лимит проекта — одновременно не больше 1 исполнителя, DST-47 ждёт"))).toBe(true);
+    expect(text(cont).some((line) => line === "DST: DST-47 ждёт — лимит проекта, занято 1 из 1.")).toBe(true);
   });
 
   it("a reviewer holds the project too: the check runs the same build and tests", () => {
@@ -491,13 +517,13 @@ describe("relay: a project's own limit (relay.json projectLimits, PLG-94)", () =
     const r = run({ role: "executor", taskId: "t-DST-47" });
     const next = decide(snap({ cfg, tasks: [reviewed, task("DST-47", { status: "in_progress" })], openRuns: [r], live: live(agent(r.agentId!)) }));
     expect(of(next, "launchReviewer")).toEqual([]);
-    expect(of(next, "journal").some((j) => j.onceKey === `project-limit:DST:${dayKey(NOW)}` && j.text.includes("DST-46 ждёт"))).toBe(true);
+    expect(of(next, "journal").some((j) => j.onceKey?.startsWith("hold:project-limit:t-DST-46:") && j.text === "DST: DST-46 ждёт — лимит проекта, занято 1 из 1.")).toBe(true);
     // The report came: the place is kept for the check, the next executor does not take it in this pass.
     const done = run({ role: "executor", taskId: "t-DST-46" });
     const reported = decide(snap({ cfg, tasks: [{ ...reviewed, comments: [] }, task("DST-47")], openRuns: [done], live: live(agent(done.agentId!, "idle")) }));
     expect(of(reported, "closeRun")[0]!.outcome).toBe("reported");
     expect(of(reported, "launchExecutor")).toEqual([]);
-    expect(of(reported, "journal").some((j) => j.onceKey === `project-limit:DST:${dayKey(NOW)}` && j.text.includes("DST-47 ждёт"))).toBe(true);
+    expect(of(reported, "journal").some((j) => j.onceKey?.startsWith("hold:project-limit:t-DST-47:") && j.text === "DST: DST-47 ждёт — лимит проекта, занято 1 из 1.")).toBe(true);
     // The next pass: the check starts, the executor waits for it.
     const check = decide(snap({ cfg, tasks: [reviewed, task("DST-47")] }));
     expect(of(check, "launchReviewer").map((x) => x.taskId)).toEqual(["t-DST-46"]);
@@ -684,7 +710,7 @@ describe("relay: an agent the relay did not start, carried on by ZeroSub (PLG-95
     const c = carried("h2", { workspaceId: "w-src" });
     const limited = decide(snap({ cfg: wide(boardFile({ projectLimits: { DST: { executors: 1 } } })), tasks: [dst, task("DST-47")], live: live(c) }));
     expect(of(limited, "launchExecutor")).toEqual([]);
-    expect(text(limited).some((line) => line.startsWith("DST: лимит проекта — одновременно не больше 1 исполнителя, DST-47 ждёт"))).toBe(true);
+    expect(text(limited).some((line) => line === "DST: DST-47 ждёт — лимит проекта, занято 1 из 1.")).toBe(true);
   });
 
   it("the next pass: attached, it is a session of the card — counted once, not attached again; a continuation of it in turn too", () => {

@@ -152,6 +152,13 @@ export function decide(s: ChainSnapshot): Action[] {
     const open = s.openRuns.filter((r) => r.taskId === taskId && !known.some((k) => k.id === r.id));
     return [...known, ...open];
   };
+  // A task held in the queue (PLG-156): one feed line per task and reason until the task's next run —
+  // not once a day per project, so every task that waits is named, and a pass that holds it again
+  // says nothing new. `reason` is the kind of hold (project-limit, …); the text says what holds it.
+  const holdNote = (task: TaskView, reason: string, text: string) => {
+    const last = allRuns(task.id).reduce<RelayRun | null>((a, r) => (a && a.startedAt >= r.startedAt ? a : r), null);
+    journal(text, `hold:${reason}:${task.id}:${last?.id ?? "none"}`, "note", task.id);
+  };
 
   const close = (run: RelayRun, outcome: RunOutcome, extra: { detail?: string; reportCommentId?: string | null; suggestion?: string | null } = {}) => {
     closed.add(run.id);
@@ -1730,7 +1737,7 @@ export function decide(s: ChainSnapshot): Action[] {
     const prefix = item.task.prefix.toUpperCase();
     const cap = projectLimit(chain, prefix);
     if (cap !== null && atWorkIn(prefix) >= cap) {
-      journal(`${prefix}: лимит проекта — одновременно не больше ${cap} ${cap === 1 ? "исполнителя" : "исполнителей"}, ${item.task.key} ждёт.`, `project-limit:${prefix}:${today}`, "note", item.task.id);
+      holdNote(item.task, "project-limit", `${prefix}: ${item.task.key} ждёт — лимит проекта, занято ${atWorkIn(prefix)} из ${cap}.`);
       continue;
     }
     const failed = item.kind === "reviewer" ? failedReviews(item.task) : [];

@@ -708,12 +708,12 @@ describe("relay flow", () => {
     // Second waits: the project has the one place, and the preset is a worktree one.
     expect(fake.created).toHaveLength(1);
     expect(fake.created[0]!.prompt).toContain(`Задача ${first.key},`);
-    const note = relay!.state.listEvents({ type: "note" }).find((e) => e.text.startsWith("PLG: лимит проекта"))!;
+    const note = relay!.state.listEvents({ type: "note" }).find((e) => e.text.includes("лимит проекта"))!;
     expect(note).toMatchObject({ taskId: second.id, taskKey: second.key });
-    expect(note.text).toBe(`PLG: лимит проекта — одновременно не больше 1 исполнителя, ${second.key} ждёт.`);
+    expect(note.text).toBe(`PLG: ${second.key} ждёт — лимит проекта, занято 1 из 1.`);
     await relay!.reconcileNow();
     expect(fake.created).toHaveLength(1);
-    expect(relay!.state.listEvents({ type: "note" }).filter((e) => e.text.startsWith("PLG: лимит проекта"))).toHaveLength(1); // said once a day
+    expect(relay!.state.listEvents({ type: "note" }).filter((e) => e.text.includes("лимит проекта"))).toHaveLength(1); // once for the task and its reason, not every pass
 
     // First reported: the check takes the project's place, Second still waits.
     const executor = fake.created[0]!;

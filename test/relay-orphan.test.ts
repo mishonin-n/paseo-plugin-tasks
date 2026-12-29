@@ -311,7 +311,7 @@ describe("relay: a task In Progress with nobody alive (PLG-110)", () => {
     const next = task("DST-48");
     const actions = decide(snap({ tasks: [t, next], taskRuns: history(closedRun) }));
     expect(of(actions, "launchExecutor").map((a) => a.taskId)).toEqual([next.id]);
-    expect(text(actions, "note").filter((l) => l.startsWith("DST: лимит проекта"))).toEqual([]);
+    expect(text(actions, "note").filter((l) => l.includes("лимит проекта"))).toEqual([]);
   });
 
   it("is carried on when a provider has room: every account out — it waits in Todo; an account back — the continuation starts", () => {
