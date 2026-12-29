@@ -1,11 +1,12 @@
-// Fork: relay pause / resume button in the board header (FORK.md, design §4.1).
+// Fork: the relay badge in the board header (FORK.md, design §4.1): pause / resume and the gear
+// that opens relay.json (PLG-190) are icons on the badge itself.
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/react-native";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import React, { useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { relaySetPausedRpc, relayStatusRpc, type RelayStatus } from "../shared/relay-contract";
+import { relayOpenConfigRpc, relaySetPausedRpc, relayStatusRpc, type RelayStatus } from "../shared/relay-contract";
 import { RelayFeedModal } from "./relay-feed";
 
 const QUERY_KEY = ["tasks", "relayStatus"] as const;
@@ -24,10 +25,11 @@ function dotColor(theme: PluginTheme, status: RelayStatus): string {
   return theme.colors.foregroundMuted;
 }
 
-// Pressing the badge opens the event feed (PLG-83); the pause button stays beside it.
+// Pressing the label opens the event feed (PLG-83); the pause and gear icons sit on the same badge.
 export function RelayControl({ theme, compact, onOpenTask }: { theme: PluginTheme; compact: boolean; onOpenTask?: (taskKey: string) => void }) {
   const getStatus = useRpc(relayStatusRpc);
   const setPaused = useRpc(relaySetPausedRpc);
+  const openConfigFile = useRpc(relayOpenConfigRpc);
   const queryClient = useQueryClient();
   const toast = useToast();
   const [busy, setBusy] = useState(false);
@@ -48,24 +50,48 @@ export function RelayControl({ theme, compact, onOpenTask }: { theme: PluginThem
     }
   };
 
+  const openConfig = async () => {
+    try {
+      await openConfigFile({});
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    }
+  };
+
   const title = status.detail ? `${status.label} — ${status.detail}` : status.label;
+  const iconButton = ({ hovered, pressed }: { hovered?: boolean; pressed: boolean }) => ({
+    width: 20,
+    height: 20,
+    borderRadius: 999,
+    alignItems: "center" as const,
+    justifyContent: "center" as const,
+    backgroundColor: hovered ? theme.colors.surface0 : "transparent",
+    opacity: pressed ? 0.6 : 1,
+  });
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 2,
+        paddingLeft: 8,
+        paddingRight: 3,
+        paddingVertical: 2,
+        borderRadius: 999,
+        backgroundColor: theme.colors.surface2,
+      }}
+    >
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`Эстафета: ${title}, работает ${agentsText(status.working)}. Открыть ленту событий`}
         onPress={() => setFeedOpen(true)}
-        style={({ hovered, pressed }: { hovered?: boolean; pressed: boolean }) => ({
+        style={({ pressed }: { pressed: boolean }) => ({
           flexDirection: "row",
           alignItems: "center",
           gap: 6,
-          paddingHorizontal: 8,
-          paddingVertical: 4,
-          borderRadius: 999,
-          backgroundColor: theme.colors.surface2,
+          paddingVertical: 2,
+          paddingRight: 2,
           opacity: pressed ? 0.7 : 1,
-          borderWidth: 1,
-          borderColor: hovered ? theme.colors.border : "transparent",
         })}
       >
         <View style={{ width: 7, height: 7, borderRadius: 999, backgroundColor: dotColor(theme, status) }} />
@@ -79,29 +105,26 @@ export function RelayControl({ theme, compact, onOpenTask }: { theme: PluginThem
       {status.state !== "error" ? (
         <Pressable
           accessibilityRole="button"
+          accessibilityLabel={status.paused ? "Продолжить эстафету" : "Пауза эстафеты"}
           disabled={busy}
           onPress={() => void toggle()}
-          style={{
-            paddingHorizontal: 10,
-            paddingVertical: 4,
-            borderRadius: 6,
-            borderWidth: 1,
-            borderColor: theme.colors.border,
-            backgroundColor: status.paused ? theme.colors.accent : theme.colors.surface0,
-            opacity: busy ? 0.6 : 1,
-          }}
+          style={(state: { hovered?: boolean; pressed: boolean }) => ({ ...iconButton(state), opacity: busy ? 0.5 : iconButton(state).opacity })}
         >
-          <Text
-            style={{
-              color: status.paused ? theme.colors.accentForeground : theme.colors.foreground,
-              fontSize: 12,
-              fontWeight: "600",
-            }}
-          >
-            {status.paused ? "Продолжить" : "Пауза"}
-          </Text>
+          <Icon
+            name={status.paused ? "Play" : "Pause"}
+            size={12}
+            color={status.paused ? theme.colors.statusWarning : theme.colors.foregroundMuted}
+          />
         </Pressable>
       ) : null}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Настройки эстафеты: открыть relay.json в редакторе"
+        onPress={() => void openConfig()}
+        style={iconButton}
+      >
+        <Icon name="Settings" size={12} color={status.state === "error" ? theme.colors.statusDanger : theme.colors.foregroundMuted} />
+      </Pressable>
     </View>
   );
 }

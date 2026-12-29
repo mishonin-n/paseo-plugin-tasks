@@ -31,6 +31,14 @@ export const relaySetPausedRpc = defineRpc({
   output: relayStatusSchema,
 });
 
+// Gear on the relay badge (PLG-190): the server opens relay.json in the system's default editor
+// (the daemon runs on the owner's desktop); the answer is the file it opened.
+export const relayOpenConfigRpc = defineRpc({
+  name: "tasks.relay_open_config",
+  input: z.object({}).strict(),
+  output: z.object({ path: z.string() }),
+});
+
 // Event feed for the board (PLG-83): the same rows as `paseo-tasks relay events`, newest first,
 // one page at a time — `before` is the last row of the previous page.
 export const RELAY_EVENT_TYPES = [

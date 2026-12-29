@@ -1,9 +1,11 @@
 // Pause / resume / status of the relay (owner decision 2026-12-26, design §4.1).
 // One place for the board button (RPC) and `paseo-tasks relay pause|resume|status`.
 // The pause lives in the plugin database; relay.json `paused` is only the default.
+import { spawn } from "node:child_process";
+import { existsSync, realpathSync } from "node:fs";
 import type { TasksApiStore } from "../domain";
 import type { RelayStatus } from "../../shared/relay-contract";
-import { readRelayConfig } from "./config";
+import { readRelayConfig, relayConfigPath } from "./config";
 import type { Action } from "./model";
 import { createRelayState, type RelayState } from "./state";
 
@@ -99,4 +101,29 @@ export function setRelayPaused(store: TasksApiStore, paused: boolean, by: string
   }
   active?.schedule(0);
   return relayStatus(store);
+}
+
+/** The system opener for a file: xdg-open on Linux, open on macOS, start on Windows. */
+export function fileOpener(path: string, platform: NodeJS.Platform = process.platform): { command: string; args: string[] } {
+  if (platform === "darwin") return { command: "open", args: [path] };
+  if (platform === "win32") return { command: "cmd", args: ["/c", "start", "", path] };
+  return { command: "xdg-open", args: [path] };
+}
+
+// Gear on the relay badge (PLG-190): relay.json in the default editor. The symlink in the plugin data
+// is resolved, so the editor opens the real file (factory board/relay.json) and saves there.
+export async function openRelayConfig(store: TasksApiStore): Promise<{ path: string }> {
+  const link = relayConfigPath(store.dataDir);
+  if (!existsSync(link)) throw new Error(`relay.json нет: ${link}`);
+  const path = realpathSync(link);
+  const { command, args } = fileOpener(path);
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(command, args, { detached: true, stdio: "ignore" });
+    child.once("error", (error) => reject(new Error(`не открыть ${path}: ${error.message}`)));
+    child.once("spawn", () => {
+      child.unref();
+      resolve();
+    });
+  });
+  return { path };
 }

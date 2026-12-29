@@ -9,8 +9,8 @@ import { flushOutbox, NOTIFY_QUEUED, type Channel } from "./outbox";
 import { notifyRoute, readRelayConfig, labelName, type RelayConfig } from "./config";
 import { resolveBoard } from "./board";
 import { continuationsOf, keptForContinuation } from "./continuation";
-import { registerActiveRelay, relayStatus, setRelayPaused, type PassSummary } from "./control";
-import { relayEventsRpc, relaySetPausedRpc, relayStatusRpc, relayWaitsRpc } from "../../shared/relay-contract";
+import { openRelayConfig, registerActiveRelay, relayStatus, setRelayPaused, type PassSummary } from "./control";
+import { relayEventsRpc, relayOpenConfigRpc, relaySetPausedRpc, relayStatusRpc, relayWaitsRpc } from "../../shared/relay-contract";
 import { boardWaits } from "../fork/wait-until";
 import { boardBlocks, settleBlocks, watchBlocks } from "../fork/deps";
 import { taskBlocksRpc } from "../../shared/blocks-contract";
@@ -332,6 +332,7 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
   // Board button (fork, FORK.md): status and pause go through the same code as the CLI.
   server.handle?.(relayStatusRpc, () => relayStatus(deps.store));
   server.handle?.(relaySetPausedRpc, ({ paused }) => setRelayPaused(deps.store, paused, "владелец, кнопка"));
+  server.handle?.(relayOpenConfigRpc, () => openRelayConfig(deps.store));
   // Event feed behind the relay badge (PLG-83): the rows of `paseo-tasks relay events`.
   server.handle?.(relayEventsRpc, (input) => relayEventsPage(deps.store, input, now(), state));
   // Waits until a time for the board's mark (PLG-35).
