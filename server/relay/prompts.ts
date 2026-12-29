@@ -131,6 +131,8 @@ const RESUME_REASONS: Record<string, string> = {
   // PLG-140: the executor's session was closed with the daemon (the Paseo app started again).
   // PLG-158: the executor asked its lead («Ведущему:» + ask-lead) and did not wait for the answer.
   "ask-lead": "ты спросил ведущего эпика («Ведущему:»), прошлый исполнитель не дождался ответа и закончил с отчётом; ответ ведущего — в комментариях задачи после вопроса (начинается с «Ведущий:»), работай с ним",
+  // PLG-161: «влить и закрыть» did not merge the branch — a conflict with the base or red tests.
+  merge: "«влить и закрыть» не влило ветку задачи в базовую — конфликт с базой или красные тесты; причина и вывод — в комментарии-замечаниях, исправь в той же ветке и сдай снова",
   restart: "демон Paseo перезапустили, и сессия прошлого исполнителя закрылась на середине работы; посмотри в ветке и рабочем месте, что уже сделано, и продолжи",
 };
 

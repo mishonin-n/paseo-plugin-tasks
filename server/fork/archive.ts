@@ -281,6 +281,34 @@ export async function archiveTaskWorkspace(paseo: PaseoApi, input: ArchiveWorksp
   return { ...base, outcome: "archived", reason: null, agentIds };
 }
 
+// Every workspace and agent of one task now, whatever its age (PLG-161 «влить и закрыть»): the same
+// checks as the pass, one task. A workspace another open task still needs stays; the task is not hidden
+// here — the pass hides it after `afterDays`, so it stays in Done meanwhile.
+export async function archiveTaskNow(input: { store: TasksApiStore; paseo: PaseoApi; taskId: string; bases: readonly string[]; git?: Git }): Promise<{ workspaces: WorkspaceOutcome[]; agents: number }> {
+  const { store, paseo, taskId } = input;
+  const agents = await listAgents(paseo);
+  const own = ownership(store, agents);
+  const ownAgents = own.agentsOf.get(taskId) ?? new Set<string>();
+  const workspaces: WorkspaceOutcome[] = [];
+  for (const workspaceId of own.workspacesOf.get(taskId) ?? []) {
+    const other = [...(own.tasksOfWorkspace.get(workspaceId) ?? [])]
+      .filter((id) => id !== taskId)
+      .map((id) => store.tasks.getTask(id))
+      .find((t) => t && !CLOSED_STATUSES.has(t.status));
+    if (other) {
+      const ws = await readWorkspace(paseo, workspaceId);
+      if (ws && !ws.archived) workspaces.push({ workspaceId, kind: ws.kind, directory: ws.directory, branch: ws.branch, outcome: "kept", reason: `рабочее место нужно задаче ${other.key} (${other.status})`, agentIds: [] });
+      continue;
+    }
+    workspaces.push(await archiveTaskWorkspace(paseo, { workspaceId, ownAgentIds: ownAgents, agents, bases: input.bases, dryRun: false, git: input.git }));
+  }
+  const inWorkspaces = new Set(workspaces.flatMap((o) => o.agentIds));
+  const stays = new Set(workspaces.filter((o) => o.outcome === "kept").map((o) => o.workspaceId));
+  const loose = agents.filter((a) => ownAgents.has(a.id) && !inWorkspaces.has(a.id) && !(a.workspaceId && stays.has(a.workspaceId)) && !WORKING_STATUSES.has(a.status) && !a.pending);
+  for (const agent of loose) await paseo.agents.ref(agent.id).archive().catch(() => undefined);
+  return { workspaces, agents: workspaces.filter((o) => o.outcome === "archived").reduce((n, o) => n + o.agentIds.length, 0) + loose.length };
+}
+
 function agentName(agent: ArchiveAgent): string {
   return `${agent.id.slice(0, 8)}${agent.title ? ` «${agent.title.slice(0, 40)}»` : ""} (${agent.pending ? "ждёт разрешения" : agent.status})`;
 }
