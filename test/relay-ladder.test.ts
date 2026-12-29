@@ -6,7 +6,7 @@ import { decide } from "../server/relay/decide";
 import { openQuestion, productRunOf, productRunReason, QUESTION_LABEL_ONLY, questionRemoved, questionSince, questionText } from "../server/relay/ladder";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "../server/relay/model";
 import { flushOutbox, initOutbox, putNotice } from "../server/relay/outbox";
-import { ladderAnswer, planOwnerZone } from "../server/relay/prompts";
+import { ladderAnswer, ladderHandoff, planOwnerZone } from "../server/relay/prompts";
 import type { RelayRun } from "../server/relay/state";
 import { openTasksDatabase } from "../server/sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -168,6 +168,42 @@ describe("ladder: reading the answers", () => {
     expect(ladderAnswer("Директор, проход 27.12 03:54. Пауза шире", roles)).toBeNull();
     expect(ladderAnswer("Проход директора 27.12: всё стоит", roles)).toBeNull();
     expect(ladderAnswer("Продакт: да", ["директор"])).toBeNull();
+  });
+
+  it("passing up further on in the first sentence is no answer either (PLG-125, AUT-11 28.12)", () => {
+    const roles = ["директор", "продакт"];
+    const aut11 = "Директор: срочным сообщением владельца не бужу — в пачку владельцу 28.12, 19:00, первым пунктом и отдельной кнопкой: «Сделать вариант (б)?». Почему не сразу: до пачки два часа.";
+    expect(ladderAnswer(aut11, roles)).toBeNull();
+    expect(ladderHandoff(aut11, roles)).toBe("директор");
+    expect(ladderAnswer("Директор: в пачку владельцу 28.12 — вариант Б", roles)).toBeNull();
+    expect(ladderAnswer("Директор 28.12: решать не мне, несу владельцу в пачку", roles)).toBeNull();
+    expect(ladderAnswer("Продакт: это между направлениями, передаю директору", roles)).toBeNull();
+    // Answers: a plain one, a negated hand-over, a hand-over mentioned only after the first sentence.
+    expect(ladderAnswer("Директор: да, делай вариант A", roles)).toEqual({ role: "директор", text: "да, делай вариант A" });
+    expect(ladderHandoff("Директор: да, делай вариант A", roles)).toBeNull();
+    expect(ladderAnswer("Директор: решаю сам, в пачку не несу — делай A", roles)?.role).toBe("директор");
+    expect(ladderAnswer("Директор: решаю сам, не к владельцу — делай A", roles)?.role).toBe("директор");
+    expect(ladderAnswer("Директор: делай A. Итог отчёта положу в пачку владельцу 29.12.", roles)?.role).toBe("директор");
+    expect(ladderAnswer("Директор: владельцу не нести, делай A", roles)?.role).toBe("директор");
+  });
+
+  it("a comment that says the question still waits for the owner is no answer, anywhere in it (PLG-204, PLG-171 29.12)", () => {
+    const roles = ["директор", "продакт"];
+    const plg171 = "Директор: принял уточнение продакта — в пачке 29.12 вопрос идёт одной строкой «да / нет» (агент сам создаёт токен и туннель, вход уже есть), пункт в `inbox/owner-queue.md` записан. Метка question остаётся до ответа владельца.";
+    expect(ladderAnswer(plg171, roles)).toBeNull();
+    expect(ladderHandoff(plg171, roles)).toBe("директор");
+    for (const body of [
+      "Директор: принял уточнение. Метка question остаётся до ответа владельца.",
+      "Директор: принял. Метка `question` остается.",
+      "Директор: формулировку поправил.\n\nQuestion оставляю, статус не меняю.",
+      "Директор: учёл. Question не снимаю.",
+      "Директор: учёл. Решение за ним, ждёт ответа владельца.",
+      "Директор: поправил строку. Жду «да» владельца.",
+    ]) expect(ladderAnswer(body, roles), body).toBeNull();
+    // Answers: the owner's wait denied, or not about the question.
+    expect(ladderAnswer("Директор: да, делай — ответа владельца не жду, это обратимо.", roles)?.role).toBe("директор");
+    expect(ladderAnswer("Директор: решаю сам, не ждём владельца — делай вариант (б).", roles)?.role).toBe("директор");
+    expect(ladderAnswer("Директор: да, делай вариант (б), question снимаю.", roles)?.role).toBe("директор");
   });
 
   it("plan items of the owner's zone are the lines that mention it, except «Зона владельца: нет»", () => {

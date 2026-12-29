@@ -1953,3 +1953,109 @@ describe("relay: todoMin does not count Todo tasks the queue will not start toda
     expect(plain).toContain("Пополнение: в Todo 1 из 3 (todoMin). Перенеси");
   });
 });
+
+describe("relay: a role that carries the question up is no answer (PLG-125, AUT-11 28.12)", () => {
+  const sys = (body: string, createdAt: string, authorName = "Tasks") => comment({ kind: "system", authorName, body, createdAt });
+  const dir = "agent (dir)";
+  // The AUT-11 case: the executor's question to the owner with urgent, the product passes it up, the director
+  // carries it to the owner's batch, takes urgent off and keeps question.
+  const aut11 = (directorComments: CommentView[], labels = ["question", "task"]) =>
+    task("PLG-11", {
+      status: "on_hold",
+      labels,
+      comments: [
+        comment({ authorName: "agent (exec)", threadId: "exec", body: "Вопрос: владельцу, одной пачкой: 1. вариант (а) или (б) — рекомендую (б)…", createdAt: iso(12 * MIN) }),
+        comment({ authorName: "agent (exec)", threadId: "exec", body: "Срочно: нужен ответ владельца по п. 3.", createdAt: iso(12 * MIN - 500) }),
+        sys("Status changed to On Hold by agent (exec)", iso(12 * MIN - 400), "agent (exec)"),
+        sys("Labels changed to question, task, urgent by agent (exec)", iso(12 * MIN - 400), "agent (exec)"),
+        comment({ authorName: "agent (prod)", threadId: "prod", body: "К директору: срочно — решить может только владелец.", createdAt: iso(11 * MIN) }),
+        ...directorComments,
+      ],
+    });
+
+  it("«Директор: … — в пачку владельцу …» not at the start, question kept → stays On Hold, no new executor, no notice", () => {
+    const t = aut11([
+      comment({ authorName: dir, threadId: "dir", body: "Директор: срочным сообщением владельца не бужу — в пачку владельцу 28.12, 19:00, первым пунктом и отдельной кнопкой. Почему не сразу: до пачки два часа, риск не меняется.", createdAt: iso(10 * MIN) }),
+      sys(`Labels changed to question, task by ${dir}`, iso(10 * MIN - 200), dir),
+    ]);
+    const actions = decide(snap({ tasks: [t] }));
+    expect(of(actions, "setStatus").filter((a) => a.taskId === t.id)).toHaveLength(0);
+    expect(of(actions, "launchExecutor")).toHaveLength(0);
+    expect(of(actions, "notify").filter((n) => n.taskKey === "PLG-11")).toHaveLength(0);
+  });
+
+  it("a director's answer after which the director kept question on an On Hold task is no answer either", () => {
+    const t = aut11([
+      comment({ authorName: dir, threadId: "dir", body: "Директор: это решает владелец, жду его ответа на пачку.", createdAt: iso(10 * MIN) }),
+      sys(`Labels changed to question, task by ${dir}`, iso(10 * MIN - 200), dir),
+    ]);
+    expect(of(decide(snap({ tasks: [t] })), "setStatus").filter((a) => a.taskId === t.id)).toHaveLength(0);
+  });
+
+  it("«Директор: да, делай …» still returns the task to Todo without question; so does an answer with question taken off", () => {
+    const plain = aut11([comment({ authorName: dir, threadId: "dir", body: "Директор: да, делай вариант (б), обратимо.", createdAt: iso(10 * MIN) })], ["question", "task"]);
+    expect(of(decide(snap({ tasks: [plain] })), "setStatus")).toEqual([expect.objectContaining({ taskId: plain.id, status: "todo", removeLabels: ["question"] })]);
+    // The director answered and took urgent off, question too → Todo (the label line no longer has question).
+    const off = aut11([
+      comment({ authorName: dir, threadId: "dir", body: "Директор: да, делай вариант (б).", createdAt: iso(10 * MIN) }),
+      sys(`Labels changed to task by ${dir}`, iso(10 * MIN - 200), dir),
+    ], ["task"]);
+    expect(of(decide(snap({ tasks: [off] })), "setStatus")).toEqual([expect.objectContaining({ taskId: off.id, status: "todo" })]);
+    // Someone else kept the label after the director's answer: the answer still counts.
+    const other = aut11([
+      comment({ authorName: dir, threadId: "dir", body: "Директор: да, делай вариант (б).", createdAt: iso(10 * MIN) }),
+      sys("Labels changed to question, task by agent (other)", iso(9 * MIN), "agent (other)"),
+    ]);
+    expect(of(decide(snap({ tasks: [other] })), "setStatus")).toEqual([expect.objectContaining({ taskId: other.id, status: "todo", removeLabels: ["question"] })]);
+  });
+});
+
+describe("relay: a director's comment while the question waits in the owner's batch is no answer (PLG-204, PLG-171 29.12)", () => {
+  const sys = (body: string, createdAt: string, authorName = "Tasks") => comment({ kind: "system", authorName, body, createdAt });
+  const dir = "agent (dir)";
+  // The PLG-171 chain, anonymised: the question with question on, the director carries it to the batch,
+  // the product refines it («К директору: …», question kept), the director accepts the refinement and
+  // writes that question stays until the owner answers — no label change after it.
+  const plg171 = (after: CommentView[] = []) =>
+    task("PLG-71", {
+      status: "on_hold",
+      labels: ["question", "task"],
+      comments: [
+        comment({ authorName: "agent (exec)", threadId: "exec", body: "Вопрос: владельцу — разрешить токен только на туннели и DNS зоны? Рекомендую «да».", createdAt: iso(30 * MIN) }),
+        sys("Status changed to On Hold by agent (exec)", iso(30 * MIN - 100), "agent (exec)"),
+        sys("Labels changed to question, task by agent (exec)", iso(30 * MIN - 100), "agent (exec)"),
+        comment({ authorName: dir, threadId: "dir", body: "Директор: в пачку владельцу 29.12 — ~10 минут в личном кабинете: туннель, рекомендую «да», вариант (б).", createdAt: iso(20 * MIN) }),
+        comment({ authorName: "agent (prod)", threadId: "prod", body: "К директору: зона владельца без изменений, но просьба стала проще.\n\n- **Что решить, одной строкой для пачки.** «да / нет».\n\nМетку question оставляю, статус не меняю.", createdAt: iso(17 * MIN) }),
+        comment({ authorName: dir, threadId: "dir", body: "Директор: принял уточнение продакта — в пачке 29.12 вопрос идёт одной строкой «да / нет» (агент сам создаёт токен и туннель, вход уже есть), пункт в `inbox/owner-queue.md` записан. Метка question остаётся до ответа владельца.", createdAt: iso(13 * MIN) }),
+        ...after,
+      ],
+    });
+
+  it("«Директор: принял уточнение — в пачке … Метка question остаётся до ответа владельца» → stays On Hold with question, no executor", () => {
+    const t = plg171();
+    const actions = decide(snap({ tasks: [t] }));
+    expect(of(actions, "setStatus").filter((a) => a.taskId === t.id)).toHaveLength(0);
+    expect(of(actions, "launchExecutor")).toHaveLength(0);
+  });
+
+  it("a director's later comment that names no answer is no answer while the batch waits for the owner", () => {
+    const t = plg171([comment({ authorName: dir, threadId: "dir", body: "Директор: напомнил в пачке, жду.", createdAt: iso(5 * MIN) })]);
+    expect(of(decide(snap({ tasks: [t] })), "setStatus").filter((a) => a.taskId === t.id)).toHaveLength(0);
+  });
+
+  it("the same words in other sentences («Принял уточнение. … Метка question остаётся до ответа владельца.») are no answer either", () => {
+    for (const body of [
+      "Директор: принял уточнение продакта. Вопрос идёт одной строкой «да / нет», пункт в `inbox/owner-queue.md` записан. Метка question остаётся до ответа владельца.",
+      "Директор: принял, формулировку поправил.\n\nQuestion оставляю — ждёт ответа владельца.",
+      "**Директор:** учёл. Решение — за владельцем, до ответа владельца задачу не трогаем.",
+    ]) {
+      const t = plg171([comment({ authorName: dir, threadId: "dir", body, createdAt: iso(5 * MIN) })]);
+      expect(of(decide(snap({ tasks: [t] })), "setStatus").filter((a) => a.taskId === t.id), body).toHaveLength(0);
+    }
+  });
+
+  it("the director's own «Директор: да, делай …» after the batch line still returns the task to Todo", () => {
+    const t = plg171([comment({ authorName: dir, threadId: "dir", body: "Директор: да, делай вариант (б) — решаю сам, это обратимо.", createdAt: iso(5 * MIN) })]);
+    expect(of(decide(snap({ tasks: [t] })), "setStatus")).toEqual([expect.objectContaining({ taskId: t.id, status: "todo", removeLabels: ["question"] })]);
+  });
+});
