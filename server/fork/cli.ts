@@ -9,6 +9,7 @@ import { buildQuotaSnapshot, quotaLine, quotaText, readQuotaFile, zerosubInstall
 import { createRelayState, type EventType, type RelayEvent } from "../relay/state";
 import { readZerosubFiles } from "../zerosub-usage";
 import { archiveNow, planText, readArchivePlan } from "./archive";
+import { mergeRunner, resultText } from "./merge-close";
 import { RELAY_EVENT_TYPES, type RelayStatus } from "../../shared/relay-contract";
 
 export const RELAY_HELP = `paseo-tasks relay status [--json]   state of the relay: работает / пауза / спит / нет квоты, agents at work
@@ -26,7 +27,12 @@ paseo-tasks relay preset --task KEY [--json]
                                     for an agent started outside the relay, e.g. on the owner's answer (PLG-39)
 paseo-tasks relay archive [--now] [--json]
                                     the archive's last list (relay.json \`archive\`, PLG-159): closed tasks to hide with their
-                                    workspaces and agents, what stays and why; --now runs a pass first (dry-run only lists)`;
+                                    workspaces and agents, what stays and why; --now runs a pass first (dry-run only lists)
+paseo-tasks relay merge --task KEY [--check] [--no-wait] [--json]
+                                    «влить и закрыть» (PLG-161): a task with the label \`code\` and a worktree — its branch merged
+                                    locally into the base (no force, no push), the project's tests, Done, workspaces archived;
+                                    a conflict or red tests: a comment and the task back to its executor (Todo).
+                                    --check: only whether it can; waits up to 4 min, --no-wait: only starts`;
 
 // Types an agent may write. The relay's own types (launch, verdict, …) are written only by the relay.
 const AGENT_EVENT_TYPES = new Set<EventType>(["duty", "improve", "note"]);
@@ -149,6 +155,32 @@ async function archiveCli(store: TasksApiStore, flag: Flag, wantJson: boolean): 
   return { exitCode: 0, stdout: wantJson ? JSON.stringify(plan) : planText(plan) };
 }
 
+const MERGE_WAIT_MS = 240_000;
+
+// «Влить и закрыть» (PLG-161) in the plugin's process: the same runner as the card's button.
+async function mergeCli(store: TasksApiStore, flag: Flag, wantJson: boolean, invokingThreadId: string | undefined): Promise<CliRunResult> {
+  const key = flag("task")?.trim();
+  if (!key) return fail("relay merge: --task is required");
+  const task = store.tasks.getTaskByKey(key) ?? store.tasks.getTask(key);
+  if (!task) return { exitCode: 1, stdout: "", stderr: `relay merge: no task ${key}` };
+  const runner = mergeRunner();
+  if (!runner) return { exitCode: 1, stdout: "", stderr: "relay merge: it runs in the plugin's process; it is not started here" };
+  if (flag("check") !== undefined) {
+    const check = await runner.check(task.id);
+    const text = check.state === "ready"
+      ? `${task.key}: можно — ${check.merged ? `ветка ${check.branch} уже в ${check.base}, только Done и архив` : `ветка ${check.branch} → ${check.base}, тесты: ${check.tests}`}`
+      : check.state === "running" ? `${task.key}: идёт (${check.step})` : `${task.key}: нельзя — ${check.reason}`;
+    return { exitCode: check.state === "ready" ? 0 : 1, stdout: wantJson ? JSON.stringify(check) : text };
+  }
+  const by = invokingThreadId ? `агент ${invokingThreadId}, CLI` : "CLI";
+  const started = runner.start(task.id, by);
+  if (!started.started) return { exitCode: 1, stdout: "", stderr: `relay merge: ${started.error}` };
+  const wait = flag("no-wait") !== undefined ? 0 : MERGE_WAIT_MS;
+  const result = await Promise.race([started.done, new Promise<null>((r) => setTimeout(() => r(null), wait))]);
+  if (!result) return { exitCode: 0, stdout: wantJson ? JSON.stringify({ started: true }) : `${task.key}: слияние идёт; итог — комментарием в задаче (paseo-tasks relay merge --task ${task.key} --check)` };
+  return { exitCode: result.kind === "merged" ? 0 : 1, stdout: wantJson ? JSON.stringify(result) : resultText(result) };
+}
+
 export function runRelayCli(
   sub: string | undefined,
   wantJson: boolean,
@@ -161,6 +193,7 @@ export function runRelayCli(
   if (sub === "events") return listEvents(store, flag, wantJson);
   if (sub === "preset") return executorPreset(store, flag, wantJson);
   if (sub === "archive") return archiveCli(store, flag, wantJson);
+  if (sub === "merge") return mergeCli(store, flag, wantJson, invokingThreadId);
   const by = invokingThreadId ? `агент ${invokingThreadId}` : "владелец, CLI";
   let status: RelayStatus;
   if (sub === "status") status = relayStatus(store);

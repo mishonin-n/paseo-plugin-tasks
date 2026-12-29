@@ -180,6 +180,7 @@ const boardSchema = z.object({
   labels: z.record(z.string(), z.string()).default({}),
   lead: z.unknown().optional(),
   archive: z.unknown().optional(), // the archive of closed tasks, server/fork/archive.ts (PLG-159)
+  merge: z.unknown().optional(), // «влить и закрыть», server/fork/merge-close.ts (PLG-161)
 });
 
 export const LABEL_KEYS = ["question", "urgent", "approve", "owner", "rework", "rethink", "waiting", "ask-lead", "bug", "task", "epic", "later"] as const;
@@ -201,6 +202,8 @@ const relaySchema = z.object({
   labels: z.record(z.string(), z.string()).default({}),
   // Archive (PLG-159): read and checked by server/fork/archive.ts, so a mistake there does not stop the relay.
   archive: z.unknown().optional(),
+  // «Влить и закрыть» (PLG-161): read and checked by server/fork/merge-close.ts.
+  merge: z.unknown().optional(),
   chains: z.array(chainSchema).default([]),
 }).superRefine((config, ctx) => {
   const ids = new Set<string>();
@@ -239,6 +242,7 @@ function boardToRelay(board: z.infer<typeof boardSchema>): unknown {
     ...(board.skills ? { skills: board.skills } : {}),
     labels: board.labels,
     archive: board.archive,
+    merge: board.merge,
     chains: [{
       id: board.id,
       enabled: board.enabled,

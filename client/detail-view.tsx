@@ -61,6 +61,7 @@ import {
   ThreadLiveStatusBadge,
 } from "./badges";
 import { MenuButton } from "./menu";
+import { MergeCloseCard } from "./merge-close"; // fork: merge and close (FORK.md)
 
 export interface TaskDetailViewProps {
   taskKey: string;
@@ -949,6 +950,8 @@ export function TaskDetailView({
           ) : null}
         </View>
       </View>
+
+      <MergeCloseCard taskId={task.id} theme={theme} />{/* fork: merge and close (FORK.md) */}
 
       {/* Delegate to Agent Card */}
       <View

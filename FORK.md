@@ -160,7 +160,7 @@ Kept: waits (`task_blocks`, `relay_resume`, `relay_waits`, `waiting`), open rela
 open sub-tasks, a sub-task while its epic is on the board, a workspace with a live agent or another task's agent, one
 another task still needs. A kept workspace gets one comment «Архив: не архивировано: …». Each pass writes
 `archive-plan.json` beside relay.json; `paseo-tasks relay archive [--now] [--json]` prints it. `archiveTaskWorkspace` is
-the shared step for «влить и закрыть» (PLG-161). Code: `server/fork/archive.ts`, `server/fork/archived.ts` (the filter and
+the shared step, `archiveTaskNow` (one task, now) is what «влить и закрыть» calls (PLG-161). Code: `server/fork/archive.ts`, `server/fork/archived.ts` (the filter and
 `list --archived`); tests `test/fork-archive.test.ts`.
 
 **Merge points in upstream files**, each marked `// fork: archive (FORK.md)`:
@@ -172,6 +172,30 @@ the shared step for «влить и закрыть» (PLG-161). Code: `server/fo
   `${BLOCKS_HELP}`; one dispatch line `if (isArchivedListCommand(...)) return runArchivedListCli(...)` after the blocks line.
 - `server/bridge.ts`: the import; `...ARCHIVED_MCP_LIST_PROPERTIES` in the `tasks_list` schema;
   `argv.push(...archivedMcpArgs(name, args))` after the ideas line.
+
+## «Влить и закрыть» (PLG-161, branch `feat/merge-close`)
+
+A task with the label `code` (relay.json `merge.label`) and one worktree of its own (its executors' relay runs and
+threads, not reviewers' copies) gets the card «Влить и закрыть» (`client/merge-close.tsx`, RPCs
+`tasks.merge_close_check` / `tasks.merge_close` in `shared/merge-contract.ts`, registered by `startRelay`) and the command
+`paseo-tasks relay merge --task KEY [--check] [--no-wait] [--json]` (design §17.2). It merges the branch locally into the
+base — the task's «База:» line, the relay's record (`relay_runs.base_branch`), the executor preset's base, else
+`merge.repos["<repo folder>"].base`; never a guess — with no force and no push: the base into the branch first when the
+base moved (a conflict is aborted), the tests on that state in the task's worktree (`merge.repos[…].tests`, else
+`npm test` of a package.json with a test script; `testTimeoutMinutes`, 30), then a merge commit into the base — in the
+base's own worktree when it is checked out (it must be clean), else `merge-tree` + `commit-tree` + `update-ref <new> <old>`.
+Then Done and the archive of the task's workspaces and agents at once through the archive's shared step
+(`archiveTaskNow` in `server/fork/archive.ts`); the task stays in Done until the archive pass hides it after `afterDays`.
+A conflict or red tests: the branch as it was (`reset --keep` after the base taken in), a comment with the reason and the
+output's tail, Todo + `rework` and a relay continuation in the same workspace (resume reason `merge`). Nothing is done
+(and nothing changes) without the label, with uncommitted work, an agent at work in the workspace, an open relay run, or
+an unknown base. One merge at a time in the plugin's process; `merge.author` names the merge commit's author when the
+repository has no `user.name`. Code: `server/fork/merge-close.ts`; tests `test/fork-merge-close.test.ts`.
+
+**Merge points in upstream files**, each marked `// fork: merge and close (FORK.md)`:
+
+- `client/detail-view.tsx`: the import of `./merge-close`; `<MergeCloseCard taskId={task.id} theme={theme} />` right
+  before the «Delegate to Agent» card.
 
 ## Unanswered comment in Needs you (PLG-24)
 

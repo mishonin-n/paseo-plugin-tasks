@@ -24,6 +24,8 @@ import { createRelayState, type RelayState, type TurnOutcome } from "./state";
 import { buildQuotaSnapshot, readPaseoUsageList, writeQuotaFile, zerosubInstall } from "./quota";
 import { readZerosubFiles } from "../zerosub-usage";
 import { startArchive } from "../fork/archive";
+import { createMergeRunner, registerMergeRunner } from "../fork/merge-close";
+import { mergeCloseCheckRpc, mergeCloseRpc } from "../../shared/merge-contract";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -337,6 +339,14 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
   // Waits for other tasks for the board's mark (PLG-157).
   server.handle?.(taskBlocksRpc, () => ({ blocks: boardBlocks(deps.store) }));
   registerActiveRelay({ state, summaries, schedule: (delay) => schedule(delay) });
+  // «Влить и закрыть» in the card and `paseo-tasks relay merge` (PLG-161): one merge at a time, relay.json or not.
+  const merges = createMergeRunner({ store: deps.store, domain: deps.domain, getPaseo: deps.getPaseo, ensurePaseo: deps.ensurePaseo, log });
+  registerMergeRunner(merges);
+  server.handle?.(mergeCloseCheckRpc, ({ taskId }) => merges.check(taskId));
+  server.handle?.(mergeCloseRpc, ({ taskId }) => {
+    const started = merges.start(taskId, "кнопка в карточке");
+    return started.started ? { started: true, error: null } : { started: false, error: started.error };
+  });
   const interval = setInterval(() => schedule(0), deps.intervalMs ?? 15 * 60_000);
   // The archive of closed tasks and their workspaces (PLG-159, §17): its own timer, relay.json `archive`.
   const stopArchive = deps.archive === false ? () => {} : startArchive({ store: deps.store, getPaseo: deps.getPaseo, ensurePaseo: deps.ensurePaseo, state, now, log: (m) => log(m) });
@@ -355,6 +365,7 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
     stop() {
       stopped = true;
       registerActiveRelay(null);
+      registerMergeRunner(null);
       if (timer) clearTimeout(timer);
       clearInterval(interval);
       stopArchive();
