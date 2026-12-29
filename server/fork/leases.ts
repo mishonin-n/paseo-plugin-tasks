@@ -37,6 +37,8 @@ export const LEASE_EVENT_TEXT: Record<string, string> = {
   revoked: "отозвано владельцем:",
   cancelled: "ушёл из очереди на",
   lost: "держатель пропал:",
+  cleaned: "убрал после аренды",
+  cleanup_failed: "не смог убрать после аренды",
 };
 
 const NOUNS: Record<string, string> = {

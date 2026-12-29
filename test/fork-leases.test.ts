@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { taskLeaseLines } from "../client/lease-logic";
 import { runTasksCli } from "../server/cli-runner";
 import { createApiStore, createDomainHandlers, NUDGE_MESSAGE, sweepStoppedTasks, type TasksApiStore, type TasksDomain } from "../server/domain";
-import { devicesText, leaseDbPath, leaseWaits, quietReasonOf, readDevices, releaseWithCli, type ReleaseLease } from "../server/fork/leases";
+import { devicesText, LEASE_EVENT_TEXT, leaseDbPath, leaseEventText, leaseWaits, quietReasonOf, readDevices, releaseWithCli, type ReleaseLease } from "../server/fork/leases";
 import { startRelay, type RelayHandle } from "../server/relay";
 import { openTasksDatabase } from "../server/sqlite";
 
@@ -181,6 +181,14 @@ describe("PLG-199: leases of agent-lease in the relay", () => {
   }
 
   const leaseEvents = () => relay!.state.listEvents({ type: "lease" }).map((e) => ({ key: e.taskKey, text: e.text })).reverse();
+
+  it("every event agent-lease writes reads in Russian in the feed — cleaned and cleanup_failed too (PLG-122, PLG-200)", () => {
+    for (const ev of ["queued", "waiting", "taken", "renewed", "released", "expired", "revoked", "cancelled", "lost", "cleaned", "cleanup_failed"])
+      expect(LEASE_EVENT_TEXT[ev], ev).toMatch(/[а-яё]/);
+    const row = { event: "cleaned", label: "PLG-200 · агент", role: "", resource: "android-phone-X1", detail: "остановлено 2 приложения" };
+    expect(leaseEventText(row as never, "телефон")).toBe("PLG-200 · агент: убрал после аренды телефон android-phone-X1 — остановлено 2 приложения");
+    expect(leaseEventText({ ...row, event: "cleanup_failed", detail: "код 1" } as never, "телефон")).toContain("не смог убрать после аренды телефон android-phone-X1 — код 1");
+  });
 
   it("the base path is agent-lease's own, and no base under vitest without AGENT_LEASE_DB", () => {
     expect(leaseDbPath({ AGENT_LEASE_DB: "/x/leases.db" })).toBe("/x/leases.db");
