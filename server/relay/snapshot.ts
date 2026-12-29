@@ -10,6 +10,7 @@ import { CONTINUED_FROM_LABEL } from "./continuation";
 import type { ChainSnapshot, LiveAgent, PresetView, TaskView } from "./model";
 import type { RelayRun, RelayState } from "./state";
 import { describePermission, type RawPermission } from "./permission";
+import { ownerZoneHeldLine } from "./prompts";
 import { dayKey } from "./time";
 
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -117,8 +118,11 @@ function taskView(store: TasksApiStore, task: Task, prefix: string, withComments
   // An epic in In Review waits for its plan's approval: the plan is in the description (PLG-49);
   // an epic In Progress with nothing moving is read against its plan's owner zone (PLG-154).
   // An On Hold task may carry its «Вопрос:» there when it was created on hold (ladder.ts questionRemoved).
-  const withDescription = ((task.status === "in_review" || task.status === "in_progress") && labels.includes(epicLabel)) || task.status === "on_hold";
-  const waitsForOwner = task.status === "on_hold" || labels.some((l) => ownerLabels.includes(l));
+  // A Todo sub-task may wait for the owner's «да» on an item of his zone (PLG-153): its line is in the
+  // description, his answer in its comments.
+  const subTodo = task.status === "todo" && Boolean(task.parentTaskId);
+  const withDescription = ((task.status === "in_review" || task.status === "in_progress") && labels.includes(epicLabel)) || task.status === "on_hold" || subTodo;
+  const waitsForOwner = task.status === "on_hold" || labels.some((l) => ownerLabels.includes(l)) || (subTodo && ownerZoneHeldLine(task.description) !== null);
   // An epic carries its comments: the relay's hand-over («план одобрен», «правки») and its status
   // changes say which step its lead is on (PLG-85).
   withComments ||= waitsForOwner || labels.includes(epicLabel);

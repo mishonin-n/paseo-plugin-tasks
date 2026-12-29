@@ -178,6 +178,10 @@ describe("epic lead: reading", () => {
     // Back in slicing after an answer: the sub-tasks already there are not made again (review round 2).
     expect(slice).toContain("заново не заводи — дорежь только недостающие");
     expect(plan).not.toContain("дорежь");
+    // PLG-153: the owner's zone does not hold the plan; its item is a sub-task with its own line.
+    expect(plan).toContain("Зона владельца: да — п. N");
+    expect(plan).toContain("план утверждает он, и с пунктами зоны владельца");
+    expect(slice).toContain("в её описании отдельной строкой «Зона владельца: п. N — что решает владелец»");
   });
 });
 
@@ -420,19 +424,19 @@ describe("epic lead: an epic In Progress with nothing moving (PLG-154)", () => {
   const director = (body: string, createdAt: string) => comment({ kind: "agent", authorName: "agent (dir)", threadId: "dir", body, createdAt });
   const labelsBy = (list: string, createdAt: string, by: string) => comment({ kind: "system", authorName: by === "Эстафета" ? "Эстафета" : "Tasks", body: `Labels changed to ${list} by ${by}`, createdAt });
   const planRun = (): RelayRun => ({ ...ended(leadRun("plan", { startedAt: iso(26 * HOUR) })), endedAt: iso(26 * HOUR - 3 * MIN) });
-  // Todo → the lead's plan → In Review + approve → «Директор: да» over the owner's zone → the relay's refusal.
+  // Todo → the lead's plan → In Review + approve; nobody answered in the epic (the owner said it to the director).
   const reviewed = (): CommentView[] => [
     statusTo("Todo", iso(27 * HOUR)),
     statusTo("In Review", iso(26 * HOUR - 3 * MIN)),
     labelsBy("approve, epic", iso(26 * HOUR - 2 * MIN), "Эстафета"),
-    director("Директор: да. План одобряю.", iso(22 * HOUR)),
-    relay("Эстафета: «да» директора не одобряет план — в нём пункты зоны владельца:\n- 5. Разовая чистка (зона владельца)", iso(22 * HOUR - MIN)),
   ];
+  const directorYes = () => director("Директор: да. План одобряю.", iso(22 * HOUR));
   // The director, on the owner's word: In Progress by hand, approve off.
-  const byHand = (record: string | null, movedAgo = HOUR): CommentView[] => [
+  // approveOff: the director took approve off — that approves the plan (owner's zone or not, PLG-153).
+  const byHand = (record: string | null, movedAgo = HOUR, approveOff = true): CommentView[] => [
     ...(record ? [director(record, iso(movedAgo + 1000))] : []),
     statusTo("In Progress", iso(movedAgo)),
-    labelsBy("epic", iso(movedAgo), "agent (dir)"),
+    ...(approveOff ? [labelsBy("epic", iso(movedAgo), "agent (dir)")] : []),
   ];
   const stood = (extra: CommentView[], patch: Partial<TaskView> = {}) => epic({ status: "in_progress", description: ZONE, comments: [...reviewed(), ...extra], ...patch });
   const oldSub = () => task("PLG-4", { status: "backlog", parentId: "t-PLG-51", createdAt: iso(40 * HOUR), updatedAt: iso(30 * HOUR) });
@@ -466,20 +470,28 @@ describe("epic lead: an epic In Progress with nothing moving (PLG-154)", () => {
   });
 
   it("the director's «да» on a plan without the owner's zone, approve taken off by hand → the lead slices", () => {
-    const e = epic({ status: "in_progress", description: "## План\n1. Лимит DST\n## Журнал решений", comments: [...reviewed().slice(0, 4), ...byHand(null)] });
+    const e = epic({ status: "in_progress", description: "## План\n1. Лимит DST\n## Журнал решений", comments: [...reviewed(), directorYes(), ...byHand(null)] });
     const actions = decide(snap({ cfg: withProduct(), tasks: [e], taskRuns: runs() }));
     expect(of(actions, "comment")[0]!.body).toMatch(/^Эстафета: план одобрен \(директор\)/);
     expect(launches(actions)).toEqual([expect.objectContaining({ phase: "slice" })]);
   });
 
+  it("PLG-153: the director's «да» on a plan with the owner's zone (PLG-19 on 27.12) → approved, the lead slices", () => {
+    const e = stood([directorYes(), ...byHand(null)]);
+    const actions = decide(snap({ cfg: withProduct(), tasks: [e, oldSub()], taskRuns: runs() }));
+    expect(of(actions, "comment").filter((c) => c.taskId === "t-PLG-51")[0]!.body).toMatch(/^Эстафета: план одобрен \(директор\)/);
+    expect(launches(actions)).toEqual([expect.objectContaining({ taskId: "t-PLG-51", phase: "slice" })]);
+    expect(of(actions, "notify")).toHaveLength(0);
+  });
+
   it("no approval seen → one decision for the director, a line in the feed, no lead; the same key on the next pass", () => {
-    const e = stood(byHand(null));
+    const e = stood(byHand(null, HOUR, false));
     const taskRuns = runs();
     const actions = decide(snap({ cfg: withProduct(), tasks: [e, oldSub()], taskRuns }));
     expect(launches(actions)).toHaveLength(0);
     expect(of(actions, "comment").filter((c) => c.taskId === "t-PLG-51")).toHaveLength(0);
     const notices = of(actions, "notify");
-    expect(notices).toEqual([expect.objectContaining({ channel: "decision", taskKey: "PLG-51", message: expect.stringContaining("эпик в работе без одобренного плана и без подзадач — в плане зона владельца, его «да» не видно") })]);
+    expect(notices).toEqual([expect.objectContaining({ channel: "decision", taskKey: "PLG-51", message: expect.stringContaining("эпик в работе без одобренного плана и без подзадач. Одобрить: «Директор: да» в эпике (пункты зоны владельца план не держат") })]);
     expect(notices[0]!.message).toContain("«Владелец ДД.ММ: да»");
     const line = of(actions, "journal").find((j) => j.taskId === "t-PLG-51" && j.event === "note");
     expect(line?.text).toBe("PLG-51: эпик In Progress 60 мин без ведущего и открытых подзадач — одобренного плана не видно; директору.");
@@ -488,7 +500,7 @@ describe("epic lead: an epic In Progress with nothing moving (PLG-154)", () => {
     expect(of(later, "notify")[0]!.onceKey).toBe(notices[0]!.onceKey);
     expect(of(later, "journal").find((j) => j.event === "note")!.onceKey).toBe(line!.onceKey);
     // «Владелец 28.12 (в разговоре с директором): …» is no record (PLG-132): still the decision.
-    const remark = stood(byHand("Владелец 28.12 (в разговоре с директором): «да» на состав данных."));
+    const remark = stood(byHand("Владелец 28.12 (в разговоре с директором): «да» на состав данных.", HOUR, false));
     expect(of(decide(snap({ cfg: withProduct(), tasks: [remark], taskRuns: runs() })), "notify")).toHaveLength(1);
   });
 

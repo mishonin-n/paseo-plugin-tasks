@@ -1,11 +1,12 @@
 // Lists of questions in the relay (owner 2026-12-27, PLG-49): a question goes up the ladder
 // executor → product → director → owner and is answered at its own step. The code reads the
 // answers of the director and the product like the owner's: a «Вопрос:» task returns to Todo,
-// a result or an epic plan is accepted by the director's «да» (the owner's — if the plan has
-// items of his zone). Pure helpers over the task's comments; decide.ts acts on them.
+// a result or an epic plan is accepted by the director's «да» (an item of the owner's zone in the
+// plan waits for the owner in its own sub-task — owner 28.12, PLG-153). Pure helpers over the
+// task's comments; decide.ts acts on them.
 import type { RelayConfig } from "./config";
 import type { CommentView, TaskView } from "./model";
-import { ladderAnswer, ownerAnswerFor, planOwnerZone, toDirector } from "./prompts";
+import { ladderAnswer, ownerAnswerFor, ownerZoneHeldLine, planOwnerZone, toDirector } from "./prompts";
 
 export const RELAY_AUTHOR_NAME = "Эстафета";
 
@@ -65,8 +66,6 @@ export function leadRunOf(run: { reason: string | null }): { prefix: string; tas
 // The relay's own comments in an epic that hand the next step to its lead (decide.ts, «Epic plan»).
 export const LEAD_APPROVED_LINE = /^Эстафета: план одобрен/;
 export const LEAD_REMARKS_LINE = /^Эстафета: правки к плану/;
-// The relay's comment that the director's «да» does not approve the plan over the owner's zone.
-export const PLAN_OWNER_ZONE_LINE = /^Эстафета: «да» директора не одобряет план/;
 
 export interface UpperAnswer {
   comment: CommentView;
@@ -294,11 +293,11 @@ export function questionText(open: OpenQuestion): string {
 export type PlanDecision =
   // Nobody has answered yet: the plan waits (approve set, one notice).
   | { kind: "wait" }
-  | { kind: "approved"; who: string; commentId: string | null }
+  // Approved. `ownerItems`: the plan's items of the owner's zone (planOwnerZone) — they do not hold
+  // the plan (owner 28.12, AUT-3; PLG-153): each waits for the owner's «да» in its own sub-task.
+  | { kind: "approved"; who: string; commentId: string | null; ownerItems: string[] }
   // Remarks: the lead reworks the plan.
-  | { kind: "remarks"; who: string; commentId: string }
-  // The director said «да», but the plan has items of the owner's zone: the owner decides.
-  | { kind: "owner-zone"; who: string; commentId: string; items: string[] };
+  | { kind: "remarks"; who: string; commentId: string };
 
 // The owner's answer said in a conversation and recorded by the agent he said it to (PLG-132):
 // a comment that starts «Владелец DD.MM: …» — also «Владелец DD.MM HH:MM: …», «Владелец ответил
@@ -330,28 +329,54 @@ export function planDecision(
   relayThreads: ReadonlySet<string> = new Set(),
 ): PlanDecision {
   const zone = planOwnerZone(epic.description ?? "");
-  const answers = (after: string) =>
-    [...upperAnswers(config, tasks, epic, after, "accept"), ...recordedOwnerAnswers(epic, after, relayThreads)].sort((a, b) => a.comment.createdAt.localeCompare(b.comment.createdAt));
-  for (const answer of answers(since)) {
-    if (!isYes(answer.text)) return { kind: "remarks", who: answer.who, commentId: answer.comment.id };
-    if (answer.who === "владелец" || zone.length === 0) return { kind: "approved", who: answer.who, commentId: answer.comment.id };
-    // The director's «да» over the owner's zone: wait for the owner's own answer.
-    const later = answers(answer.comment.createdAt).find((a) => a.who === "владелец");
-    if (!later) return { kind: "owner-zone", who: answer.who, commentId: answer.comment.id, items: zone };
-    return isYes(later.text) ? { kind: "approved", who: "владелец", commentId: later.comment.id } : { kind: "remarks", who: "владелец", commentId: later.comment.id };
-  }
-  // approve taken off: by the owner always; by anyone else only without the owner's zone.
+  const answers = [...upperAnswers(config, tasks, epic, since, "accept"), ...recordedOwnerAnswers(epic, since, relayThreads)].sort((a, b) => a.comment.createdAt.localeCompare(b.comment.createdAt));
+  // The first answer decides: the director's «да» approves the plan with items of the owner's zone
+  // too — those wait for him in their own sub-tasks (ownerZoneHold).
+  const first = answers[0];
+  if (first) return isYes(first.text) ? { kind: "approved", who: first.who, commentId: first.comment.id, ownerItems: zone } : { kind: "remarks", who: first.who, commentId: first.comment.id };
+  // approve taken off by someone other than the relay.
   if (!epic.labels.includes(approveLabel)) {
     let had = false;
     for (const change of labelChanges(epic)) {
       const has = change.labels.includes(approveLabel);
-      if (had && !has && change.at > since && change.author !== RELAY_AUTHOR_NAME && (change.author === "You" || zone.length === 0)) {
-        return { kind: "approved", who: change.author === "You" ? "владелец" : change.author, commentId: null };
+      if (had && !has && change.at > since && change.author !== RELAY_AUTHOR_NAME) {
+        return { kind: "approved", who: change.author === "You" ? "владелец" : change.author, commentId: null, ownerItems: zone };
       }
       had = has;
     }
   }
   return { kind: "wait" };
+}
+
+// A sub-task of an epic with an item of the owner's zone (PLG-153, design §16.2): a line of its
+// description «Зона владельца: п. N — что решает владелец» (prompts.ts ownerZoneHeldLine). It is
+// not given to an executor until the owner's «да» in it: his comment (the bot's button, the app,
+// a «KEY: да» line of a batched answer) or a record «Владелец DD.MM: «…»» by the one he said it to
+// (PLG-132). The newest such answer since the task was made decides; other words keep it held —
+// the director and the lead rework the sub-task (the line «Зона владельца: нет — …» lets it go).
+// null: no held line, or not a sub-task.
+export interface OwnerZoneHold {
+  item: string;
+  // The owner's newest answer in the task, if any.
+  answer: UpperAnswer | null;
+  // true while the task waits for the owner (no answer, or the newest is not «да»).
+  held: boolean;
+}
+
+export function ownerZoneHold(
+  tasks: readonly TaskView[],
+  task: TaskView,
+  isYes: (text: string) => boolean,
+  relayThreads: ReadonlySet<string> = new Set(),
+): OwnerZoneHold | null {
+  if (!task.parentId) return null;
+  const item = ownerZoneHeldLine(task.description);
+  if (!item) return null;
+  const answer =
+    [...ownerAnswers(tasks, task, task.createdAt).map((a) => ({ ...a, who: "владелец" })), ...recordedOwnerAnswers(task, task.createdAt, relayThreads)]
+      .sort((a, b) => a.comment.createdAt.localeCompare(b.comment.createdAt))
+      .at(-1) ?? null;
+  return { item, answer, held: !answer || !isYes(answer.text) };
 }
 
 // The lead's question in the current step of an epic (PLG-85 review rounds 1–2). The lead that can
