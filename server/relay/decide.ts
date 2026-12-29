@@ -8,7 +8,7 @@ import { orphanOf, pastText, sessionsText } from "./orphan";
 import { CLOSED_WITH_DAEMON, closedWithDaemon, isClosedWithDaemon } from "./restart";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "./model";
 import { chatIncoming, isOwnerComment, isQuestionComment, ladderHandoffs, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, LEAD_STEP, leadQuestion, PLAN_OWNER_ZONE_LINE, leadRunOf, ownerAnswers, planDecision, openQuestion, productRunOf, questionKeptBy, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type UrgentStage } from "./ladder";
-import { handoffRunOf, isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST, askLeadHoldText, leadAnswerText, ASK_LEAD_NO_EPIC } from "./prompts";
+import { disputeDecision, handoffRunOf, isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST, askLeadHoldText, leadAnswerText, ASK_LEAD_NO_EPIC } from "./prompts";
 import { allClosedAt, epicInbox, leadAsk, wakes, type LeadItem } from "./epic-run";
 import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
 
@@ -243,6 +243,14 @@ export function decide(s: ChainSnapshot): Action[] {
   // continuation that starts again after the reworking executor was gone (PLG-140).
   const reworkNote = (task: TaskView): string | null =>
     has(task, "rework") ? allRuns(task.id).filter((r) => r.role === "reviewer" && r.outcome === "returned" && r.reportCommentId).at(-1)?.reportCommentId ?? null : null;
+  // A dispute (PLG-194): the last executor or reviewer run is a reviewer's return over maxReworks —
+  // the relay held the task with question and asked the director (onReviewer). Not after a later executor.
+  const inDispute = (task: TaskView): boolean => {
+    const runs = allRuns(task.id).filter((r) => r.role === "executor" || r.role === "reviewer").sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+    const last = runs.at(-1);
+    if (!last || last.role !== "reviewer" || last.outcome !== "returned") return false;
+    return runs.filter((r) => r.role === "reviewer" && r.outcome === "returned").length > chain.limits.maxReworks;
+  };
   // «01:07» today, «2026-12-28 01:07» before: when the daemon started again.
   const restartedAt = () => {
     const at = s.relayStartedAt ?? new Date(now).toISOString();
@@ -1191,6 +1199,26 @@ export function decide(s: ChainSnapshot): Action[] {
         .filter((a) => a.who !== "владелец" && !(task.status === "on_hold" && questionKeptBy(task, a.comment, questionLabel)))
         .at(-1);
       if (!answer) continue;
+      if (inDispute(task)) {
+        // The question was the relay's own after maxReworks returns (PLG-194): the answer is the decision.
+        const choice = disputeDecision(answer.text);
+        if (choice === "accept" && !config.ladder.accept.includes(answer.who)) {
+          journal(`${task.key}: ${answer.who} не принимает результат — «принять как есть» в споре решает директор.`, `dispute-not-accepter:${answer.comment.id}`, "note", task.id);
+          continue;
+        }
+        if (choice === "accept") {
+          setStatus(task, { status: "done", remove: ["question", "rework"] });
+          journal(`${task.key}: спор решён: принято как есть (${answer.who}) — задача в Done.`, `dispute-answer:${answer.comment.id}`, "status", task.id);
+        } else if (choice === "cancel") {
+          setStatus(task, { status: "canceled", remove: ["question", "rework"] });
+          journal(`${task.key}: спор решён: задача отменена (${answer.who}).`, `dispute-answer:${answer.comment.id}`, "status", task.id);
+        } else {
+          setStatus(task, { status: "todo", add: ["rework"], remove: ["question"] });
+          actions.push({ kind: "putResume", resume: { taskId: task.id, reason: "dispute-rework", workspaceId: executorWorkspace(task.id), reportCommentId: executorReport(task.id), note: answer.comment.id } });
+          journal(`${task.key}: спор решён: вернуть на доработку (${answer.who}) — задача в Todo с rework.`, `dispute-answer:${answer.comment.id}`, "status", task.id);
+        }
+        continue;
+      }
       setStatus(task, { status: "todo", remove: ["question"] });
       journal(`${task.key}: ответ (${answer.who}) на вопрос — задача в Todo, question снята.`, `ladder-answer:${answer.comment.id}`, "status", task.id);
     } else if (task.status === "on_hold" && !has(task, "approve")) {
