@@ -113,9 +113,10 @@ const OWNER_WAIT_LABEL_KEYS = ["question", "owner", "approve", "urgent"] as cons
 
 function taskView(store: TasksApiStore, task: Task, prefix: string, withComments: boolean, ownerLabels: readonly string[] = [], epicLabel = "epic"): TaskView {
   const labels = store.tasks.listLabelsForTask(task.id).map((l) => l.name);
-  // An epic in In Review waits for its plan's approval: the plan is in the description (PLG-49).
+  // An epic in In Review waits for its plan's approval: the plan is in the description (PLG-49);
+  // an epic In Progress with nothing moving is read against its plan's owner zone (PLG-154).
   // An On Hold task may carry its «Вопрос:» there when it was created on hold (ladder.ts questionRemoved).
-  const withDescription = (task.status === "in_review" && labels.includes(epicLabel)) || task.status === "on_hold";
+  const withDescription = ((task.status === "in_review" || task.status === "in_progress") && labels.includes(epicLabel)) || task.status === "on_hold";
   const waitsForOwner = task.status === "on_hold" || labels.some((l) => ownerLabels.includes(l));
   // An epic carries its comments: the relay's hand-over («план одобрен», «правки») and its status
   // changes say which step its lead is on (PLG-85).
@@ -132,6 +133,7 @@ function taskView(store: TasksApiStore, task: Task, prefix: string, withComments
     updatedAt: task.updatedAt,
     labels,
     ...(withDescription ? { description: task.description ?? "" } : {}),
+    parentId: task.parentTaskId ?? null,
     stopped: task.attention === "stopped",
     threads: store.tasks.listTaskThreads(task.id).map((t) => ({
       threadId: t.threadId,

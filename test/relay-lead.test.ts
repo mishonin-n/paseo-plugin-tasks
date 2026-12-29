@@ -411,3 +411,119 @@ describe("epic lead: a question in the step", () => {
     expect(launches(decide(snap({ cfg: withProduct(), tasks: [askedEpic(false, [director()])], taskRuns: runs })))).toEqual([expect.objectContaining({ phase: "plan", attempt: 2 })]);
   });
 });
+
+// PLG-154: PLG-19 and PLG-51 on 28.12 — the director moved the epics In Progress by hand on the
+// owner's word and took approve off; no lead, no sub-tasks, nothing in the feed for 13 hours.
+describe("epic lead: an epic In Progress with nothing moving (PLG-154)", () => {
+  const HOUR = 60 * MIN;
+  const ZONE = "## План\n1. Лимит DST\n5. Разовая чистка (зона владельца)\n## Журнал решений";
+  const director = (body: string, createdAt: string) => comment({ kind: "agent", authorName: "agent (dir)", threadId: "dir", body, createdAt });
+  const labelsBy = (list: string, createdAt: string, by: string) => comment({ kind: "system", authorName: by === "Эстафета" ? "Эстафета" : "Tasks", body: `Labels changed to ${list} by ${by}`, createdAt });
+  const planRun = (): RelayRun => ({ ...ended(leadRun("plan", { startedAt: iso(26 * HOUR) })), endedAt: iso(26 * HOUR - 3 * MIN) });
+  // Todo → the lead's plan → In Review + approve → «Директор: да» over the owner's zone → the relay's refusal.
+  const reviewed = (): CommentView[] => [
+    statusTo("Todo", iso(27 * HOUR)),
+    statusTo("In Review", iso(26 * HOUR - 3 * MIN)),
+    labelsBy("approve, epic", iso(26 * HOUR - 2 * MIN), "Эстафета"),
+    director("Директор: да. План одобряю.", iso(22 * HOUR)),
+    relay("Эстафета: «да» директора не одобряет план — в нём пункты зоны владельца:\n- 5. Разовая чистка (зона владельца)", iso(22 * HOUR - MIN)),
+  ];
+  // The director, on the owner's word: In Progress by hand, approve off.
+  const byHand = (record: string | null, movedAgo = HOUR): CommentView[] => [
+    ...(record ? [director(record, iso(movedAgo + 1000))] : []),
+    statusTo("In Progress", iso(movedAgo)),
+    labelsBy("epic", iso(movedAgo), "agent (dir)"),
+  ];
+  const stood = (extra: CommentView[], patch: Partial<TaskView> = {}) => epic({ status: "in_progress", description: ZONE, comments: [...reviewed(), ...extra], ...patch });
+  const oldSub = () => task("PLG-4", { status: "backlog", parentId: "t-PLG-51", createdAt: iso(40 * HOUR), updatedAt: iso(30 * HOUR) });
+  const runs = () => new Map([["t-PLG-51", [planRun()]]]);
+
+  it("the owner's «да» recorded («Владелец DD.MM: …») → the relay's hand-over and the lead slices, a line in the feed", () => {
+    const e = stood(byHand("Владелец 28.12: «да» на правило AUT-3 — пункт зоны владельца не держит весь эпик. Принял: план идёт в работу."));
+    const actions = decide(snap({ cfg: withProduct(), tasks: [e, oldSub()], taskRuns: runs() }));
+    const comments = of(actions, "comment").filter((c) => c.taskId === "t-PLG-51");
+    expect(comments).toHaveLength(1);
+    expect(comments[0]!.body).toMatch(/^Эстафета: план одобрен \(владелец\)/);
+    expect(comments[0]!.body).toContain("режь подзадачи по плану");
+    expect(launches(actions)).toEqual([expect.objectContaining({ taskId: "t-PLG-51", phase: "slice", attempt: 1, presetName: "Product" })]);
+    // The hand-over is acted on before the launch: the run starts after it.
+    expect(actions.findIndex((a) => a.kind === "comment" && a.taskId === "t-PLG-51")).toBeLessThan(actions.findIndex((a) => a.kind === "launchLead"));
+    expect(of(actions, "journal").find((j) => j.taskId === "t-PLG-51" && j.event === "status")?.text).toBe("PLG-51: эпик In Progress 60 мин без ведущего и открытых подзадач, план одобрен (владелец) — ведущий на нарезку.");
+    expect(of(actions, "notify")).toHaveLength(0);
+
+    // Next pass: the hand-over is there and the slicing lead at work → nothing new.
+    const handed = stood([...byHand("Владелец 28.12: «да»."), relay(comments[0]!.body, iso(MIN))]);
+    const slice = leadRun("slice", { startedAt: iso(MIN) });
+    const next = decide(snap({ cfg: withProduct(), tasks: [handed, oldSub()], taskRuns: runs(), openRuns: [slice], live: new Map([[slice.agentId!, agent(slice.agentId!)]]) }));
+    expect(launches(next)).toHaveLength(0);
+    expect(of(next, "comment").filter((c) => c.taskId === "t-PLG-51")).toHaveLength(0);
+    expect(of(next, "notify")).toHaveLength(0);
+  });
+
+  it("the director's «да» on a plan without the owner's zone, approve taken off by hand → the lead slices", () => {
+    const e = epic({ status: "in_progress", description: "## План\n1. Лимит DST\n## Журнал решений", comments: [...reviewed().slice(0, 4), ...byHand(null)] });
+    const actions = decide(snap({ cfg: withProduct(), tasks: [e], taskRuns: runs() }));
+    expect(of(actions, "comment")[0]!.body).toMatch(/^Эстафета: план одобрен \(директор\)/);
+    expect(launches(actions)).toEqual([expect.objectContaining({ phase: "slice" })]);
+  });
+
+  it("no approval seen → one decision for the director, a line in the feed, no lead; the same key on the next pass", () => {
+    const e = stood(byHand(null));
+    const taskRuns = runs();
+    const actions = decide(snap({ cfg: withProduct(), tasks: [e, oldSub()], taskRuns }));
+    expect(launches(actions)).toHaveLength(0);
+    expect(of(actions, "comment").filter((c) => c.taskId === "t-PLG-51")).toHaveLength(0);
+    const notices = of(actions, "notify");
+    expect(notices).toEqual([expect.objectContaining({ channel: "decision", taskKey: "PLG-51", message: expect.stringContaining("эпик в работе без одобренного плана и без подзадач — в плане зона владельца, его «да» не видно") })]);
+    expect(notices[0]!.message).toContain("«Владелец ДД.ММ: да»");
+    const line = of(actions, "journal").find((j) => j.taskId === "t-PLG-51" && j.event === "note");
+    expect(line?.text).toBe("PLG-51: эпик In Progress 60 мин без ведущего и открытых подзадач — одобренного плана не видно; директору.");
+    // Ten minutes later: the same once-keys, so one notice and one line in all.
+    const later = decide(snap({ cfg: withProduct(), tasks: [e, oldSub()], taskRuns, now: NOW + 10 * MIN }));
+    expect(of(later, "notify")[0]!.onceKey).toBe(notices[0]!.onceKey);
+    expect(of(later, "journal").find((j) => j.event === "note")!.onceKey).toBe(line!.onceKey);
+    // «Владелец 28.12 (в разговоре с директором): …» is no record (PLG-132): still the decision.
+    const remark = stood(byHand("Владелец 28.12 (в разговоре с директором): «да» на состав данных."));
+    expect(of(decide(snap({ cfg: withProduct(), tasks: [remark], taskRuns: runs() })), "notify")).toHaveLength(1);
+  });
+
+  it("less than 30 minutes, an open sub-task, an agent at work, question/owner/waiting → nothing", () => {
+    const quiet = (patch: Partial<ChainSnapshot> & { tasks: TaskView[] }) => {
+      const actions = decide(snap({ cfg: withProduct(), taskRuns: runs(), ...patch }));
+      // Other notices (the epic's own question goes up the ladder) are not this rule's.
+      const idle = of(actions, "notify").filter((n) => n.onceKey.startsWith("notify:epic-idle:"));
+      return [...launches(actions), ...idle, ...of(actions, "journal").filter((j) => j.onceKey?.startsWith("epic-idle")), ...of(actions, "comment").filter((c) => c.taskId === "t-PLG-51")];
+    };
+    const record = "Владелец 28.12: «да».";
+    expect(quiet({ tasks: [stood(byHand(record, 20 * MIN))] })).toHaveLength(0);
+    expect(quiet({ tasks: [stood(byHand(null, 20 * MIN))] })).toHaveLength(0);
+    for (const status of ["todo", "in_progress", "in_review", "on_hold"] as const) {
+      expect(quiet({ tasks: [stood(byHand(null)), task("PLG-60", { status, parentId: "t-PLG-51" })] })).toHaveLength(0);
+    }
+    const talking = stood(byHand(null), { threads: [{ threadId: "dir-chat", liveStatus: "running", workspaceId: null, presetName: null, attachedAt: iso(HOUR) }] });
+    expect(quiet({ tasks: [talking], live: new Map([["dir-chat", agent("dir-chat")]]) })).toHaveLength(0);
+    for (const labels of [["epic", "question"], ["epic", "owner"], ["epic", "waiting"]]) {
+      expect(quiet({ tasks: [stood(byHand(null), { labels })] })).toHaveLength(0);
+    }
+  });
+
+  it("sliced, all sub-tasks closed → one decision (the summary is not the relay's yet); the lead's own end is not told twice", () => {
+    const handover = relay("Эстафета: план одобрен (владелец) 2026-12-25. Ведущему: строка в журнал решений, режь подзадачи по плано.", iso(10 * HOUR));
+    const sliced: RelayRun = { ...ended(leadRun("slice", { startedAt: iso(10 * HOUR - MIN) })), endedAt: iso(10 * HOUR - 5 * MIN) };
+    const e = stood([...byHand("Владелец 28.12: «да».", 11 * HOUR), handover]);
+    const subs = [task("PLG-60", { status: "done", parentId: "t-PLG-51", createdAt: iso(10 * HOUR - 3 * MIN), updatedAt: iso(2 * HOUR) })];
+    const actions = decide(snap({ cfg: withProduct(), tasks: [e, ...subs], taskRuns: new Map([["t-PLG-51", [planRun(), sliced]]]) }));
+    expect(launches(actions)).toHaveLength(0);
+    expect(of(actions, "notify")).toEqual([expect.objectContaining({ message: expect.stringContaining("план одобрен (владелец) и нарезан, все подзадачи закрыты") })]);
+    // The slicing lead made nothing: the same notice, «передан ведущему, а подзадач нет».
+    const empty = decide(snap({ cfg: withProduct(), tasks: [e], taskRuns: new Map([["t-PLG-51", [planRun(), sliced]]]) }));
+    expect(of(empty, "notify")[0]!.message).toContain("передан ведущему, а подзадач нет");
+    // A plan lead in this stint that ended without In Review, or a failed lead: their own notices said it.
+    const noPlan = ended(leadRun("plan", { startedAt: iso(50 * MIN), endedAt: iso(40 * MIN) }));
+    const failed = ended(leadRun("slice", { startedAt: iso(50 * MIN), endedAt: iso(40 * MIN) }), "failed");
+    for (const last of [noPlan, { ...failed, endedAt: iso(40 * MIN) }]) {
+      const e2 = stood(byHand(null));
+      expect(of(decide(snap({ cfg: withProduct(), tasks: [e2], taskRuns: new Map([["t-PLG-51", [planRun(), { ...last, endedAt: iso(40 * MIN) }]]]) })), "notify").filter((n) => n.message.includes("без ведущего") || n.message.includes("без одобренного"))).toHaveLength(0);
+    }
+  });
+});

@@ -1635,6 +1635,53 @@ describe("relay flow", () => {
     expect(relay!.state.listEvents({ type: "run" }).filter((e) => e.text.startsWith(`Ведущий эпика ${epic.key} закончил ход`))).toHaveLength(2);
   });
 
+  it("PLG-154: an epic moved In Progress by hand (approve off) on the owner's recorded «да» → after 30 min the relay hands over and the lead slices; without an approval → one decision", async () => {
+    const { project, make } = board();
+    preset("Product", "claude");
+    const epicLabel = store.tasks.createLabel({ projectId: project.id, name: "epic", color: "purple" });
+    const approveLabel = store.tasks.createLabel({ projectId: project.id, name: "approve", color: "gray" });
+    const zone = "## План\n1. API\n2. Выкладка (зона владельца: публичное)\n## Журнал решений";
+    const planned = (title: string) => {
+      const epic = make(title);
+      domain.updateTask({ taskId: epic.id, description: zone, status: "in_review", labelIds: [epicLabel.id, approveLabel.id], authorName: "agent (lead)" });
+      return epic;
+    };
+    const approved = planned("Board alive");
+    const unapproved = planned("Stats dashboard");
+    // An old sub-task in Backlog is not open work (PLG-19 had PLG-4 there).
+    const old = domain.createTask({ projectId: project.id, title: "Old", status: "backlog", parentTaskId: approved.id });
+    if (!old.ok) throw new Error("sub-task");
+    await domain.createComment({ taskId: approved.id, body: "Владелец 28.12: «да» на план.", notify: false, kind: "agent", authorName: "agent (dir)", threadId: "dir" });
+    for (const epic of [approved, unapproved]) domain.updateTask({ taskId: epic.id, status: "in_progress", labelIds: [epicLabel.id], authorName: "agent (dir)" });
+    const inbox = { command: ["inbox", "{taskKey}", "{message}"], batch: false };
+    await writeConfig({ product: { preset: "Product" } }, { notify: { decision: inbox, digest: inbox }, skills: { executor: "relay-executor", reviewer: "relay-reviewer", handoff: "relay-handoff", lead: "ahq-product" } });
+    let shift = 0;
+    start({ now: () => Date.now() + shift });
+    await relay!.reconcileNow();
+    expect(fake.created.filter((c) => c.prompt.includes("Ты — ведущий эпика"))).toHaveLength(0);
+    expect(notices).toHaveLength(0);
+
+    shift = 31 * 60_000;
+    await relay!.reconcileNow();
+    const slicer = fake.created.find((c) => c.prompt.includes(`Ты — ведущий эпика ${approved.key}`))!;
+    expect(slicer).toBeDefined();
+    expect(slicer.prompt).toContain("Шаг: нарезка");
+    expect(store.tasks.listComments(approved.id).some((c) => c.authorName === "Эстафета" && c.body.startsWith("Эстафета: план одобрен (владелец)"))).toBe(true);
+    expect(relay!.state.listEvents({ type: "status" }).some((e) => e.taskKey === approved.key && e.text.includes("ведущий на нарезку"))).toBe(true);
+    expect(fake.created.filter((c) => c.prompt.includes(`Ты — ведущий эпика ${unapproved.key}`))).toHaveLength(0);
+    expect(notices).toEqual([["inbox", unapproved.key, expect.stringContaining("эпик в работе без одобренного плана и без подзадач")]]);
+    expect(relay!.state.listEvents({ type: "note" }).some((e) => e.taskKey === unapproved.key && e.text.includes("одобренного плана не видно"))).toBe(true);
+
+    // The slicing lead ends its turn with a sub-task in Todo: nothing more; the unapproved epic is told once.
+    domain.createTask({ projectId: project.id, title: "API", status: "todo", parentTaskId: approved.id });
+    await turnEnds(slicer.agentId);
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(fake.created.filter((c) => c.prompt.includes("Ты — ведущий эпика"))).toHaveLength(1);
+    // (The idle handoff of this board has its own notice; only the epics' count here.)
+    expect(notices.filter((n) => n[1] === approved.key || n[1] === unapproved.key)).toHaveLength(1);
+  });
+
   it("PLG-49 check 1: a task created straight in On Hold with question → answer, question taken off separately → Todo after reconcile", async () => {
     const { project } = board();
     const question = store.tasks.createLabel({ projectId: project.id, name: "question", color: "gray" });

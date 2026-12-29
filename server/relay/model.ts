@@ -32,8 +32,10 @@ export interface TaskView {
   createdAt: string;
   updatedAt: string;
   labels: string[];
-  // Only for an epic in In Review: its plan (PLG-49).
+  // Only for an epic in In Review or In Progress: its plan (PLG-49, PLG-154).
   description?: string;
+  // The epic this task is a sub-task of (PLG-154); absent or null: a top-level task.
+  parentId?: string | null;
   stopped: boolean;
   // Waits in Todo with `waiting` until this time (PLG-35, relay_waits); absent: no such wait.
   wait?: { until: string; reason: string | null } | null;

@@ -31,6 +31,8 @@ export const WAITS_FOR_PEOPLE = "ждёт людей (On Hold)";
 export const WAITS_FOR_TIME = "ждёт срока";
 // A lead's «Вопрос:» and its label may land a little after the relay saw the turn end (PLG-85).
 const LEAD_QUESTION_SLACK = 5 * MINUTE;
+// An epic In Progress with no open sub-task and no lead this long stands still (PLG-154).
+const EPIC_IDLE_MS = 30 * MINUTE;
 
 export interface QueueItem {
   task: TaskView;
@@ -1330,6 +1332,52 @@ export function decide(s: ChainSnapshot): Action[] {
       continue;
     }
     leadWanted.push({ task, phase, attempt: tried.length + 1, previous: tried.at(-1)?.presetName ?? null });
+  }
+
+  // ── An epic In Progress with nothing moving (PLG-154, design §16) ────
+  // Moved In Progress by hand (the director on the owner's word, approve taken off), sliced into
+  // nothing, or all its sub-tasks closed: no open sub-task, no lead, no agent at work — longer than
+  // EPIC_IDLE_MS. The plan approved (planDecision after its last In Review: «Директор: да» without
+  // the owner's zone, the owner's answer, «Владелец DD.MM: …») and not sliced since → the relay's
+  // hand-over «план одобрен» and the lead slices; else one decision for the director. The feed
+  // has a line in both cases. A lead's own end (no plan, two failures) has its notice already.
+  const OPEN_SUB = new Set<TaskStatus>(["todo", "in_progress", "in_review", "on_hold"]);
+  const wantedLead = new Set(leadWanted.map((w) => w.task.id));
+  for (const task of tasks) {
+    if (task.status !== "in_progress" || !has(task, "epic") || touched.has(task.id) || !inChain(task) || leadOpen.has(task.id) || wantedLead.has(task.id)) continue;
+    if (has(task, "question") || has(task, "owner") || has(task, "waiting") || has(task, "ask-lead")) continue;
+    if (s.openRuns.some((r) => r.taskId === task.id)) continue;
+    if (task.threads.some((t) => { const a = s.live.get(t.threadId); return a ? WORKING.has(a.status) || a.pendingPermissionIds.length > 0 : false; })) continue;
+    const subs = s.tasks.filter((t) => t.parentId === task.id);
+    if (subs.some((t) => OPEN_SUB.has(t.status))) continue;
+    const inProgressAt = lastStatusChange(task, "in_progress")?.at ?? task.updatedAt;
+    const leads = leadRuns.filter((r) => r.taskId === task.id).sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+    const lastLead = leads.at(-1) ?? null;
+    // A lead's turn in this stint that ended without a plan or failed: its own notice said it.
+    if (lastLead && (lastLead.endedAt ?? new Date(now).toISOString()) >= inProgressAt && (lastLead.outcome === "failed" || leadRunOf(lastLead)?.phase === "plan")) continue;
+    const quietSince = [inProgressAt, lastLead?.endedAt ?? lastLead?.startedAt, ...subs.map((t) => t.updatedAt)].filter((at): at is string => Boolean(at)).sort().at(-1)!;
+    if (now - Date.parse(quietSince) < EPIC_IDLE_MS) continue;
+    const since = lastStatusChange(task, "in_review")?.at ?? lastStatusChange(task, "todo")?.at ?? task.createdAt;
+    const plan = planDecision(config, s.tasks, task, since, label("approve"), isOwnerYes, relayThreads);
+    const handedOver = task.comments.some((c) => c.kind === "system" && c.authorName === RELAY_AUTHOR_NAME && c.createdAt >= since && LEAD_APPROVED_LINE.test(c.body));
+    // Sliced: sub-tasks made since the plan and closed since (a Backlog one is not the lead's slicing).
+    const sliced = subs.some((t) => t.createdAt >= since && (t.status === "done" || t.status === "canceled"));
+    const idleFor = `${Math.round((now - Date.parse(quietSince)) / MINUTE)} мин`;
+    const stint = `${task.id}:${inProgressAt}:${lastLead?.id ?? "-"}`;
+    if (plan.kind === "approved" && !handedOver && !sliced) {
+      actions.push({ kind: "comment", taskId: task.id, onceKey: `epic-idle-approved:${task.id}:${since}`, body: `Эстафета: план одобрен (${plan.who}) ${new Date(now).toISOString().slice(0, 10)}${plan.commentId ? `, комментарий ${plan.commentId}` : ""}; эпик стоял In Progress без ведущего и подзадач. Ведущему: строка в журнал решений, режь подзадачи по плану.` });
+      journal(`${task.key}: эпик In Progress ${idleFor} без ведущего и открытых подзадач, план одобрен (${plan.who}) — ведущий на нарезку.`, `epic-idle-approved-line:${task.id}:${since}`, "status", task.id);
+      // The hand-over comment goes first in this pass's actions, so the lead's run starts after it
+      // and the next pass sees this step had its lead.
+      leadWanted.push({ task, phase: "slice", attempt: 1, previous: null });
+      continue;
+    }
+    const why =
+      plan.kind === "approved"
+        ? `план одобрен (${plan.who}) и ${sliced ? "нарезан, все подзадачи закрыты" : "передан ведущему, а подзадач нет"} — посмотри эпик: итог, дорезать или закрыть`
+        : `эпик в работе без одобренного плана и без подзадач${plan.kind === "owner-zone" ? " — в плане зона владельца, его «да» не видно" : plan.kind === "remarks" ? ` — последнее слово по плану — правки (${plan.who})` : ""}. Одобрить: «Директор: да» в эпике (без зоны владельца) или строка «Владелец ДД.ММ: да»; иначе верни эпик в Todo`;
+    journal(`${task.key}: эпик In Progress ${idleFor} без ведущего и открытых подзадач — ${plan.kind === "approved" ? "план одобрен, нарезки нет" : "одобренного плана не видно"}; директору.`, `epic-idle:${stint}`, "note", task.id);
+    decision(task, `${why}.`, `notify:epic-idle:${stint}`);
   }
 
   // ── Owner's decision carried out (PLG-39) ────────────────────────────

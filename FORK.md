@@ -107,6 +107,9 @@ The lead of an epic (PLG-85, design §16.1): an epic in Todo, or one the relay h
 («Эстафета: план одобрен» / «правки к плану»), gets the product of its project as its lead — run role
 `product`, reason `lead:PREFIX:taskId:plan|slice` (`server/relay/ladder.ts`), action `launchLead`; the answer to the
 lead's «Вопрос:» (+ question) asked during its turn on the step starts the step anew (`leadQuestion`).
+An epic In Progress with no open sub-task, no lead and no agent at work for 30 minutes (PLG-154) gets the
+relay's «план одобрен» hand-over and a slicing lead when its plan is approved, else one `decision`; the snapshot
+carries `parentId` and the description of an epic In Progress for it.
 Pause, resume and status live in `server/relay/control.ts` (pause state in `relay_chain_state`,
 relay.json `paused` is only the default). It watches task changes by wrapping methods of the `domain` object at start-up
 (`watchDomain`), so `server/domain.ts` is not edited.
