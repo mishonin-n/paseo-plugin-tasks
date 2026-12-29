@@ -16,6 +16,11 @@ const SEEN_FRESH_MS = 20 * 60_000;
 
 export type Channel = "decision" | "digest";
 
+// Decisions about a state someone made by hand after the earlier notice are not held by it: the
+// hand was the answer. PLG-154: the director moved an epic In Progress on the owner's word instead of
+// answering the plan's notice, and the epic stands — that notice must reach him.
+const UNHELD_DECISIONS = [/^notify:epic-idle:/];
+
 interface Row {
   key: string;
   chain_id: string;
@@ -94,7 +99,7 @@ export async function flushOutbox(deps: FlushDeps): Promise<number | null> {
     const prior = db
       .prepare<[string, string], { at: string | null }>("SELECT max(sent_at) AS at FROM relay_outbox WHERE task_key = ? AND channel = 'decision' AND status = 'sent' AND key <> ?")
       .get(row.task_key, row.key);
-    if (prior?.at && !deps.ownerAnsweredSince(row.task_key, prior.at)) {
+    if (prior?.at && !UNHELD_DECISIONS.some((re) => re.test(row.key)) && !deps.ownerAnsweredSince(row.task_key, prior.at)) {
       mark([row.key], "held");
       deps.event(`Не отправлено: на прошлое сообщение по ${row.task_key} ещё не ответили.`, row.task_key, "notify");
       continue;

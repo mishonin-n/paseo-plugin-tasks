@@ -1653,6 +1653,11 @@ describe("relay flow", () => {
     if (!old.ok) throw new Error("sub-task");
     await domain.createComment({ taskId: approved.id, body: "Владелец 28.12: «да» на план.", notify: false, kind: "agent", authorName: "agent (dir)", threadId: "dir" });
     for (const epic of [approved, unapproved]) domain.updateTask({ taskId: epic.id, status: "in_progress", labelIds: [epicLabel.id], authorName: "agent (dir)" });
+    // The plan's notice of 27.12 was sent and never answered in words (the director moved the epic instead):
+    // it does not hold the notice about the standing epic.
+    initOutbox(store.db);
+    putNotice(store.db, { key: "notify:epic-plan-owner:c-old", chainId: "factory", taskKey: unapproved.key, channel: "decision", text: "нужен «да» владельца" }, Date.now() - 3600_000);
+    store.db.prepare("UPDATE relay_outbox SET status = 'sent', sent_at = ? WHERE key = ?").run(new Date(Date.now() - 3600_000).toISOString(), "notify:epic-plan-owner:c-old");
     const inbox = { command: ["inbox", "{taskKey}", "{message}"], batch: false };
     await writeConfig({ product: { preset: "Product" } }, { notify: { decision: inbox, digest: inbox }, skills: { executor: "relay-executor", reviewer: "relay-reviewer", handoff: "relay-handoff", lead: "ahq-product" } });
     let shift = 0;
