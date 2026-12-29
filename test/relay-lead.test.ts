@@ -523,6 +523,8 @@ describe("epic lead: an epic In Progress with nothing moving (PLG-154)", () => {
     // The slicing lead made nothing: the same notice, «передан ведущему, а подзадач нет».
     const empty = decide(snap({ cfg: withProduct(), tasks: [e], taskRuns: new Map([["t-PLG-51", [planRun(), sliced]]]) }));
     expect(of(empty, "notify")[0]!.message).toContain("передан ведущему, а подзадач нет");
+    expect(of(actions, "journal").find((j) => j.event === "note")?.text).toContain("план одобрен и нарезан, подзадачи закрыты");
+    expect(of(empty, "journal").find((j) => j.event === "note")?.text).toContain("план одобрен и передан ведущему, подзадач нет");
     // A plan lead in this stint that ended without In Review, or a failed lead: their own notices said it.
     const noPlan = ended(leadRun("plan", { startedAt: iso(50 * MIN), endedAt: iso(40 * MIN) }));
     const failed = ended(leadRun("slice", { startedAt: iso(50 * MIN), endedAt: iso(40 * MIN) }), "failed");
