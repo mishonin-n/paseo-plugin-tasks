@@ -76,6 +76,7 @@ import { EpicLine, EpicMark, SubtasksToggle, useEpicBoard } from "./epic-board";
 import { pinEpics } from "./epic-logic"; // fork: epic board (FORK.md)
 import { useWaitMarks, WaitLine } from "./wait-mark"; // fork: wait until (FORK.md)
 import { BlockLine, sinkBlocked, useBlockMarks } from "./block-mark"; // fork: task blocks (FORK.md)
+import { LeaseLine, useDevices } from "./lease-mark"; // fork: leases (FORK.md)
 
 const SORT_LABELS: Readonly<Record<TaskSort, string>> = {
   manual: "Manual",
@@ -305,6 +306,7 @@ function TasksBoardAndListShell({
   const epics = useEpicBoard(tasks, labelById); // fork: epic board (FORK.md)
   const waitMarks = useWaitMarks(); // fork: wait until (FORK.md)
   const blockMarks = useBlockMarks(); // fork: task blocks (FORK.md)
+  const leaseDevices = useDevices(); // fork: leases (FORK.md)
   const tasksByStatus = useMemo(() => {
     const map = new Map<TaskStatus, Task[]>();
     for (const s of TASK_STATUSES) map.set(s, []);
@@ -2037,6 +2039,7 @@ function TasksBoardAndListShell({
                                     <EpicLine task={task} epics={epics} theme={theme} onOpenTask={setSelectedTaskKey} />{/* fork: epic board (FORK.md) */}
                                     <WaitLine task={task} waits={waitMarks} theme={theme} />{/* fork: wait until (FORK.md) */}
                                     <BlockLine task={task} blocks={blockMarks} theme={theme} />{/* fork: task blocks (FORK.md) */}
+                                    <LeaseLine task={task} devices={leaseDevices} theme={theme} />{/* fork: leases (FORK.md) */}
                                     <AgentLine task={task} theme={theme} />
                                     <PlaybookStageLine stage={stageByTask[task.id]} theme={theme} />
 
@@ -2270,6 +2273,7 @@ function TasksBoardAndListShell({
                                       <EpicLine task={task} epics={epics} theme={theme} onOpenTask={setSelectedTaskKey} />{/* fork: epic board (FORK.md) */}
                                       <WaitLine task={task} waits={waitMarks} theme={theme} />{/* fork: wait until (FORK.md) */}
                                       <BlockLine task={task} blocks={blockMarks} theme={theme} />{/* fork: task blocks (FORK.md) */}
+                                      <LeaseLine task={task} devices={leaseDevices} theme={theme} />{/* fork: leases (FORK.md) */}
                                       <AgentLine task={task} theme={theme} />
                                       <PlaybookStageLine stage={stageByTask[task.id]} theme={theme} />
                                     </View>

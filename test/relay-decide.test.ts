@@ -279,6 +279,13 @@ describe("relay: executor runs", () => {
     expect(of(actions, "launchHandoff")).toHaveLength(0); // the report is read on the next pass
   });
 
+  it("PLG-199: Stopped while its agent waits in a lease queue (quiet_reason lease-wait) → not stuck, the run and the slot stay", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-5" });
+    const actions = decide(snap({ tasks: [task("PLG-5", { status: "in_progress", stopped: true, quietReason: "lease-wait" }), task("PLG-6")], openRuns: [r], live: new Map([[r.agentId!, agent(r.agentId!, "idle")]]) }));
+    expect(of(actions, "closeRun")).toHaveLength(0);
+    expect(of(actions, "notify")).toHaveLength(0);
+  });
+
   it("6: a turn ended without a status → after the grace period one «отчитайся» and nudged_at", () => {
     const r = run({ role: "executor", taskId: "t-PLG-5", lastTurn: "completed", lastTurnAt: iso(3 * MIN), turns: 1 });
     const t = task("PLG-5", { status: "in_progress" });

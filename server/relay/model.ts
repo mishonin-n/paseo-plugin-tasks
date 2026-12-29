@@ -39,6 +39,8 @@ export interface TaskView {
   // The epic this task is a sub-task of (PLG-154); absent or null: a top-level task.
   parentId?: string | null;
   stopped: boolean;
+  // Why an In Progress task is quiet and not silent (PLG-199, tasks.quiet_reason): 'lease-wait' — its agent waits in a lease queue.
+  quietReason?: string | null;
   // Waits in Todo with `waiting` until this time (PLG-35, relay_waits); absent: no such wait.
   wait?: { until: string; reason: string | null } | null;
   // Waits for other tasks (PLG-157, task_blocks, server/fork/deps.ts): open blockers, and how the last

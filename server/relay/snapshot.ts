@@ -3,6 +3,7 @@ import { statSync } from "node:fs";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { TasksApiStore } from "../domain";
 import { blocksByTask } from "../fork/deps";
+import { quietReasonOf } from "../fork/leases";
 import type { Project, Task } from "../types";
 import { readZerosubRoom, type ZerosubRoomAccount } from "../zerosub-usage";
 import { labelName, type ChainConfig, type RelayConfig } from "./config";
@@ -136,6 +137,7 @@ function taskView(store: TasksApiStore, task: Task, prefix: string, withComments
     ...(withDescription ? { description: task.description ?? "" } : {}),
     parentId: task.parentTaskId ?? null,
     stopped: task.attention === "stopped",
+    quietReason: task.status === "in_progress" ? quietReasonOf(store, task.id) : null,
     threads: store.tasks.listTaskThreads(task.id).map((t) => ({
       threadId: t.threadId,
       liveStatus: t.liveStatus,

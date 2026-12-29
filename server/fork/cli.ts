@@ -11,8 +11,10 @@ import { readZerosubFiles } from "../zerosub-usage";
 import { archiveNow, planText, readArchivePlan } from "./archive";
 import { mergeRunner, resultText } from "./merge-close";
 import { RELAY_EVENT_TYPES, type RelayStatus } from "../../shared/relay-contract";
+import { devicesText } from "./leases";
 
-export const RELAY_HELP = `paseo-tasks relay status [--json]   state of the relay: работает / пауза / спит / нет квоты, agents at work
+export const RELAY_HELP = `paseo-tasks relay status [--json]   state of the relay: работает / пауза / спит / нет квоты, agents at work,
+                                    «Устройства и браузеры»: who holds each lease of agent-lease, how long is left, the queue
 paseo-tasks relay pause  [--json]   no new launches; agents at work finish their turn
 paseo-tasks relay resume [--json]   launches start again
 paseo-tasks relay event --type duty|improve|note --text "…" [--task KEY] [--json]
@@ -47,6 +49,7 @@ function formatStatus(status: RelayStatus): string {
   }
   if (status.detail) lines.push(status.detail);
   if (status.at) lines.push(`Последний проход: ${status.at}`);
+  lines.push(...devicesText(status.devices ?? null));
   return lines.join("\n");
 }
 

@@ -62,6 +62,7 @@ import {
 } from "./badges";
 import { MenuButton } from "./menu";
 import { MergeCloseCard } from "./merge-close"; // fork: merge and close (FORK.md)
+import { TaskLeasesCard } from "./lease-mark"; // fork: leases (FORK.md)
 
 export interface TaskDetailViewProps {
   taskKey: string;
@@ -952,6 +953,7 @@ export function TaskDetailView({
       </View>
 
       <MergeCloseCard taskId={task.id} theme={theme} />{/* fork: merge and close (FORK.md) */}
+      <TaskLeasesCard task={task} theme={theme} />{/* fork: leases (FORK.md) */}
 
       {/* Delegate to Agent Card */}
       <View

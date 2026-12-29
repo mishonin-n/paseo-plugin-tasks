@@ -7,6 +7,7 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import React, { useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { RELAY_EVENT_TYPES, RELAY_FEED_PERIODS, relayEventsRpc, type RelayFeedEvent } from "../shared/relay-contract";
+import { DevicesSection, useDevices } from "./lease-mark";
 import { eventTone, flattenPages, formatEventTime, MAIN_TYPES, nextCursor, PERIOD_LABELS } from "./relay-feed-logic";
 
 type Period = (typeof RELAY_FEED_PERIODS)[number];
@@ -91,6 +92,7 @@ export function RelayFeedModal({
   onOpenTask?: (taskKey: string) => void;
 }) {
   const listEvents = useRpc(relayEventsRpc);
+  const devices = useDevices();
   const [period, setPeriod] = useState<Period>("24h");
   const [project, setProject] = useState<string | null>(null);
   const [type, setType] = useState<EventType | null>(null);
@@ -124,6 +126,7 @@ export function RelayFeedModal({
     <Modal title="Лента эстафеты" icon={<Icon name="ListTree" size={18} color={theme.colors.foreground} />} open={open} onOpenChange={onOpenChange}>
       <Modal.Content scrollable={false} contentContainerStyle={{ padding: 0, gap: 0 }} style={{ flex: 1 }}>
         <View style={{ flex: 1, minHeight: 360 }}>
+          <DevicesSection devices={devices} theme={theme} onOpenTask={openTask} />
           <View style={{ gap: 8, paddingHorizontal: 12, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: theme.colors.border }}>
             <ChipRow>
               {RELAY_FEED_PERIODS.map((p) => (
