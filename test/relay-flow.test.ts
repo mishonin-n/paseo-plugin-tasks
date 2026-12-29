@@ -989,6 +989,84 @@ describe("relay flow", () => {
     expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
   });
 
+  // PLG-136: the handoff's, the product's (the lead's, the director's) session ZeroSub carried on.
+  it("PLG-136: the handoff stopped on the account's limit and ZeroSub carried it on — no retry beside it, the continuation's run is the handoff's and its «Первой:» the choice", async () => {
+    const { home } = board();
+    const plan = join(tempDir, "goals.md");
+    await writeFile(plan, "# Цели\n");
+    await writeConfig({ planFile: plan });
+    start();
+    await relay!.reconcileNow();
+    const handoffs = () => fake.created.filter((c) => c.prompt.includes("Ты передающий"));
+    const first = handoffs()[0]!;
+    const failed = relay!.state.listOpenRuns().find((r) => r.role === "handoff")!;
+    await turnEnds(first.agentId, null, "failed", CREDIT);
+    fake.agents.get(first.agentId)!.status = "error";
+    const continuation = zeroSubContinues(first, home.key, home.title);
+
+    await relay!.reconcileNow(); // the pass that sees the failure
+    expect(handoffs()).toHaveLength(1); // no retry
+    const runs = relay!.state.listRunsForTask(home.id).filter((r) => r.role === "handoff");
+    expect(runs.map((r) => [r.agentId, r.outcome, r.reason])).toEqual([
+      [first.agentId, "failed", failed.reason],
+      [continuation.id, null, failed.reason],
+    ]);
+    expect(runs[1]).toMatchObject({ role: "handoff", attempt: 1, startedAt: continuation.createdAt });
+    expect(store.tasks.listTaskThreads(home.id).map((t) => t.threadId)).toContain(continuation.id);
+    expect(fake.archivedAgents).not.toContain(first.agentId);
+    expect(relay!.state.listEvents({ type: "launch" }).find((e) => e.text.includes("продолжение сбойной сессии"))!.text).toBe(
+      `${home.key}: продолжение сбойной сессии — агент ${continuation.id} (codex) продолжает передающего ${first.agentId.slice(0, 8)}; это тот же ход, строка «Первой:» — от продолжения, повтор не запускается.`,
+    );
+    await relay!.reconcileNow();
+    expect(handoffs()).toHaveLength(1);
+
+    // Its answer is the handoff's: the run closes with the choice, the continuation goes to the archive.
+    await turnEnds(continuation.id, "Посмотрел план.\nПервой: нет — новых задач нет");
+    await relay!.reconcileNow();
+    expect(relay!.state.listRunsForTask(home.id).at(-1)).toMatchObject({ agentId: continuation.id, outcome: "choice", suggestion: "нет" });
+    expect(fake.archivedAgents).toContain(continuation.id);
+    await relay!.reconcileNow();
+    expect(handoffs()).toHaveLength(1);
+  });
+
+  it("PLG-136: the product stopped on its limit while answering a question and ZeroSub carried it on — no second product, the continuation's run keeps the questions, its answer closes the turn", async () => {
+    const { project, make } = board();
+    preset("Product", "claude");
+    const q = make("Question", "on_hold");
+    const label = store.tasks.createLabel({ projectId: project.id, name: "question", color: "gray" });
+    domain.updateTask({ taskId: q.id, labelIds: [label.id], authorName: "agent (exec)" });
+    await domain.createComment({ taskId: q.id, body: "Вопрос: экспорт в CSV или в XLSX?", notify: false, kind: "agent", authorName: "agent (exec)", threadId: "exec" });
+    await writeConfig({ product: { preset: "Product" } });
+    start();
+    await relay!.reconcileNow();
+    const products = () => fake.created.filter((c) => c.prompt.includes("Ты — продакт PLG"));
+    const first = products()[0]!;
+    const failed = relay!.state.listOpenRuns().find((r) => r.role === "product")!;
+    await turnEnds(first.agentId, null, "failed", CREDIT);
+    fake.agents.get(first.agentId)!.status = "error";
+    const continuation = zeroSubContinues(first, q.key, q.title);
+
+    await relay!.reconcileNow();
+    expect(products()).toHaveLength(1);
+    const runs = relay!.state.listRunsForTask(q.id);
+    expect(runs.map((r) => [r.role, r.agentId, r.outcome, r.reason])).toEqual([
+      ["product", first.agentId, "failed", failed.reason],
+      ["product", continuation.id, null, failed.reason],
+    ]);
+    expect(store.tasks.getTask(q.id)!.status).toBe("on_hold");
+    expect(fake.archivedAgents).not.toContain(first.agentId);
+    expect(relay!.state.listEvents({ type: "error" }).filter((e) => e.text.includes("не справился"))).toEqual([]);
+    await relay!.reconcileNow();
+    expect(products()).toHaveLength(1);
+
+    await agentSays(continuation.id, q.id, "Продакт: CSV, XLSX не нужен.");
+    await turnEnds(continuation.id);
+    await relay!.reconcileNow();
+    expect(relay!.state.listRunsForTask(q.id).at(-1)).toMatchObject({ agentId: continuation.id, outcome: "reported" });
+    expect(fake.archivedAgents).toContain(continuation.id);
+    expect(products()).toHaveLength(1);
+  });
+
   it("PLG-111: the executor stopped with «Ждёт», the product comments with --notify and takes waiting off — the old session is not woken; the queue gives the task out as a continuation in its workspace", async () => {
     const { project, make } = board();
     const work = make("Work", "todo", "high");

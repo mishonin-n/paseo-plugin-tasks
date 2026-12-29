@@ -139,9 +139,13 @@ export type Action =
   // the head it guards pass to the new run) and is attached to the task like an agent the relay
   // started. `turn`: what the continuation's last turn did, read from the agent (no run kept it).
   // `back`: the task was already returned to Todo with its retry — it goes back In Progress, the retry waits.
+  // The product, the lead of an epic, the director and the handoff (PLG-136): the new run takes the
+  // role and the `reason` of the failed one (product:…, lead:…, urgent:…, handoff:plan) — the decider
+  // reads the role's turn from them; the handoff's reports pass to it as to a retry.
   | {
       kind: "adoptContinuation";
-      role: "executor" | "reviewer";
+      role: "executor" | "reviewer" | "handoff" | "product" | "director";
+      reason?: string | null;
       taskId: string;
       agentId: string;
       ofRunId: string;

@@ -5,7 +5,7 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { TasksApiStore, TasksDomain } from "../domain";
 import { join } from "node:path";
 import { copyHeads, createReviewCopy, findReviewTargets, removeReviewCopy, type ReviewCopy } from "../fork/review-copy";
-import { agentLabel } from "./continuation";
+import { agentLabel, roleWho } from "./continuation";
 import { leadRunReason, openQuestion, productRunReason, questionText, URGENT_LINE, urgentRunReason } from "./ladder";
 import { refCommit, resolveTaskBase, reviewBase, taskBaseBranch, worktreeStart } from "../fork/task-base";
 import { reviewSource, taskProjectRoot } from "./review-source";
@@ -121,7 +121,7 @@ function describe(action: Action, snapshot: ChainSnapshot): string {
     case "launchUrgent":
       return `срочно: запустить ${action.stage === "director" ? "директора" : `продакта ${action.prefix}`} «${action.presetName}» на ${key(action.taskId)} (${action.why})`;
     case "adoptContinuation":
-      return `${key(action.taskId)}: продолжение сбойной сессии ${action.role === "reviewer" ? "проверяющего" : "исполнителя"} — агент ${action.agentId.slice(0, 8)} получает свой запуск и привязывается к задаче`;
+      return `${key(action.taskId)}: продолжение сбойной сессии ${roleWho(action.role, action.reason ?? null, "genitive")} — агент ${action.agentId.slice(0, 8)} получает свой запуск и привязывается к задаче`;
     case "attachContinuation":
       return `${key(action.taskId)}: продолжение сбойной сессии агента ${action.ofAgentId.slice(0, 8)} (не эстафеты) — агент ${action.agentId.slice(0, 8)} привязывается к задаче`;
     case "send":
@@ -732,23 +732,27 @@ async function adoptContinuation(action: Extract<Action, { kind: "adoptContinuat
   // Gone before the pass got to it: the next pass looks again.
   if (!current || !agent) return false;
   const reviewer = action.role === "reviewer";
+  const worker = action.role === "executor" || reviewer;
   const before = state.getRun(action.ofRunId);
   const run = state.insertRun({
     chainId: chain.id,
-    role: reviewer ? "reviewer" : "executor",
+    role: action.role,
     taskId: current.id,
     agentId: agent.id,
     workspaceId: action.workspaceId,
     presetName: action.presetName,
     provider: agent.provider ?? null,
     attempt: action.attempt,
-    reason: `continuation:${action.ofRunId}`,
+    // The product, the lead, the director, the handoff (PLG-136): the reason says which turn it is.
+    reason: worker ? `continuation:${action.ofRunId}` : (action.reason ?? null),
     // The work began when ZeroSub started the agent, before the relay knew of it: what it wrote
     // in the task since then is its report's to take.
     ...(agent.createdAt ? { startedAt: agent.createdAt } : {}),
     ...(reviewer ? { headBefore: before?.headBefore ?? null, headRef: before?.headRef ?? null } : {}),
   });
   if (action.turn) state.setRunTurn(run.id, action.turn);
+  // The reports the failed handoff was given are the continuation's now, as a retry's would be.
+  if (action.role === "handoff") state.moveHandedOff(action.ofRunId, run.id);
   if (reviewer && before?.reviewCopy) {
     state.setReviewCopy(run.id, before.reviewCopy);
     state.setReviewCopy(before.id, null);
@@ -764,12 +768,15 @@ async function adoptContinuation(action: Extract<Action, { kind: "adoptContinuat
   journal(
     reviewer
       ? `${current.key}: продолжение сбойной сессии — ${agentLabel(agent)} продолжает проверяющего ${from} в его копии; это та же проверка, вердикт — от продолжения, повтор не запускается.`
-      : `${current.key}: продолжение сбойной сессии — ${agentLabel(agent)} продолжает исполнителя ${from} в том же рабочем месте; задача ${action.back ? "снова в работе" : "не возвращается в Todo"}, повтор не запускается.`,
+      : worker
+        ? `${current.key}: продолжение сбойной сессии — ${agentLabel(agent)} продолжает исполнителя ${from} в том же рабочем месте; задача ${action.back ? "снова в работе" : "не возвращается в Todo"}, повтор не запускается.`
+        : `${current.key}: продолжение сбойной сессии — ${agentLabel(agent)} продолжает ${roleWho(action.role, action.reason ?? null, "genitive")} ${from}; это тот же ход, ${action.role === "handoff" ? "строка «Первой:» — от продолжения" : "ответ — от продолжения"}, повтор не запускается.`,
     undefined,
     { type: "launch", taskId: current.id },
   );
   return;
 }
+
 
 // ZeroSub carried on an agent of the card the relay did not start (PLG-95): the continuation becomes
 // a session of the card, so it is counted as work on the task like the agent it carries on. No run:

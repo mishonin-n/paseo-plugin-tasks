@@ -8,7 +8,8 @@
 // continuation was working. So the relay reads that label: the continuation is the same work.
 import type { LiveAgent } from "./model";
 import { isLimitRefusal, providerKey } from "./provider-limit";
-import type { RelayRun, TurnOutcome } from "./state";
+import { leadRunOf, productRunOf, urgentRunOf } from "./ladder";
+import type { RelayRun, RunRole, TurnOutcome } from "./state";
 
 /** ZeroSub's label on the new agent: the id of the agent whose session it carries on. */
 export const CONTINUED_FROM_LABEL = "zerosub.continued-from";
@@ -22,9 +23,18 @@ const WORKING = new Set(["running", "initializing"]);
  */
 export const CONTINUATION_WAIT_MS = 2 * 60_000;
 
-/** A reviewer's run that stopped on its account's limit less than CONTINUATION_WAIT_MS ago: its copy stays for ZeroSub. */
+/**
+ * Roles whose agent the relay archives when the turn ends, and so keeps a while after a refusal for
+ * the account's limit: the reviewer (PLG-95), the handoff, the product and the lead (PLG-136). The
+ * executor is not archived on a failure; the director never is.
+ */
+export function waitsForContinuation(run: Pick<RelayRun, "role">): boolean {
+  return run.role === "reviewer" || run.role === "handoff" || run.role === "product";
+}
+
+/** A run that stopped on its account's limit less than CONTINUATION_WAIT_MS ago: its agent (a reviewer's copy too) stays for ZeroSub. */
 export function keptForContinuation(run: RelayRun, now: number): boolean {
-  return run.role === "reviewer" && Boolean(run.endedAt) && isLimitRefusal(run) && now - Date.parse(run.endedAt!) < CONTINUATION_WAIT_MS;
+  return waitsForContinuation(run) && Boolean(run.endedAt) && isLimitRefusal(run) && now - Date.parse(run.endedAt!) < CONTINUATION_WAIT_MS;
 }
 
 /** Running or starting its turn, or waiting for a permission. */
@@ -79,4 +89,27 @@ export function turnOf(agent: LiveAgent): { lastTurn: TurnOutcome; lastTurnAt: s
 export function agentLabel(agent: LiveAgent): string {
   const provider = agent.provider ? providerKey(agent.provider) : "";
   return `агент ${agent.id}${provider ? ` (${provider})` : ""}`;
+}
+
+// «продакта PLG», «ведущего эпика (план)», «директора по срочному»: who a run of the relay is, for the feed (PLG-136).
+export function roleWho(role: RunRole, reason: string | null, form: "genitive" | "instrumental"): string {
+  const g = form === "genitive";
+  const urgent = urgentRunOf({ reason });
+  if (urgent) return urgent.stage === "director" ? (g ? "директора по срочному" : "директором по срочному") : `${g ? "продакта" : "продактом"} ${urgent.prefix} по срочному`;
+  const lead = leadRunOf({ reason });
+  if (lead) return `${g ? "ведущего" : "ведущим"} эпика (${lead.phase === "plan" ? "план" : "нарезка"})`;
+  switch (role) {
+    case "reviewer":
+      return g ? "проверяющего" : "проверяющим";
+    case "executor":
+      return g ? "исполнителя" : "исполнителем";
+    case "handoff":
+      return g ? "передающего" : "передающим";
+    case "director":
+      return g ? "директора" : "директором";
+    case "product": {
+      const product = productRunOf({ reason, taskId: "" });
+      return `${g ? "продакта" : "продактом"}${product ? ` ${product.prefix}` : ""}`;
+    }
+  }
 }
