@@ -8,6 +8,7 @@ import type { RelayStatus } from "../../shared/relay-contract";
 import { readRelayConfig, relayConfigPath } from "./config";
 import type { Action } from "./model";
 import { createRelayState, type RelayState } from "./state";
+import { leaseDbPath, readDevices } from "../fork/leases";
 
 export type PassSummary = Extract<Action, { kind: "summary" }> & { at: string };
 
@@ -38,7 +39,9 @@ const LABELS: Record<RelayStatus["state"], string> = {
 
 export function relayStatus(store: TasksApiStore): RelayStatus {
   const loaded = readRelayConfig(store.dataDir);
-  const base = { working: 0, queued: 0, pausedAt: null, pausedBy: null, source: null, detail: null, at: null } as const;
+  // «Устройства и браузеры» (PLG-199): from the lease base, whatever the relay's state.
+  const devices = readDevices(leaseDbPath());
+  const base = { working: 0, queued: 0, pausedAt: null, pausedBy: null, source: null, detail: null, at: null, devices } as const;
   if (loaded.status === "missing") return { ...base, state: "off", label: LABELS.off, paused: false, detail: "нет relay.json" };
   if (loaded.status === "invalid") return { ...base, state: "error", label: LABELS.error, paused: false, detail: loaded.error };
   const chains = loaded.config.chains.filter((c) => c.enabled);
@@ -81,7 +84,7 @@ export function relayStatus(store: TasksApiStore): RelayStatus {
   const kind: RelayStatus["state"] = allPaused ? "paused" : noQuota ? "no-quota" : asleepCount === chains.length ? "asleep" : "running";
   const limit = chains.map((c) => c.limits.launchesPerDay).join("/");
   const detail = kind === "no-quota" ? `лимит запусков на сутки (${limit}) исчерпан` : allPaused && working > 0 ? "работающие доделывают ход" : null;
-  return { state: kind, label: LABELS[kind], paused: allPaused, working, queued, pausedAt, pausedBy, source, detail, at };
+  return { state: kind, label: LABELS[kind], paused: allPaused, working, queued, pausedAt, pausedBy, source, detail, at, devices };
 }
 
 export function setRelayPaused(store: TasksApiStore, paused: boolean, by: string): RelayStatus {

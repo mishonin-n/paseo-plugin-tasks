@@ -292,6 +292,42 @@ deps.ts, the open-row check in `wait-until.ts` `--no-wait` and in the decider's 
   inside `pinEpics(…)` in `tasksByStatus` (and `blockMarks` in its deps); `<BlockLine>` after `<WaitLine>` on board
   cards and in list rows.
 
+## Leases of shared resources (PLG-199, branch `feat/relay-leases`)
+
+The lease layer is the factory's command `agent-lease` (PLG-197, factory `board/scripts/agent-lease.py`; epic PLG-169):
+pueue is the queue, SQLite `~/.local/state/agent-leases/leases.db` (`AGENT_LEASE_DB` — another path) the holder, the term
+and the journal. The plugin only reads that base (`server/fork/leases.ts`, opened read-only for each look) and releases
+leases through the same command (`agent-lease release --id N` as the lease's own holder: `PASEO_AGENT_ID` of the agent,
+`PASEO_TASK_KEY` of its task; `AGENT_LEASE_BIN`, else `~/.local/bin/agent-lease`, else PATH). Under vitest there is no
+base unless `AGENT_LEASE_DB` is set, so the plugin's tests never read the machine's.
+
+- «Устройства и браузеры»: `relayStatus` carries `devices` (resource, type and noun, holders — task, agent, role, how long
+  is left —, the queue in pueue's order; null — no base) for `paseo-tasks relay status [--json]`, the relay's window
+  (`DevicesSection` at the top of `client/relay-feed.tsx`) and the task — board cards and list rows (`LeaseLine`), the
+  open task (`TaskLeasesCard`); `client/lease-mark.tsx`, pure helpers `client/lease-logic.ts`.
+- Events of type `lease` in the feed: `startLeaseWatch` (started by `startRelay`, a look every 30 s and on every
+  `agent.closed`/`agent.archived`) copies the base's journal (`events`: queued, waiting, taken, renewed, released,
+  expired, revoked, cancelled, lost) from where it last read (own table `relay_lease_feed`; the first look starts at the
+  journal's end, a base made anew is read from its start).
+- A task whose agent waits for a resource in the queue is not silent: `guardLeaseWait` wraps
+  `store.tasks.listStoppableTasks` (over the PLG-112 guard): the task is left out of upstream's silence sweep (no nudge,
+  no Stopped; a Stopped one is cleared), gets `tasks.quiet_reason = 'lease-wait'` (cleared when the wait ends) and one
+  feed row «KEY: ждёт телефон <ресурс> (держит KEY2), место N — …» per lease. The snapshot carries `quietReason`, and the
+  decider does not close such an executor as stuck.
+- `agent.closed` / `agent.archived` release the agent's open leases at once (held and queued), with a feed row; the
+  watch's look releases those of agents found closed or archived later (the event missed while the daemon was down);
+  an agent the daemon does not know keeps its leases (their term ends them).
+
+Tests: `test/fork-leases.test.ts` (with the installed `agent-lease` when there is one, its pueue replaced by `true`), the
+PLG-199 case in `test/relay-decide.test.ts`.
+
+**Merge points in upstream files**, each marked `// fork: leases (FORK.md)`:
+
+- `server/schema.ts`: `tasks.quiet_reason` in `FORK_COLUMNS`.
+- `client/screen.tsx`: the import of `./lease-mark`; `useDevices()` after `useBlockMarks()`; `<LeaseLine>` after
+  `<BlockLine>` on board cards and in list rows.
+- `client/detail-view.tsx`: the import of `./lease-mark`; `<TaskLeasesCard>` after `<MergeCloseCard>`.
+
 ## Epics and subtasks on the board (PLG-25, branch `feat/epic-board`)
 
 Subtasks show on the board in their own status columns with their epic (key and title,

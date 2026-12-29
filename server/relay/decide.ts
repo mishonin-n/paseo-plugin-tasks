@@ -406,7 +406,8 @@ export function decide(s: ChainSnapshot): Action[] {
       twoFailures(task, run.id, error);
       return;
     }
-    if (task.stopped) {
+    // An agent waiting in a lease queue (PLG-199, quiet_reason 'lease-wait') is not stuck: the silence sweep leaves it out.
+    if (task.stopped && task.quietReason !== "lease-wait") {
       close(run, "stuck", report());
       actions.push({ kind: "comment", taskId: task.id, onceKey: `stuck:${run.id}`, body: "Эстафета: исполнитель застрял (толчок не помог), место освобождено." });
       digest(task.key, `${task.key} «${task.title}»: исполнитель застрял, место освобождено.`, `notify:stuck:${run.id}`);

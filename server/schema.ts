@@ -270,6 +270,8 @@ const FORK_COLUMNS = [
   { table: "tasks", column: "unanswered_comment_id", definition: "TEXT" },
   // fork: archive (FORK.md) — a closed task archived with its workspaces is hidden, not deleted (PLG-159)
   { table: "tasks", column: "archived_at", definition: "TEXT" },
+  // fork: leases (FORK.md) — why an In Progress task is quiet and not silent: 'lease-wait' while its agent waits in a lease queue (PLG-199)
+  { table: "tasks", column: "quiet_reason", definition: "TEXT" },
 ] as const;
 
 function ensureForkColumns(db: PluginDatabase): void {

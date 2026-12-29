@@ -2,6 +2,37 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
+// «Устройства и браузеры» (PLG-199): the shared resources of agents from the lease base of `agent-lease`
+// (~/.local/state/agent-leases/leases.db, PLG-197) — who holds each one (task and agent), how long is left, the queue.
+export const deviceLeaseSchema = z.object({
+  leaseId: z.number().int(),
+  // The task key of the holder (PASEO_TASK_KEY), «владелец» or «агент без задачи».
+  holderKey: z.string(),
+  agentId: z.string(),
+  role: z.string(),
+  label: z.string(),
+  // Active: when it was taken; queued: when it stood in the queue (ISO).
+  since: z.string(),
+  expiresAt: z.string().nullable(),
+  leftSec: z.number().nullable(),
+  // Place in the queue from 1; null for a holder.
+  position: z.number().int().nullable(),
+});
+
+export const deviceSchema = z.object({
+  resource: z.string(),
+  type: z.string(),
+  // The resource in words: «телефон», «эмулятор», «браузер».
+  noun: z.string(),
+  // How many leases at once; 0 — no limit.
+  parallel: z.number().int(),
+  holders: z.array(deviceLeaseSchema),
+  queue: z.array(deviceLeaseSchema),
+});
+
+export type DeviceLease = z.infer<typeof deviceLeaseSchema>;
+export type Device = z.infer<typeof deviceSchema>;
+
 export const relayStatusSchema = z.object({
   state: z.enum(["off", "error", "running", "paused", "asleep", "no-quota"]),
   label: z.string(),
@@ -15,6 +46,8 @@ export const relayStatusSchema = z.object({
   detail: z.string().nullable(),
   // Time of the last relay pass the counts come from.
   at: z.string().nullable(),
+  // «Устройства и браузеры» (PLG-199); null — no lease base on this machine.
+  devices: z.array(deviceSchema).nullable().optional(),
 });
 
 export type RelayStatus = z.infer<typeof relayStatusSchema>;
@@ -42,7 +75,7 @@ export const relayOpenConfigRpc = defineRpc({
 // Event feed for the board (PLG-83): the same rows as `paseo-tasks relay events`, newest first,
 // one page at a time — `before` is the last row of the previous page.
 export const RELAY_EVENT_TYPES = [
-  "launch", "run", "verdict", "status", "backlog", "choice", "notify", "comment", "send", "owner", "archive", "pause", "sleep", "error", "note", "duty", "improve",
+  "launch", "run", "verdict", "status", "backlog", "choice", "notify", "comment", "send", "owner", "archive", "pause", "sleep", "error", "note", "duty", "improve", "lease",
 ] as const;
 
 export const RELAY_FEED_PERIODS = ["1h", "24h", "7d"] as const;

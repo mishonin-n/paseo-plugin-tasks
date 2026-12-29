@@ -94,7 +94,9 @@ export type EventType =
   | "note"
   // Written by agents with `paseo-tasks relay event` (server/fork/cli.ts): the factory engineer's duty run and daily review.
   | "duty"
-  | "improve";
+  | "improve"
+  // Leases of shared resources (PLG-199, server/fork/leases.ts): taken, renewed, released, expired, revoked, waits in the queue.
+  | "lease";
 
 export interface RelayEvent {
   id: number;

@@ -26,6 +26,7 @@ import { readZerosubFiles } from "../zerosub-usage";
 import { startArchive } from "../fork/archive";
 import { createMergeRunner, registerMergeRunner } from "../fork/merge-close";
 import { mergeCloseCheckRpc, mergeCloseRpc } from "../../shared/merge-contract";
+import { guardLeaseWait, startLeaseWatch, type ReleaseLease } from "../fork/leases";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -45,6 +46,8 @@ export interface RelayDeps {
   log?: (message: string) => void;
   // false: no archive timer (tests of the relay alone).
   archive?: boolean;
+  // The lease base of `agent-lease` (PLG-199, server/fork/leases.ts): path (default `leaseDbPath()`), the release, the poll.
+  leases?: { path?: string | null; release?: ReleaseLease; intervalMs?: number };
 }
 
 export interface RelayHandle {
@@ -312,6 +315,10 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
   const unmarkUnanswered = markUnansweredComments({ store: deps.store, domain: deps.domain, state, log });
   // The silence nudge reaches only an agent the relay runs (PLG-112, §19j).
   const unguardNudge = guardSilenceNudge({ store: deps.store, state, log });
+  // A task whose agent waits in a lease queue is not silent (PLG-199): wraps the guard above.
+  const unguardLeaseWait = guardLeaseWait({ store: deps.store, state, log, path: deps.leases?.path, now });
+  // The lease journal into the feed, quiet reasons, leases of agents gone (PLG-199).
+  const leases = startLeaseWatch({ store: deps.store, state, log, getPaseo: deps.getPaseo, now, path: deps.leases?.path, release: deps.leases?.release, intervalMs: deps.leases?.intervalMs });
   // Waits for other tasks (PLG-157, §15): settled after every change of a task, relay.json or not;
   // installed before the relay's watch, so a reconcile sees the settled board.
   const unwatchBlocks = watchBlocks(deps.store, deps.domain, log);
@@ -325,8 +332,14 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
     server.on("agent.turn_started", () => schedule()),
     server.on("agent.permission_requested", () => schedule()),
     server.on("agent.permission_resolved", () => schedule()),
-    server.on("agent.closed", () => schedule()),
-    server.on("agent.archived", () => schedule()),
+    server.on("agent.closed", async ({ agent }) => {
+      schedule();
+      await leases.releaseAgent(agent.id, "агент завершился (agent.closed)");
+    }),
+    server.on("agent.archived", async ({ agent }) => {
+      schedule();
+      await leases.releaseAgent(agent.id, "агент архивирован (agent.archived)");
+    }),
     server.on("agent.created", () => schedule()),
   ];
   // Board button (fork, FORK.md): status and pause go through the same code as the CLI.
@@ -375,6 +388,8 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
       unmarkUnanswered();
       unguard();
       unguardNudge();
+      unguardLeaseWait();
+      leases.stop();
       for (const off of unsubscribe) {
         if (typeof off === "function") off();
       }
