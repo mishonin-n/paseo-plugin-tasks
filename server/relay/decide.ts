@@ -3,7 +3,7 @@
 import { STATUS_LABELS, TASK_PRIORITIES, type TaskStatus } from "../../shared/constants";
 import { choosePreset, type PresetRequest } from "./choose";
 import { labelName, projectLimit, type LabelKey } from "./config";
-import { agentLabel, continuationOf, continuationsOf, isAtWork, keptForContinuation, turnOf } from "./continuation";
+import { agentLabel, continuationOf, continuationsOf, isAtWork, keptForContinuation, roleWho, turnOf, waitsForContinuation } from "./continuation";
 import { orphanOf, sessionsText } from "./orphan";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "./model";
 import { chatIncoming, isOwnerComment, isQuestionComment, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, leadQuestion, PLAN_OWNER_ZONE_LINE, leadRunOf, ownerAnswers, planDecision, openQuestion, productRunOf, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type UrgentStage } from "./ladder";
@@ -87,6 +87,18 @@ function ownComments(task: TaskView | null | undefined, run: RelayRun): CommentV
   return task.comments.filter(
     (c) => c.createdAt >= run.startedAt && ((c.kind === "agent" && c.threadId === run.agentId) || isUnsignedComment(c)),
   );
+}
+
+// One turn of a role the relay keeps one of at a time (PLG-136): the handoff of the chain, the product
+// of a project on its questions, the lead on its epic, the product or the director on an urgent task.
+function turnKey(run: Pick<RelayRun, "role" | "reason" | "taskId">): string {
+  const urgent = urgentRunOf(run);
+  if (urgent) return `urgent:${urgent.taskId}:${urgent.stage}`;
+  const lead = leadRunOf(run);
+  if (lead) return `lead:${lead.taskId}`;
+  if (run.role === "product") return `product:${productRunOf(run)?.prefix ?? ""}`;
+  if (run.role === "handoff") return "handoff";
+  return `${run.role}:${run.taskId}`;
 }
 
 const priorityRank = (priority: string) => {
@@ -228,12 +240,24 @@ export function decide(s: ChainSnapshot): Action[] {
   // A continuation at work that gets no run: beside a later run of the relay (two agents in one
   // folder) or on a task the queue does not give out.
   const strays: { task: TaskView; agent: LiveAgent }[] = [];
+  // Continuations of the product, the lead, the director and the handoff (PLG-136): adopted in this
+  // pass or at work beside a later run. Not an executor's slot: counted on the board like their roles.
+  const carriedOther: LiveAgent[] = [];
+  const straysOther: LiveAgent[] = [];
+  // The turns carried on in this pass, by the key of their role (turnKey): no retry of them now.
+  const carriedTurns = new Set<string>();
   const adoptContinuation = (ofRun: RelayRun, task: TaskView, agent: LiveAgent, back = false) => {
     touched.add(task.id);
-    carriedOn.push({ task, agent });
+    const worker = ofRun.role === "executor" || ofRun.role === "reviewer";
+    if (worker) carriedOn.push({ task, agent });
+    else {
+      carriedOther.push(agent);
+      carriedTurns.add(turnKey(ofRun));
+    }
     actions.push({
       kind: "adoptContinuation",
-      role: ofRun.role === "reviewer" ? "reviewer" : "executor",
+      role: ofRun.role,
+      ...(worker ? {} : { reason: ofRun.reason }),
       taskId: task.id,
       agentId: agent.id,
       ofRunId: ofRun.id,
@@ -243,6 +267,24 @@ export function decide(s: ChainSnapshot): Action[] {
       turn: turnOf(agent),
       ...(back ? { back: true } : {}),
     });
+  };
+
+  // ZeroSub carried the session of a product, a lead of an epic, the director or the handoff on
+  // (PLG-136): the same turn goes on in the new agent. The run closes failed with its own facts (the
+  // provider's refusal among them) and the continuation gets a run of the same role and reason —
+  // no retry beside it, its answer (comments, «Первой:») is read as the role's. true: carried on.
+  const carriedTurn = (run: RelayRun, agent: LiveAgent | undefined, task: TaskView | undefined): boolean => {
+    const stopped = run.lastTurn === "failed" || agent?.status === "error" || !agent;
+    const next = task && stopped && run.lastTurn !== "canceled" ? continuationOf(s.live, run.agentId) : null;
+    if (!next || !task) return false;
+    if (run.lastTurn === "failed" || agent?.status === "error") {
+      close(run, "failed", { detail: run.lastError ?? "ошибка хода" });
+      limitRefusal(run, task);
+    } else {
+      close(run, "failed", { detail: "сессия закрыта — ход продолжает другой агент" });
+    }
+    adoptContinuation(run, task, next);
+    return true;
   };
 
   // ── Executor runs ────────────────────────────────────────────────────
@@ -526,17 +568,24 @@ export function decide(s: ChainSnapshot): Action[] {
     }
     const fail = (why: string) => {
       close(run, "failed", { detail: why });
-      limitRefusal(run, home);
-      if (agent) archive(run, true);
+      // Stopped on its account's limit: ZeroSub may carry the turn on a moment later (PLG-136). The
+      // agent waits CONTINUATION_WAIT_MS before the archive, and the retry waits for the next pass:
+      // a continuation by then takes the turn over (Continuations of closed runs).
+      const quota = limitRefusal(run, home);
+      if (agent && !quota) archive(run, true);
       // The retry is launched below with the same limits as a first handoff.
       if (run.attempt < 2) {
-        handoffRetryOf = run;
+        if (!quota) handoffRetryOf = run;
         return;
       }
       handoffDone(run, null, false);
       journal(`Передающий не справился: ${why}. Очередь идёт по коду.`, undefined, "error");
       digest(home.key, `передающий упал дважды (${why}), очередь шла по коду.`, `notify:handoff-failed:${run.id}`);
     };
+    if (carriedTurn(run, agent, home)) {
+      handoffOpen = true;
+      return;
+    }
     if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
     if (!agent) return fail("сессия передающего закрыта без ответа");
     if (agent.pendingPermissionIds.length > 0) notifyPermissions(home, agent.pendingPermissionIds);
@@ -633,9 +682,14 @@ export function decide(s: ChainSnapshot): Action[] {
     const turnDone = !agent || (!WORKING.has(agent.status) && agent.pendingPermissionIds.length === 0);
     const fail = (why: string) => {
       close(run, "failed", { detail: why });
-      if (agent) archive(run, false);
+      // On its account's limit the agent waits for ZeroSub's continuation a while (PLG-136).
+      if (agent && !limitRefusal(run, task)) archive(run, false);
       journal(`Продакт ${prefix} не справился: ${why}.`, `product-failed:${run.id}`, "error", run.taskId, run.agentId ?? undefined);
     };
+    if (carriedTurn(run, agent, task)) {
+      productOpen.add(prefix);
+      return;
+    }
     if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
     if (!agent) return fail("сессия продакта закрыта без ответа");
     if (task && agent.pendingPermissionIds.length > 0) notifyPermissions(task, agent.pendingPermissionIds);
@@ -662,9 +716,14 @@ export function decide(s: ChainSnapshot): Action[] {
     const turnDone = !agent || (!WORKING.has(agent.status) && agent.pendingPermissionIds.length === 0);
     const fail = (why: string) => {
       close(run, "failed", { detail: why });
-      if (agent && of.stage === "product") archive(run, false);
+      // On its account's limit the agent waits for ZeroSub's continuation a while (PLG-136).
+      if (agent && of.stage === "product" && !limitRefusal(run, task)) archive(run, false);
       journal(`${who} не справился со срочным ${task?.key ?? ""}: ${why}.`, `urgent-failed:${run.id}`, "error", run.taskId, run.agentId ?? undefined);
     };
+    if (carriedTurn(run, agent, task)) {
+      urgentOpen.add(run.id);
+      return;
+    }
     if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
     if (!agent) return fail("сессия закрыта без ответа");
     if (task && agent.pendingPermissionIds.length > 0) notifyPermissions(task, agent.pendingPermissionIds);
@@ -694,9 +753,14 @@ export function decide(s: ChainSnapshot): Action[] {
     const turnDone = !agent || (!WORKING.has(agent.status) && agent.pendingPermissionIds.length === 0);
     const fail = (why: string) => {
       close(run, "failed", { detail: why });
-      if (agent) archive(run, false);
+      // On its account's limit the agent waits for ZeroSub's continuation a while (PLG-136).
+      if (agent && !limitRefusal(run, task)) archive(run, false);
       journal(`Ведущий эпика ${key} не справился (${step}): ${why}.`, `lead-failed:${run.id}`, "error", run.taskId, run.agentId ?? undefined);
     };
+    if (carriedTurn(run, agent, task)) {
+      leadOpen.add(run.taskId);
+      return;
+    }
     if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
     if (!agent) return fail("сессия ведущего закрыта до конца хода");
     if (task && agent.pendingPermissionIds.length > 0) notifyPermissions(task, agent.pendingPermissionIds);
@@ -785,13 +849,60 @@ export function decide(s: ChainSnapshot): Action[] {
     }
   }
 
-  // A reviewer that stopped on its account's limit kept its agent and its copy for ZeroSub (PLG-95,
-  // onReviewer fail). No continuation came in CONTINUATION_WAIT_MS: they go to the archive now.
+  // The same for the handoff, the product, the lead and the director (PLG-136): the pass that saw the
+  // turn fail came before ZeroSub carried it on. The newest turn of the role failed and none is open:
+  // the continuation gets a run of the same role and reason, the retry does not start. One at work
+  // beside a later run of the role is counted on the board and said once; nothing new starts.
+  const turns = new Map<string, RelayRun[]>();
   for (const run of recentRuns) {
-    if (run.role !== "reviewer" || !run.endedAt || !run.agentId || closed.has(run.id) || !isLimitRefusal(run) || keptForContinuation(run, now)) continue;
+    if (run.role === "executor" || run.role === "reviewer") continue;
+    const k = turnKey(run);
+    turns.set(k, [...(turns.get(k) ?? []), run]);
+  }
+  const strayOtherSeen = new Set<string>();
+  for (const [k, list] of turns) {
+    const sorted = [...list].sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+    const latest = sorted.at(-1)!;
+    const openOne = sorted.find((r) => !r.endedAt && !closed.has(r.id));
+    const task = byId.get(latest.taskId);
+    if (!task || carriedTurns.has(k)) continue;
+    const goesOn = !openOne && latest.endedAt && latest.outcome === "failed" ? continuationOf(s.live, latest.agentId) : null;
+    if (goesOn && !runAgents.has(goesOn.id) && goesOn.status !== "error" && !["done", "canceled"].includes(task.status)) {
+      adoptContinuation(latest, task, goesOn);
+      if (latest.role === "handoff") {
+        handoffOpen = true;
+        handoffRetryOf = null;
+      } else if (urgentRunOf(latest)) urgentOpen.add(latest.id);
+      else if (leadRunOf(latest)) leadOpen.add(latest.taskId);
+      else productOpen.add(productRunOf(latest)?.prefix ?? "");
+      continue;
+    }
+    const who = roleWho(latest.role, latest.reason, "instrumental");
+    for (const run of sorted) {
+      for (const stray of continuationsOf(s.live, run.agentId)) {
+        if (strayOtherSeen.has(stray.id) || runAgents.has(stray.id) || !isAtWork(stray)) continue;
+        strayOtherSeen.add(stray.id);
+        straysOther.push(stray);
+        journal(
+          openOne
+            ? `${task.key}: продолжение сбойной сессии (${agentLabel(stray)}) работает вместе с ${who} эстафеты — два агента на одном ходе; нового запуска нет.`
+            : `${task.key}: продолжение сбойной сессии (${agentLabel(stray)}) работает, а ход ${roleWho(latest.role, latest.reason, "genitive")} закрыт — считаю работой на доске, ничего не запускаю.`,
+          `stray:${stray.id}`,
+          openOne ? "error" : "note",
+          task.id,
+        );
+      }
+    }
+  }
+
+  // A reviewer (PLG-95), a product, a lead or a handoff (PLG-136) that stopped on its account's limit
+  // kept its agent (a reviewer its copy too) for ZeroSub. No continuation came in
+  // CONTINUATION_WAIT_MS: they go to the archive now (the handoff's own workspace with it).
+  for (const run of recentRuns) {
+    if (!waitsForContinuation(run) || !run.endedAt || !run.agentId || closed.has(run.id) || !isLimitRefusal(run) || keptForContinuation(run, now)) continue;
     // Still in error: one woken since (the duty's «продолжай») is at work and stays.
     if (s.live.get(run.agentId)?.status !== "error" || continuationsOf(s.live, run.agentId).length > 0) continue;
-    archive(run, false);
+    archive(run, run.role === "handoff");
   }
 
   // ── In Progress with nobody alive (PLG-110, orphan.ts) ───────────────
@@ -985,7 +1096,8 @@ export function decide(s: ChainSnapshot): Action[] {
     } else {
       if (upperAnswers(config, s.tasks, task, raised.createdAt, "answer").length > 0) continue;
       const product = tried("product", raised.createdAt);
-      if (product.some((r) => r.endedAt === null)) continue; // at work, or ended in this pass
+      // At work, ended in this pass, or carried on by ZeroSub in this pass (PLG-136).
+      if (product.some((r) => r.endedAt === null) || carriedTurns.has(`urgent:${task.id}:product`)) continue;
       const failed = product.filter((r) => r.outcome === "failed");
       if (product.some((r) => r.outcome !== "failed")) why = `продакт ${task.prefix.toUpperCase()} закончил ход без ответа`;
       else if (failed.length >= 2) why = `продакт ${task.prefix.toUpperCase()} дважды не справился`;
@@ -998,7 +1110,7 @@ export function decide(s: ChainSnapshot): Action[] {
     // The director's stage: answered by the director (or the owner) — done.
     if (upperAnswers(config, s.tasks, task, since, "answer").some((a) => a.who !== "продакт")) continue;
     const director = tried("director", since);
-    if (director.some((r) => r.endedAt === null || r.outcome !== "failed")) continue;
+    if (director.some((r) => r.endedAt === null || r.outcome !== "failed") || carriedTurns.has(`urgent:${task.id}:director`)) continue;
     if (director.length >= 2) {
       urgentStuck(task, "director", "директор дважды не справился", director.at(-1)!.startedAt);
       continue;
@@ -1064,8 +1176,9 @@ export function decide(s: ChainSnapshot): Action[] {
     // Only the runs that were given this question (PLG-49 check): a run on another task of the
     // project is not an attempt at this one.
     const tried = productRuns.filter((r) => givenTo(r, prefix, task.id) && r.startedAt >= asked.createdAt);
-    // At work, or finished in this pass (its answers are read on the next one).
-    if (tried.some((r) => r.endedAt === null)) continue;
+    // At work, or finished in this pass (its answers are read on the next one), or its turn carried
+    // on by ZeroSub in this pass (PLG-136).
+    if (tried.some((r) => r.endedAt === null) || (carriedTurns.has(`product:${prefix}`) && tried.length > 0)) continue;
     if (tried.some((r) => r.outcome !== "failed")) {
       decision(task, `продакт ${prefix} не ответил на вопрос — решает директор: ${text}`, `notify:question:${asked.id}`);
       continue;
@@ -1216,7 +1329,7 @@ export function decide(s: ChainSnapshot): Action[] {
   const relayAgents = new Set(s.openRuns.map((r) => r.agentId).filter(Boolean));
   const counted = new Set<string>();
   // Continuations the relay's own runs account for (PLG-94): not taken for an agent's started by hand.
-  const ofRuns = new Set([...carriedOn, ...strays].map((c) => c.agent.id));
+  const ofRuns = new Set([...[...carriedOn, ...strays].map((c) => c.agent.id), ...[...carriedOther, ...straysOther].map((a) => a.id)]);
   const atWorkOn = (task: TaskView) => {
     chainWorking += 1;
     busy.add(task.id);
@@ -1266,7 +1379,10 @@ export function decide(s: ChainSnapshot): Action[] {
     busy.add(task.id);
     if (task.status !== "in_review") foreignWriters.set(task.prefix.toUpperCase(), (foreignWriters.get(task.prefix.toUpperCase()) ?? 0) + 1);
   }
-  const boardWorking = () => s.boardWorkingElsewhere + chainWorking + (handoffOpen ? 1 : 0) + productOpen.size + urgentOpen.size + leadOpen.size;
+  // A continuation of a product, a lead, the director or the handoff at work beside a run of its role
+  // (PLG-136): one more agent on the board, though not an executor's slot.
+  const strayTurns = straysOther.filter(isAtWork).length;
+  const boardWorking = () => s.boardWorkingElsewhere + chainWorking + (handoffOpen ? 1 : 0) + productOpen.size + urgentOpen.size + leadOpen.size + strayTurns;
 
   // A launch held because its provider is out and the role has no other provider's preset (PLG-80):
   // said once a day per task (or role), the launch waits.
