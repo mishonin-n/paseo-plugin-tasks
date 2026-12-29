@@ -315,6 +315,32 @@ describe("relay flow", () => {
     expect(retry.prompt).toContain("Повтор: прошлый запуск передающего не удался");
   });
 
+  it("PLG-137: the retry of a handoff woken by an owner reply gets the same reply, though the first launch moved the cursor", async () => {
+    const { make } = board();
+    const asked = make("Question", "on_hold");
+    make("Ready");
+    await writeConfig();
+    start();
+
+    await relay!.reconcileNow(); // sets the owner cursor
+    expect(fake.created.filter((c) => c.prompt.includes("Ты передающий"))).toHaveLength(0);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await domain.createComment({ taskId: asked.id, body: "Делай вариант А", notify: false, kind: "user", authorName: "You" });
+
+    await relay!.reconcileNow();
+    const first = fake.created.filter((c) => c.prompt.includes("Ты передающий")).at(-1)!;
+    expect(first.prompt).toContain(`Ответил владелец: ${asked.key} (ниже).`);
+    expect(first.prompt).toContain("Делай вариант А");
+
+    await turnEnds(first.agentId, null, "failed");
+    await relay!.reconcileNow(); // closes the failed handoff and starts its retry
+    const retry = fake.created.filter((c) => c.prompt.includes("Ты передающий")).at(-1)!;
+    expect(retry.agentId).not.toBe(first.agentId);
+    expect(retry.prompt).toContain("Повтор: прошлый запуск передающего не удался");
+    expect(retry.prompt).toContain(`Ответил владелец: ${asked.key} (ниже).`);
+    expect(retry.prompt).toContain(`Владелец ответил (разбери по навыку, шаг «Ответы владельца»):\n### ${asked.key} (on_hold)\nДелай вариант А`);
+  });
+
   it("60, 61, 63: Todo below todoMin → the handoff refills from Backlog; picks go to the feed, no second wake-up", async () => {
     const { home, make } = board();
     const pick = make("Important");

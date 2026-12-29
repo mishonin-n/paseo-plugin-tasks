@@ -256,6 +256,22 @@ export interface HandoffPromptInput {
 // The reason of a handoff run woken by a changed plan (relay_runs.reason), read back by its retry.
 export const HANDOFF_PLAN_REASON = "handoff:plan";
 
+// What woke a handoff run, kept in relay_runs.reason for its retry (PLG-70, PLG-137): its first
+// launch moves planMtimeSeen and ownerSeen, so the retry reads the plan and the owner's replies
+// (comment ids) from here. «handoff:plan», «handoff:owner=c1,c2», «handoff:plan;owner=c1,c2».
+export function handoffRunReason(wake: { planChanged?: boolean; ownerReplies?: readonly string[] }): string | null {
+  const replies = wake.ownerReplies ?? [];
+  if (!wake.planChanged && replies.length === 0) return null;
+  if (replies.length === 0) return HANDOFF_PLAN_REASON;
+  return `handoff:${wake.planChanged ? "plan;" : ""}owner=${replies.join(",")}`;
+}
+
+export function handoffRunOf(run: { reason: string | null } | null): { planChanged: boolean; ownerReplies: string[] } {
+  const match = /^handoff:(plan)?(?:;?owner=(.*))?$/.exec(run?.reason ?? "");
+  if (!match) return { planChanged: false, ownerReplies: [] };
+  return { planChanged: match[1] === "plan", ownerReplies: (match[2] ?? "").split(",").map((id) => id.trim()).filter(Boolean) };
+}
+
 // Why the handoff was launched (PLG-70): 27.12 a handoff woken by a changed plan was not told so and
 // did not open the plan. Each reason the code woke it for is named, the changed plan first.
 export function handoffReasons(input: HandoffPromptInput): string[] {
