@@ -15,6 +15,7 @@ import {
 import { initializeTasksSchema } from "./schema";
 import { markLowerBound } from "./fork/turn-mark"; // fork: turn marks (FORK.md)
 import { UNANSWERED_ATTENTION, UNANSWERED_COMMENT_SQL } from "./fork/unanswered"; // fork: unanswered comment (FORK.md)
+import { ARCHIVED_HIDDEN_SQL } from "./fork/archived"; // fork: archive (FORK.md)
 import type { PluginDatabase } from "./sqlite";
 import type {
   Attachment,
@@ -1084,6 +1085,7 @@ export function createTasksStore(db: PluginDatabase) {
       // Proposed ideas stay out of the board until the user accepts them.
       clauses.push("t.idea = 0");
     }
+    clauses.push(ARCHIVED_HIDDEN_SQL); // fork: archive (FORK.md)
     if (filters.parentTaskId !== undefined) {
       if (filters.parentTaskId === null) {
         clauses.push("t.parent_task_id IS NULL");

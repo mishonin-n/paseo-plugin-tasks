@@ -1,0 +1,402 @@
+// Fork tests (FORK.md): the archive of closed tasks and their workspaces (PLG-159, design §17, §20 п. 50–58).
+// Real SQLite store, a fake Paseo daemon and real git repositories for worktrees.
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { runTasksCli } from "../server/cli-runner";
+import { createApiStore, createDomainHandlers, type TasksApiStore, type TasksDomain } from "../server/domain";
+import { archiveSettings, archiveTaskWorkspace, planAndArchive, planText, runArchivePass, type ArchiveSettings } from "../server/fork/archive";
+import { parseRelayConfig, type RelayConfig } from "../server/relay/config";
+import { createRelayState, type RelayState } from "../server/relay/state";
+import { ensureBlocksTable } from "../server/fork/deps";
+import { openTasksDatabase } from "../server/sqlite";
+
+type Agent = { id: string; status: string; workspaceId: string | null; updatedAt: string; archivedAt: string | null; pendingPermissions: unknown[]; title?: string };
+type Ws = { kind: string; dir: string; archived: boolean; activityAt: string | null; pinnedAt?: string | null; branch?: string };
+
+const DAY = 86_400_000;
+const NOW = Date.parse("2026-12-29T09:00:00.000Z");
+const OLD = new Date(NOW - 10 * DAY).toISOString();
+
+function fakePaseo() {
+  const agents = new Map<string, Agent>();
+  const workspaces = new Map<string, Ws>();
+  const archivedAgents: string[] = [];
+  const archivedWorkspaces: string[] = [];
+  const refuse = new Map<string, string>();
+  const paseo = {
+    workspaces: {
+      ref: (id: string) => ({
+        refresh: async () => {
+          const ws = workspaces.get(id);
+          if (!ws) return null;
+          return { id, workspaceDirectory: ws.dir, projectRootPath: ws.dir, workspaceKind: ws.kind, name: ws.branch ?? "ws", title: null, worktreeSlug: ws.branch ?? null, archivingAt: null, archivedAt: ws.archived ? OLD : null, status: "done", activityAt: ws.activityAt, pinnedAt: ws.pinnedAt ?? null, gitRuntime: ws.branch ? { currentBranch: ws.branch } : null };
+        },
+      }),
+      list: async () => ({
+        entries: [...workspaces.entries()].filter(([, ws]) => !ws.archived).map(([id, ws]) => ({ id, workspaceDirectory: ws.dir, projectRootPath: ws.dir, workspaceKind: ws.kind, name: "ws", title: null, archivingAt: null, status: "done", activityAt: ws.activityAt, pinnedAt: ws.pinnedAt ?? null })),
+        pageInfo: { hasMore: false, nextCursor: null },
+      }),
+      archive: async (id: string) => {
+        const why = refuse.get(id);
+        if (why) return { requestId: "r", workspaceId: id, archivedAt: null, error: why };
+        archivedWorkspaces.push(id);
+        const ws = workspaces.get(id);
+        if (ws) ws.archived = true;
+        return { requestId: "r", workspaceId: id, archivedAt: new Date(NOW).toISOString(), error: null };
+      },
+    },
+    agents: {
+      list: async () => ({ entries: [...agents.values()].map((agent) => ({ agent })), pageInfo: { hasMore: false, nextCursor: null } }),
+      ref: (id: string) => ({
+        archive: async () => {
+          const agent = agents.get(id);
+          if (agent) agent.archivedAt = new Date(NOW).toISOString();
+          archivedAgents.push(id);
+          return { archivedAt: new Date(NOW).toISOString() };
+        },
+      }),
+    },
+  };
+  return { paseo, agents, workspaces, archivedAgents, archivedWorkspaces, refuse };
+}
+
+function git(dir: string, ...args: string[]): string {
+  return execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { encoding: "utf8" });
+}
+
+describe("PLG-159: archive of closed tasks and their workspaces", () => {
+  let dir: string;
+  let store: TasksApiStore;
+  let domain: TasksDomain;
+  let state: RelayState;
+  let fake: ReturnType<typeof fakePaseo>;
+  let config: RelayConfig;
+  let n = 0;
+
+  const board = { version: 2, id: "factory", mode: "live", projects: ["PLG"], homeTask: "PLG-1", presets: { executor: "Dev", reviewers: ["Review"], handoff: "Handoff" } };
+
+  function parse(extra: Record<string, unknown> = {}): RelayConfig {
+    const loaded = parseRelayConfig(JSON.stringify({ ...board, ...extra }));
+    if (loaded.status !== "ok") throw new Error(loaded.status === "invalid" ? loaded.error : "missing");
+    return loaded.config;
+  }
+
+  const settings = (over: Partial<ArchiveSettings> = {}): ArchiveSettings => {
+    const parsed = archiveSettings({ archive: { afterDays: 3, untrackedAfterDays: 7, ...over } });
+    if (parsed.status !== "ok") throw new Error("settings");
+    return parsed.settings;
+  };
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "tasks-archive-"));
+    store = createApiStore(openTasksDatabase(join(dir, "tasks.db")), dir);
+    domain = createDomainHandlers(store, () => null);
+    state = createRelayState(store.db);
+    ensureBlocksTable(store.db);
+    fake = fakePaseo();
+    config = parse();
+    n = 0;
+    const project = domain.createProject({ name: "PLG", prefix: "PLG", color: "blue", linkedBbProjectId: "prj_demo" }).project;
+    // PLG-1: the chain's home.
+    domain.createTask({ projectId: project.id, title: "Дом", status: "backlog" });
+  });
+
+  afterEach(async () => {
+    store.db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  function projectId() {
+    return store.tasks.listProjects()[0]!.id;
+  }
+
+  // A task in `status`, last touched `at` (its comments too).
+  function card(status: "done" | "canceled" | "todo" | "in_progress" = "done", at = OLD, extra: { parentTaskId?: string; title?: string } = {}) {
+    const created = domain.createTask({ projectId: projectId(), title: extra.title ?? `Задача ${++n}`, status, ...(extra.parentTaskId ? { parentTaskId: extra.parentTaskId } : {}) });
+    if (!created.ok) throw new Error("task");
+    age(created.task.id, at);
+    return created.task;
+  }
+
+  function age(taskId: string, at = OLD) {
+    store.db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?").run(at, taskId);
+    store.db.prepare("UPDATE comments SET created_at = ? WHERE task_id = ?").run(at, taskId);
+  }
+
+  // A workspace with an agent of the task in it (a thread of the card).
+  function session(taskId: string, ws: Partial<Ws> & { kind?: string } = {}, agent: Partial<Agent> = {}) {
+    const id = `ws-${++n}`;
+    fake.workspaces.set(id, { kind: "directory", dir, archived: false, activityAt: OLD, ...ws });
+    const agentId = agent.id ?? `agent-${++n}`;
+    fake.agents.set(agentId, { id: agentId, status: "idle", workspaceId: id, updatedAt: OLD, archivedAt: null, pendingPermissions: [], ...agent });
+    store.tasks.upsertTaskThread({ taskId, threadId: agentId, workspaceId: id, presetName: "Dev", title: "t", liveStatus: "completed" });
+    age(taskId);
+    return { workspaceId: id, agentId };
+  }
+
+  const pass = (over: Partial<ArchiveSettings> = {}) => planAndArchive({ store, paseo: fake.paseo as never, config, settings: settings(over), state, now: NOW });
+  const archivedAt = (taskId: string) => store.db.prepare<[string], { archived_at: string | null }>("SELECT archived_at FROM tasks WHERE id = ?").get(taskId)!.archived_at;
+  const board_ = () => domain.listTasks({ limit: 100 }).tasks.map((t) => t.key);
+
+  async function repo() {
+    const root = join(dir, `repo-${++n}`);
+    await mkdir(root);
+    execFileSync("git", ["init", "-q", "-b", "main", root]);
+    await writeFile(join(root, "a.txt"), "a\n");
+    git(root, "add", ".");
+    git(root, "commit", "-qm", "init");
+    return root;
+  }
+
+  async function worktree(root: string, branch: string, merged: boolean) {
+    const path = join(dir, `wt-${++n}`);
+    git(root, "worktree", "add", "-q", "-b", branch, path, "main");
+    // Content of its own: two branches with the same change in the same second would be one commit.
+    await writeFile(join(path, `${branch.replace(/\W/g, "-")}.txt`), `${branch}\n`);
+    git(path, "add", ".");
+    git(path, "commit", "-qm", "work");
+    if (merged) git(root, "merge", "-q", "--no-ff", "-m", "merge", branch);
+    return path;
+  }
+
+  it("settings: no section — off; a section without mode — dry-run; a mistake is named, the relay still reads", () => {
+    expect(archiveSettings(parse())).toEqual({ status: "off" });
+    const on = archiveSettings(parse({ archive: {} }));
+    expect(on.status === "ok" && on.settings).toMatchObject({ mode: "dry-run", afterDays: 3, untrackedAfterDays: 7, intervalMinutes: 15 });
+    expect(archiveSettings(parse({ archive: { mode: "off" } }))).toEqual({ status: "off" });
+    const bad = archiveSettings(parse({ archive: { mode: "now" } }));
+    expect(bad.status).toBe("invalid");
+    expect(bad.status === "invalid" && bad.error).toContain("archive.mode");
+  });
+
+  it("58: dry-run only lists — nothing archived, the task stays on the board", async () => {
+    const task = card("done");
+    const { workspaceId, agentId } = session(task.id);
+    const plan = await pass({ mode: "dry-run" });
+    const entry = plan.tasks.find((t) => t.key === task.key)!;
+    expect(entry.action).toBe("hide");
+    expect(entry.workspaces).toEqual([expect.objectContaining({ workspaceId, outcome: "ready", agentIds: [agentId] })]);
+    expect(fake.archivedAgents).toEqual([]);
+    expect(fake.archivedWorkspaces).toEqual([]);
+    expect(archivedAt(task.id)).toBeNull();
+    expect(board_()).toContain(task.key);
+    expect(planText(plan)).toContain(`${task.key} done`);
+  });
+
+  it("50, 55: Done longer than afterDays — agents and the local workspace archived without a branch check, task hidden; list --archived shows it", async () => {
+    const task = card("done");
+    const { workspaceId, agentId } = session(task.id);
+    const canceled = card("canceled");
+    const plan = await pass({ mode: "live" });
+    expect(fake.archivedAgents).toContain(agentId);
+    expect(fake.archivedWorkspaces).toEqual([workspaceId]);
+    expect(archivedAt(task.id)).toBe(new Date(NOW).toISOString());
+    expect(archivedAt(canceled.id)).not.toBeNull();
+    expect(plan.totals).toMatchObject({ hide: 2, workspaces: 1 });
+    expect(board_()).not.toContain(task.key);
+    expect(board_()).not.toContain(canceled.key);
+    // Not deleted: show finds it, list --archived lists it.
+    expect(domain.getTask({ taskId: task.id }).task?.key).toBe(task.key);
+    const listed = await runTasksCli(["list", "--archived", "--json"], store, domain);
+    expect(JSON.parse(listed.stdout).tasks.map((t: { key: string }) => t.key).sort()).toEqual([task.key, canceled.key].sort());
+    const text = await runTasksCli(["list", "--archived"], store, domain);
+    expect(text.stdout).toContain(task.key);
+  });
+
+  it("a task closed less than afterDays ago is not touched; a task opened again comes back", async () => {
+    const fresh = card("done", new Date(NOW - DAY).toISOString());
+    session(fresh.id, {}, {});
+    age(fresh.id, new Date(NOW - DAY).toISOString());
+    const old = card("done");
+    await pass({ mode: "live" });
+    expect(archivedAt(fresh.id)).toBeNull();
+    expect(archivedAt(old.id)).not.toBeNull();
+    domain.updateTask({ taskId: old.id, status: "todo" });
+    // Seen at once: the filter reads the status with the column.
+    expect(board_()).toContain(old.key);
+    await pass({ mode: "live" });
+    expect(archivedAt(old.id)).toBeNull();
+  });
+
+  it("50: a worktree whose branch is merged and clean is archived", async () => {
+    const root = await repo();
+    const path = await worktree(root, "feat/x", true);
+    const task = card("done");
+    const { workspaceId } = session(task.id, { kind: "worktree", dir: path, branch: "feat/x" });
+    await pass({ mode: "live" });
+    expect(fake.archivedWorkspaces).toEqual([workspaceId]);
+    expect(archivedAt(task.id)).not.toBeNull();
+  });
+
+  it("51: a branch not merged, or something uncommitted — kept, one comment «не архивировано: причина», the task stays", async () => {
+    const root = await repo();
+    const unmerged = await worktree(root, "feat/open", false);
+    const dirty = await worktree(root, "feat/dirty", true);
+    await writeFile(join(dirty, "new.txt"), "x\n");
+    const a = card("done");
+    const b = card("done");
+    const wa = session(a.id, { kind: "worktree", dir: unmerged, branch: "feat/open" });
+    const wb = session(b.id, { kind: "worktree", dir: dirty, branch: "feat/dirty" });
+    const plan = await pass({ mode: "live" });
+    expect(fake.archivedWorkspaces).toEqual([]);
+    expect(fake.archivedAgents).toEqual([]);
+    expect(plan.tasks.find((t) => t.key === a.key)?.action).toBe("partly");
+    expect(plan.tasks.find((t) => t.key === a.key)?.reason).toContain("ветка feat/open не влита в main");
+    expect(plan.tasks.find((t) => t.key === b.key)?.reason).toContain("есть незакоммиченное или неотслеженное: 1 файл");
+    expect(archivedAt(a.id)).toBeNull();
+    expect(board_()).toEqual(expect.arrayContaining([a.key, b.key]));
+    const comments = (id: string) => store.tasks.listComments(id).filter((c) => c.body.startsWith("Архив: не архивировано"));
+    expect(comments(a.id)).toHaveLength(1);
+    expect(comments(a.id)[0]!.body).toContain(`рабочее место ${wa.workspaceId} (worktree, ветка feat/open)`);
+    expect(comments(b.id)[0]!.body).toContain(wb.workspaceId);
+    // Once per reason: the next pass writes nothing new.
+    await pass({ mode: "live" });
+    expect(comments(a.id)).toHaveLength(1);
+    // Merged later: it goes.
+    git(root, "merge", "-q", "--no-ff", "-m", "merge", "feat/open");
+    await pass({ mode: "live" });
+    expect(fake.archivedWorkspaces).toEqual([wa.workspaceId]);
+    expect(archivedAt(a.id)).not.toBeNull();
+  });
+
+  it("the base the relay recorded for the task counts as a base", async () => {
+    const root = await repo();
+    git(root, "branch", "integration/android", "main");
+    const path = await worktree(root, "feat/y", false);
+    git(root, "checkout", "-q", "integration/android");
+    git(root, "merge", "-q", "--no-ff", "-m", "merge", "feat/y");
+    git(root, "checkout", "-q", "main");
+    const task = card("done");
+    const { workspaceId } = session(task.id, { kind: "worktree", dir: path, branch: "feat/y" });
+    const run = state.insertRun({ chainId: "factory", role: "executor", taskId: task.id, workspaceId });
+    store.db.prepare("UPDATE relay_runs SET ended_at = ?, base_branch = ? WHERE id = ?").run(OLD, "integration/android", run.id);
+    await pass({ mode: "live" });
+    expect(fake.archivedWorkspaces).toEqual([workspaceId]);
+  });
+
+  it("52: waiting tasks (task_blocks, relay_resume, waiting), the chain's home, an epic with open sub-tasks and its sub-tasks — not touched", async () => {
+    const home = store.tasks.getTaskByKey("PLG-1")!;
+    store.db.prepare("UPDATE tasks SET status = 'done' WHERE id = ?").run(home.id);
+    age(home.id);
+    const blocker = card("done");
+    const waiter = card("todo");
+    store.db.prepare("INSERT INTO task_blocks (task_id, blocker_id, blocker_key, created_at) VALUES (?, ?, ?, ?)").run(waiter.id, blocker.id, blocker.key, OLD);
+    const resumed = card("done");
+    store.db.prepare("INSERT INTO relay_resume (task_id, reason, created_at) VALUES (?, 'waiting', ?)").run(resumed.id, OLD);
+    const epic = card("done", OLD, { title: "Эпик" });
+    const sub = card("done", OLD, { parentTaskId: epic.id });
+    card("todo", OLD, { parentTaskId: epic.id });
+    const waiting = card("done");
+    const label = store.tasks.createLabel({ projectId: projectId(), name: "waiting", color: "gray" });
+    store.db.prepare("INSERT INTO task_labels (task_id, label_id) VALUES (?, ?)").run(waiting.id, label.id);
+    const ws = session(blocker.id);
+    const plan = await pass({ mode: "live" });
+    const reason = (key: string) => plan.tasks.find((t) => t.key === key)?.reason;
+    expect(reason(home.key)).toBe("дом цепочки эстафеты");
+    expect(reason(blocker.key)).toContain("task_blocks");
+    expect(reason(resumed.key)).toContain("relay_resume");
+    expect(reason(waiting.key)).toBe("ждёт (waiting)");
+    expect(reason(epic.key)).toContain("эпик: открытые подзадачи");
+    expect(reason(sub.key)).toBe(`подзадача эпика ${epic.key}, он ещё на доске`);
+    expect(fake.archivedWorkspaces).not.toContain(ws.workspaceId);
+    for (const t of [home, blocker, resumed, waiting, epic, sub]) expect(archivedAt(t.id)).toBeNull();
+  });
+
+  it("a sub-task of an open epic stays; an epic closed with all its sub-tasks goes with them", async () => {
+    const open = card("in_progress", OLD, { title: "Эпик открыт" });
+    const subOpen = card("done", OLD, { parentTaskId: open.id });
+    const closed = card("done", OLD, { title: "Эпик закрыт" });
+    const subs = [card("done", OLD, { parentTaskId: closed.id }), card("canceled", OLD, { parentTaskId: closed.id })];
+    const plan = await pass({ mode: "live" });
+    expect(plan.tasks.find((t) => t.key === subOpen.key)?.reason).toBe(`подзадача открытого эпика ${open.key}`);
+    expect(archivedAt(subOpen.id)).toBeNull();
+    for (const t of [closed, ...subs]) expect(archivedAt(t.id)).not.toBeNull();
+  });
+
+  it("a workspace with a live agent, or one another open task needs, stays", async () => {
+    const busy = card("done");
+    const live = session(busy.id, {}, { status: "running" });
+    const shared = card("done");
+    const open = card("in_progress");
+    const ws = session(shared.id);
+    store.tasks.upsertTaskThread({ taskId: open.id, threadId: "agent-open", workspaceId: ws.workspaceId, presetName: "Dev", title: "t", liveStatus: "working" });
+    const plan = await pass({ mode: "live" });
+    expect(plan.tasks.find((t) => t.key === busy.key)?.reason).toContain(`в нём работает агент ${live.agentId}`);
+    expect(plan.tasks.find((t) => t.key === shared.key)?.reason).toContain(`рабочее место нужно задаче ${open.key} (in_progress)`);
+    expect(fake.archivedWorkspaces).toEqual([]);
+    expect(fake.archivedAgents).toEqual([]);
+  });
+
+  it("53: every workspace of the task — of its threads, its relay runs and its child agents", async () => {
+    const task = card("done");
+    const thread = session(task.id);
+    // A relay run's own workspace (a reviewer's copy).
+    fake.workspaces.set("ws-run", { kind: "directory", dir, archived: false, activityAt: OLD });
+    const run = state.insertRun({ chainId: "factory", role: "reviewer", taskId: task.id, agentId: "agent-reviewer", workspaceId: "ws-run" });
+    store.db.prepare("UPDATE relay_runs SET ended_at = ? WHERE id = ?").run(OLD, run.id);
+    // A child of the thread's agent in a workspace of its own.
+    fake.workspaces.set("ws-child", { kind: "directory", dir, archived: false, activityAt: OLD });
+    fake.agents.set("agent-child", { id: "agent-child", status: "idle", workspaceId: "ws-child", updatedAt: OLD, archivedAt: null, pendingPermissions: [] });
+    store.tasks.recordAgentParent("agent-child", thread.agentId);
+    await pass({ mode: "live" });
+    expect(fake.archivedWorkspaces.sort()).toEqual([thread.workspaceId, "ws-child", "ws-run"].sort());
+    expect(fake.archivedAgents).toEqual(expect.arrayContaining([thread.agentId, "agent-child"]));
+    expect(archivedAt(task.id)).not.toBeNull();
+  });
+
+  it("56: Paseo refuses the archive (no force) — the workspace stays, its words are the reason", async () => {
+    const task = card("done");
+    const { workspaceId } = session(task.id);
+    fake.refuse.set(workspaceId, "Workspace has running terminals");
+    const plan = await pass({ mode: "live" });
+    expect(plan.tasks.find((t) => t.key === task.key)?.reason).toContain("Paseo не архивировал: Workspace has running terminals");
+    expect(archivedAt(task.id)).toBeNull();
+    expect(store.tasks.listComments(task.id).some((c) => c.body.includes("Paseo не архивировал"))).toBe(true);
+  });
+
+  it("57: a workspace of no task — local, quiet longer than untrackedAfterDays, no live agent — archived; a worktree or a fresh one never", async () => {
+    fake.workspaces.set("ws-quiet", { kind: "directory", dir, archived: false, activityAt: OLD });
+    fake.agents.set("agent-quiet", { id: "agent-quiet", status: "closed", workspaceId: "ws-quiet", updatedAt: OLD, archivedAt: null, pendingPermissions: [] });
+    fake.workspaces.set("ws-fresh", { kind: "directory", dir, archived: false, activityAt: new Date(NOW - DAY).toISOString() });
+    fake.workspaces.set("ws-tree", { kind: "worktree", dir, archived: false, activityAt: OLD });
+    fake.workspaces.set("ws-pinned", { kind: "directory", dir, archived: false, activityAt: OLD, pinnedAt: OLD });
+    fake.workspaces.set("ws-busy", { kind: "directory", dir, archived: false, activityAt: OLD });
+    fake.agents.set("agent-busy", { id: "agent-busy", status: "running", workspaceId: "ws-busy", updatedAt: OLD, archivedAt: null, pendingPermissions: [] });
+    const dry = await pass({ mode: "dry-run" });
+    expect(dry.untracked.map((u) => [u.workspaceId, u.outcome])).toEqual([["ws-quiet", "ready"], ["ws-busy", "kept"]]);
+    expect(fake.archivedWorkspaces).toEqual([]);
+    await pass({ mode: "live" });
+    expect(fake.archivedWorkspaces).toEqual(["ws-quiet"]);
+    expect(fake.archivedAgents).toEqual(["agent-quiet"]);
+  });
+
+  it("archiveTaskWorkspace alone (for «влить и закрыть»): an agent of another task keeps the workspace", async () => {
+    fake.workspaces.set("ws-x", { kind: "directory", dir, archived: false, activityAt: OLD });
+    const agents = [{ id: "stranger", status: "idle", workspaceId: "ws-x", updatedAt: OLD, pending: false, title: null }];
+    const kept = await archiveTaskWorkspace(fake.paseo as never, { workspaceId: "ws-x", ownAgentIds: new Set(), agents, bases: ["main"], dryRun: false });
+    expect(kept).toMatchObject({ outcome: "kept", reason: expect.stringContaining("агент не этой задачи") });
+    const gone = await archiveTaskWorkspace(fake.paseo as never, { workspaceId: "ws-none", ownAgentIds: new Set(), agents: [], bases: ["main"], dryRun: false });
+    expect(gone.outcome).toBe("gone");
+  });
+
+  it("the pass from relay.json writes the list, a feed line when it changes, and `relay archive` prints it", async () => {
+    await writeFile(join(dir, "relay.json"), JSON.stringify({ ...board, archive: { afterDays: 3 } }));
+    const task = card("done");
+    session(task.id);
+    const deps = { store, getPaseo: () => fake.paseo as never, state, now: () => NOW };
+    const first = await runArchivePass(deps);
+    expect(first.status === "ok" && first.plan.mode).toBe("dry-run");
+    await runArchivePass(deps);
+    const events = state.listEvents({ limit: 10 }).filter((e) => e.type === "archive");
+    expect(events).toHaveLength(1);
+    expect(events[0]!.text).toContain("Архив (dry-run, закрытые дольше 3 дн.): скрыть задач: 1");
+    expect(events[0]!.dryRun).toBe(true);
+    const cli = await runTasksCli(["relay", "archive"], store, domain);
+    expect(cli.exitCode).toBe(0);
+    expect(cli.stdout).toContain(task.key);
+    expect(fake.archivedWorkspaces).toEqual([]);
+  });
+});

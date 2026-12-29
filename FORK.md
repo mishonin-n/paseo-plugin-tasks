@@ -148,6 +148,31 @@ relay.json `paused` is only the default). It watches task changes by wrapping me
   (FORK.md)` on the import and the call. Upstream PR candidate. The relay starts every agent
   through `delegate`, so it has no copy of the agent-creation code.
 
+## Archive of closed tasks and their workspaces (PLG-159, branch `feat/archive`)
+
+relay.json `archive` (design §17, §17.1; no section — off, `mode` `dry-run` by default, `live`, `off`): a timer of its
+own (`startArchive`, started by `startRelay`, every `intervalMinutes`, 15) takes a Done/Canceled task untouched longer
+than `afterDays`, archives its agents and every workspace of it (threads, relay runs, child agents from `agent_parents`)
+and hides it with the fork column `tasks.archived_at`; workspaces of no task go after `untrackedAfterDays`, local ones
+only. A worktree goes only with its branch in a base (`relay_runs.base_branch`, `baseBranches`, `origin/HEAD`) and
+nothing uncommitted or untracked — Paseo removes its folder on archive; `paseo.workspaces.archive` is never forced.
+Kept: waits (`task_blocks`, `relay_resume`, `relay_waits`, `waiting`), open relay runs, the chain's home, an epic with
+open sub-tasks, a sub-task while its epic is on the board, a workspace with a live agent or another task's agent, one
+another task still needs. A kept workspace gets one comment «Архив: не архивировано: …». Each pass writes
+`archive-plan.json` beside relay.json; `paseo-tasks relay archive [--now] [--json]` prints it. `archiveTaskWorkspace` is
+the shared step for «влить и закрыть» (PLG-161). Code: `server/fork/archive.ts`, `server/fork/archived.ts` (the filter and
+`list --archived`); tests `test/fork-archive.test.ts`.
+
+**Merge points in upstream files**, each marked `// fork: archive (FORK.md)`:
+
+- `server/schema.ts`: `tasks.archived_at` in `FORK_COLUMNS`.
+- `server/store.ts`: the import of `./fork/archived`; `clauses.push(ARCHIVED_HIDDEN_SQL)` in `listTasksPage` after the
+  `idea` clause.
+- `server/cli-runner.ts`: the import; `ARCHIVED_BOOLEAN_FLAGS` added to the boolean flags; `${ARCHIVED_HELP}` after
+  `${BLOCKS_HELP}`; one dispatch line `if (isArchivedListCommand(...)) return runArchivedListCli(...)` after the blocks line.
+- `server/bridge.ts`: the import; `...ARCHIVED_MCP_LIST_PROPERTIES` in the `tasks_list` schema;
+  `argv.push(...archivedMcpArgs(name, args))` after the ideas line.
+
 ## Unanswered comment in Needs you (PLG-24)
 
 **Merge points in upstream files**, each marked `// fork: unanswered comment (FORK.md)`:

@@ -23,6 +23,7 @@ import { adoptOrphanRuns, buildSnapshot, chainProjects, confirmRunAgents, loadLi
 import { createRelayState, type RelayState, type TurnOutcome } from "./state";
 import { buildQuotaSnapshot, readPaseoUsageList, writeQuotaFile, zerosubInstall } from "./quota";
 import { readZerosubFiles } from "../zerosub-usage";
+import { startArchive } from "../fork/archive";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -40,6 +41,8 @@ export interface RelayDeps {
   now?: () => number;
   runCommand?: (command: string, args: string[]) => Promise<void>;
   log?: (message: string) => void;
+  // false: no archive timer (tests of the relay alone).
+  archive?: boolean;
 }
 
 export interface RelayHandle {
@@ -335,6 +338,8 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
   server.handle?.(taskBlocksRpc, () => ({ blocks: boardBlocks(deps.store) }));
   registerActiveRelay({ state, summaries, schedule: (delay) => schedule(delay) });
   const interval = setInterval(() => schedule(0), deps.intervalMs ?? 15 * 60_000);
+  // The archive of closed tasks and their workspaces (PLG-159, §17): its own timer, relay.json `archive`.
+  const stopArchive = deps.archive === false ? () => {} : startArchive({ store: deps.store, getPaseo: deps.getPaseo, ensurePaseo: deps.ensurePaseo, state, now, log: (m) => log(m) });
   schedule(5_000);
 
   return {
@@ -352,6 +357,7 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
       registerActiveRelay(null);
       if (timer) clearTimeout(timer);
       clearInterval(interval);
+      stopArchive();
       unwatch();
       unwatchBlocks();
       unmarkUnanswered();

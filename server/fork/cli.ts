@@ -8,6 +8,7 @@ import { relayStatus, setRelayPaused } from "../relay/control";
 import { buildQuotaSnapshot, quotaLine, quotaText, readQuotaFile, zerosubInstall } from "../relay/quota";
 import { createRelayState, type EventType, type RelayEvent } from "../relay/state";
 import { readZerosubFiles } from "../zerosub-usage";
+import { archiveNow, planText, readArchivePlan } from "./archive";
 import { RELAY_EVENT_TYPES, type RelayStatus } from "../../shared/relay-contract";
 
 export const RELAY_HELP = `paseo-tasks relay status [--json]   state of the relay: работает / пауза / спит / нет квоты, agents at work
@@ -22,7 +23,10 @@ paseo-tasks relay quota [--json|--line]
                                     other providers (GLM) from the relay's last pass (PLG-81). --line: one line for reports
 paseo-tasks relay preset --task KEY [--json]
                                     the executor preset of the task's project by relay.json (presets.byProject) —
-                                    for an agent started outside the relay, e.g. on the owner's answer (PLG-39)`;
+                                    for an agent started outside the relay, e.g. on the owner's answer (PLG-39)
+paseo-tasks relay archive [--now] [--json]
+                                    the archive's last list (relay.json \`archive\`, PLG-159): closed tasks to hide with their
+                                    workspaces and agents, what stays and why; --now runs a pass first (dry-run only lists)`;
 
 // Types an agent may write. The relay's own types (launch, verdict, …) are written only by the relay.
 const AGENT_EVENT_TYPES = new Set<EventType>(["duty", "improve", "note"]);
@@ -130,6 +134,21 @@ async function quota(store: TasksApiStore, flag: Flag, wantJson: boolean): Promi
   return { exitCode: 0, stdout: flag("line") !== undefined ? quotaLine(snapshot, tz) : quotaText(snapshot, tz) };
 }
 
+// The archive's list from its last pass; --now runs one in the plugin's process first.
+async function archiveCli(store: TasksApiStore, flag: Flag, wantJson: boolean): Promise<CliRunResult> {
+  if (flag("now") !== undefined) {
+    const pass = archiveNow();
+    if (!pass) return { exitCode: 1, stdout: "", stderr: "relay archive --now: the archive runs in the plugin's process; it is not started here" };
+    const result = await pass;
+    if (result.status === "invalid") return { exitCode: 1, stdout: "", stderr: `relay archive: ${result.error}` };
+    if (result.status === "off") return { exitCode: 1, stdout: "", stderr: "relay archive: the archive is off (no `archive` in relay.json, or mode off)" };
+    if (result.status === "no-paseo") return { exitCode: 1, stdout: "", stderr: "relay archive: Paseo is not reachable yet" };
+  }
+  const plan = readArchivePlan(store.dataDir);
+  if (!plan) return { exitCode: 1, stdout: "", stderr: "relay archive: no list yet — the archive is off or has not run (relay.json `archive`, a pass every 15 min)" };
+  return { exitCode: 0, stdout: wantJson ? JSON.stringify(plan) : planText(plan) };
+}
+
 export function runRelayCli(
   sub: string | undefined,
   wantJson: boolean,
@@ -141,6 +160,7 @@ export function runRelayCli(
   if (sub === "event") return addEvent(store, flag, wantJson, invokingThreadId);
   if (sub === "events") return listEvents(store, flag, wantJson);
   if (sub === "preset") return executorPreset(store, flag, wantJson);
+  if (sub === "archive") return archiveCli(store, flag, wantJson);
   const by = invokingThreadId ? `агент ${invokingThreadId}` : "владелец, CLI";
   let status: RelayStatus;
   if (sub === "status") status = relayStatus(store);
