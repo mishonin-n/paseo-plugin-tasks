@@ -429,6 +429,70 @@ describe("relay flow", () => {
     expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
   });
 
+  // Live on 29.12 (PLG-158, PLG-201, SRC-49): a comment with --notify to a working executor interrupts its
+  // turn (`canceled`) and Paseo starts the next one at once; the relay closed the run «ход остановлен владельцем».
+  const turnInterrupted = async (agentId: string) => {
+    const agent = fake.agents.get(agentId)!;
+    await server.fire("agent.turn_ended", {
+      agent: { id: agentId, workspaceId: agent.workspaceId, parentAgentId: null, provider: agent.provider, cwd: tempDir, title: null },
+      turnId: "t",
+      outcome: { kind: "canceled" },
+      timeline: [],
+    });
+  };
+
+  it("PLG-227: «Ведущий:» with --notify interrupts the executor's turn and a new one begins — its run stays open; when the agent then fails, the task goes back to Todo and is carried on in its workspace", async () => {
+    const { make } = board();
+    const work = make("Work");
+    await writeConfig();
+    let clock = Date.now();
+    start({ now: () => clock });
+    await relay!.reconcileNow();
+    const executor = fake.created[0]!;
+    await agentSays(executor.agentId, work.id, "Начал, читаю код.");
+    await domain.createComment({ taskId: work.id, body: "Ведущий: делай по плану, интерфейс тот же.", notify: true, kind: "agent", authorName: "agent (lead)", threadId: "lead", awaitDelivery: true }, fake.paseo as never);
+    expect(fake.sent.filter(([id, text]) => id === executor.agentId && text.includes("Ведущий: делай по плану"))).toHaveLength(1);
+    await turnInterrupted(executor.agentId); // the agent stays running: its new turn with the comment
+    clock = Date.now() + 4_000; // the pass after the debounce
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    const runs = relay!.state.listRunsForTask(work.id);
+    expect(runs.filter((r) => !r.endedAt).map((r) => r.agentId)).toEqual([executor.agentId]);
+    expect(relay!.state.listEvents({}).some((e) => e.text.includes("остановлен владельцем"))).toBe(false);
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+    expect(fake.created).toHaveLength(1);
+
+    await turnEnds(executor.agentId, null, "failed");
+    clock = Date.now() + 8_000;
+    await relay!.reconcileNow(); // closes the run: Todo + retry record
+    await relay!.reconcileNow(); // the queue carries it on
+    expect(fake.created).toHaveLength(2);
+    expect(fake.created[1]!.workspaceId).toBe(executor.workspaceId);
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+  });
+
+  it("PLG-227: the owner stopped the executor's turn and no turn followed — the run closes «ход остановлен владельцем», the task stays the owner's", async () => {
+    const { make } = board();
+    const work = make("Work");
+    await writeConfig();
+    let clock = Date.now();
+    start({ now: () => clock });
+    await relay!.reconcileNow();
+    const executor = fake.created[0]!;
+    fake.agents.get(executor.agentId)!.status = "idle";
+    await turnInterrupted(executor.agentId);
+    clock = Date.now() + 4_000;
+    await relay!.reconcileNow();
+    const run = relay!.state.listRunsForTask(work.id)[0]!;
+    expect(run).toMatchObject({ outcome: "canceled", detail: "ход остановлен владельцем" });
+    expect(relay!.state.listEvents({ type: "run" }).some((e) => e.text.includes("ход остановлен владельцем"))).toBe(true);
+    clock = Date.now() + 60 * 60_000; // past the orphan's grace: not given back to the queue
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+    expect(fake.created).toHaveLength(1);
+  });
+
   it("a restart between agent creation and setRunAgent: the agent is adopted, no second one (review blocker 1)", async () => {
     const { make } = board();
     const work = make("Work", "in_review");
