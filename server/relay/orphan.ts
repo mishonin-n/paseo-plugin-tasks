@@ -12,6 +12,9 @@ import type { LiveAgent, TaskView } from "./model";
 import { isProviderLimitError, providerKey } from "./provider-limit";
 import type { RelayRun } from "./state";
 
+// The detail of an executor run the owner stopped (decide.ts): the task is the owner's, not an orphan.
+export const OWNER_STOPPED = "ход остановлен владельцем";
+
 /** A session gone this long (closed, or in error) before its task goes back: ZeroSub's continuation comes within a second. */
 export const ORPHAN_GRACE_MINUTES = 10;
 
@@ -61,7 +64,7 @@ export function orphanOf(input: OrphanInput): Orphan | null {
   if (task.status !== "in_progress") return null;
   if (runs.some((r) => !r.endedAt)) return null; // its open run decides
   const executorRuns = runs.filter((r) => r.role === "executor").sort((a, b) => a.startedAt.localeCompare(b.startedAt));
-  if (executorRuns.at(-1)?.outcome === "canceled" && executorRuns.at(-1)?.detail === "ход остановлен владельцем") return null;
+  if (executorRuns.at(-1)?.outcome === "canceled" && executorRuns.at(-1)?.detail === OWNER_STOPPED) return null;
   // The relay's other roles on the task (product, director, reviewer) are not its executors: an idle
   // product that answered a question does not keep the task alive.
   const otherRoles = new Set(runs.filter((r) => r.role !== "executor" && r.agentId).map((r) => r.agentId!));

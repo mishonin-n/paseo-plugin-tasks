@@ -301,6 +301,38 @@ describe("relay: executor runs", () => {
     expect(of(decide(snap({ tasks: [task("PLG-5", { status: "in_progress" })], openRuns: [r] })), "closeRun")[0]!.outcome).toBe("canceled");
   });
 
+  it("13, PLG-227: the owner stopped the turn and no turn followed → canceled «ход остановлен владельцем», slot free", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-5", lastTurn: "canceled", lastTurnAt: iso(4_000), turns: 3 });
+    const live = new Map([[r.agentId!, agent(r.agentId!, "idle")]]);
+    const closed = of(decide(snap({ tasks: [task("PLG-5", { status: "in_progress" })], openRuns: [r], live })), "closeRun");
+    expect(closed).toEqual([expect.objectContaining({ runId: r.id, outcome: "canceled", detail: "ход остановлен владельцем" })]);
+  });
+
+  it("PLG-227: a comment with --notify interrupted the executor's turn and a new turn began → the run stays open, no owner's stop", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-5", lastTurn: "canceled", lastTurnAt: iso(4_000), turns: 3 });
+    const t = task("PLG-5", { status: "in_progress" });
+    const at = decide(snap({ tasks: [t, task("PLG-6")], openRuns: [r], live: new Map([[r.agentId!, agent(r.agentId!, "running")]]), cfg: config({ concurrency: 1 }) }));
+    expect(of(at, "closeRun")).toHaveLength(0);
+    expect(of(at, "launchExecutor")).toHaveLength(0); // its slot is held
+    expect(JSON.stringify(at)).not.toContain("остановлен владельцем");
+    // The same while the new turn waits for a permission.
+    const asking = decide(snap({ tasks: [t], openRuns: [r], live: new Map([[r.agentId!, agent(r.agentId!, "idle", { pendingPermissionIds: ["p-1"] })]]) }));
+    expect(of(asking, "closeRun")).toHaveLength(0);
+    // A pass between the interrupt and the next turn (the canceled turn under 2 s old) waits for the next pass.
+    const between = decide(snap({ tasks: [t, task("PLG-6")], openRuns: [{ ...r, lastTurnAt: iso(500) }], live: new Map([[r.agentId!, agent(r.agentId!, "idle")]]), cfg: config({ concurrency: 1 }) }));
+    expect(of(between, "closeRun")).toHaveLength(0);
+    expect(of(between, "launchExecutor")).toHaveLength(0);
+  });
+
+  it("PLG-227: after the interrupt by --notify the agent failed → Todo with its retry in the same workspace", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-5", lastTurn: "failed", lastTurnAt: iso(10_000), lastError: "process exited with code 1", turns: 4 });
+    const t = task("PLG-5", { status: "in_progress" });
+    const actions = decide(snap({ tasks: [t], openRuns: [r], live: new Map([[r.agentId!, agent(r.agentId!, "error")]]) }));
+    expect(of(actions, "closeRun")).toEqual([expect.objectContaining({ runId: r.id, outcome: "failed" })]);
+    expect(of(actions, "setStatus")).toEqual([expect.objectContaining({ taskId: t.id, status: "todo" })]);
+    expect(of(actions, "putResume")).toEqual([expect.objectContaining({ resume: expect.objectContaining({ taskId: t.id, reason: "retry", workspaceId: r.workspaceId }) })]);
+  });
+
   it("14: after a restart, runs whose agents are gone close by the task status", () => {
     const reported = run({ role: "executor", taskId: "t-PLG-5" });
     const silent = run({ role: "executor", taskId: "t-PLG-6" });

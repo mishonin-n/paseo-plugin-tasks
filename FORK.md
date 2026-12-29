@@ -80,6 +80,10 @@ is not edited). When the agent upstream would wake is a session of a closed rela
 agent of the task's open run, or nowhere (a `note` in the feed). A task whose executor stopped with «Ждёт»
 (run detail `ждёт другую задачу`) goes to the queue as a continuation (resume reason `waiting`) once unblocked.
 Tests: `test/relay-comment-route.test.ts`, «PLG-111» in `test/relay-flow.test.ts`.
+Such a comment to an executor at work interrupts its turn (`canceled`) and starts the next one (PLG-227): a canceled
+turn closes the run «ход остановлен владельцем» (`OWNER_STOPPED` in `orphan.ts`) only when the agent is not at work again
+and the canceled turn is at least `CANCEL_SETTLE_MS` (2 s) old; otherwise the run, its slot and its retry on a failure stay.
+Tests: «PLG-227» in `test/relay-decide.test.ts` and `test/relay-flow.test.ts`.
 A message in a watched Telegram chat (PLG-24, design §19k): the Telegram plugin only writes the comment
 («**Слушатель Telegram: новый ответ в @chat**», with --notify) and starts nobody. An On Hold task in the chain without
 `question`, `owner`, `approve` and without an open run goes to Todo on such a comment written after it went On Hold
