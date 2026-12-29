@@ -118,6 +118,9 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
   const now = deps.now ?? Date.now;
   // The relay starts with the daemon: a run opened before this whose agent is gone was closed with it (PLG-140).
   const startedAt = new Date(now()).toISOString();
+  // The agents of open runs alive on the first pass after this start (restart.ts): one alive then and
+  // gone later closed while the relay ran — a reload of the plugin restarts the relay, not the agents.
+  let aliveAtStart: Set<string> | null = null;
   const log = deps.log ?? ((message: string) => console.info(`Tasks relay: ${message}`));
   const debounceMs = deps.debounceMs ?? 3_000;
   let stopped = false;
@@ -183,7 +186,9 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
     }
     // Every provider's quota, for reports and `paseo-tasks relay quota` (PLG-81). Never stops the pass.
     await writeQuota(paseo).catch((error: unknown) => log(`quota.json не записан: ${error instanceof Error ? error.message : String(error)}`));
-    await confirmRunAgents(paseo, live, state.listOpenRuns().map((r) => r.agentId).filter((id): id is string => Boolean(id)));
+    const runAgents = state.listOpenRuns().map((r) => r.agentId).filter((id): id is string => Boolean(id));
+    await confirmRunAgents(paseo, live, runAgents);
+    aliveAtStart ??= new Set(runAgents.filter((id) => live.has(id)));
     let changed = false;
     for (const listed of config.chains) {
       if (!listed.enabled) continue;
@@ -195,7 +200,7 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
           log(`[${chain.id}] у проекта ${project.prefix} включён автозапуск по Todo — в проектах цепочки его нужно выключить (его запуски считаются работающими).`);
         }
       }
-      const snapshot = await buildSnapshot({ store: deps.store, state, config, chain, live, now: at, gitHead: (run) => headOfRun(paseo!, run), relayStartedAt: startedAt });
+      const snapshot = await buildSnapshot({ store: deps.store, state, config, chain, live, now: at, gitHead: (run) => headOfRun(paseo!, run), relayStartedAt: startedAt, aliveAtRelayStart: aliveAtStart });
       const actions = decide(snapshot);
       // A wait until a time due before the next interval pass (PLG-35): look again right then.
       const nextWait = Math.min(...snapshot.tasks.map((t) => (t.wait ? Date.parse(t.wait.until) : Infinity)).filter((t) => t > at));

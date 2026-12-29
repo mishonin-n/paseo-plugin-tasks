@@ -94,6 +94,8 @@ export interface ChainSnapshot {
   accountRoom?: ReadonlyMap<string, readonly ZerosubRoomAccount[]> | null;
   // When the relay started in this daemon (PLG-140, restart.ts): a run opened before it whose agent is gone was closed with the daemon.
   relayStartedAt?: string | null;
+  // The agents of open runs alive on the relay's first pass after that start (restart.ts); null: no pass yet.
+  aliveAtRelayStart?: ReadonlySet<string> | null;
 }
 
 export type LaunchKind = "executor" | "reviewer" | "handoff" | "product";

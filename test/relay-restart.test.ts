@@ -144,6 +144,8 @@ function snap(patch: Partial<ChainSnapshot> & { tasks?: TaskView[]; cfg?: RelayC
     ],
     reviewHeads: new Map(),
     dryRun: false,
+    // The relay's first pass after its start, no agent of an open run alive on it (restart.ts).
+    aliveAtRelayStart: new Set(),
     ...patch,
     tasks: all,
   } as ChainSnapshot;
@@ -276,6 +278,43 @@ describe("relay: a session closed with the daemon (PLG-140)", () => {
       expect(of(actions, "closeRun")).toEqual([expect.objectContaining({ runId: open.id, outcome: "silent", detail: "сессия закрыта без отчёта" })]);
       expect(of(actions, "putResume")).toEqual([]);
     }
+  });
+
+  // Review round 1: the relay starts again on every reload of the plugin (`paseo plugin update tasks`),
+  // and agents work on through it — the deployment of this task at 07:18:46. A run opened before
+  // that start whose agent closed hours later, while the relay ran, was read as closed with the daemon.
+  it("an agent alive on the first pass after the start and closed later: the old «закрыта без отчёта», counted against the day — not a restart", () => {
+    // The relay started at 07:00, the run at 06:50, its last turn at 07:55, no agent at 08:00.
+    const at = Date.parse("2026-12-29T03:00:00.000Z");
+    const t = task("DST-5", { status: "in_progress", updatedAt: new Date(at - 5 * MIN).toISOString() });
+    const open = run({ role: "executor", taskId: t.id, agentId: "a-5", workspaceId: "w-5", startedAt: "2026-12-29T01:50:00.000Z", lastTurn: "completed", lastTurnAt: "2026-12-29T02:55:00.000Z", turns: 4 });
+    const view = { ...t, threads: [thread("a-5", { workspaceId: "w-5", presetName: "Dev", attachedAt: open.startedAt, liveStatus: "closed" })] };
+    const base = { now: at, tasks: [view], openRuns: [open], runsToday: [open], relayStartedAt: "2026-12-29T02:00:00.000Z" };
+    const actions = decide(snap({ ...base, aliveAtRelayStart: new Set(["a-5"]) }));
+    expect(of(actions, "closeRun")).toEqual([expect.objectContaining({ runId: open.id, outcome: "silent", detail: "сессия закрыта без отчёта" })]);
+    expect(of(actions, "putResume").filter((a) => a.resume.reason === "restart")).toEqual([]);
+    expect(text(actions).some((l) => l.includes("демон перезапущен"))).toBe(false);
+    expect(of(actions, "comment").some((c) => c.body.includes("демон перезапущен"))).toBe(false);
+    // The day's limit counts it: with two ordinary runs of the day, 3 of 3.
+    const closed = of(actions, "closeRun")[0]!;
+    const ended = { ...open, endedAt: base.relayStartedAt, outcome: closed.outcome, detail: closed.detail ?? null } as RelayRun;
+    const earlier = [1, 2].map((n) => run({ role: "executor", taskId: t.id, startedAt: `2026-12-29T00:${n}0:00.000Z`, endedAt: `2026-12-29T00:${n}5:00.000Z`, outcome: "reported" }));
+    const day = [...earlier, ended];
+    expect(executorDayLimit(snap({ ...base, tasks: [{ ...view, status: "todo" }], openRuns: [], runsToday: day, taskRuns: history(...day) }), t.id)).toBe("запусков исполнителя сегодня 3 из 3");
+    // The same run gone already on the first pass after the start: closed with the daemon.
+    const killed = decide(snap({ ...base, aliveAtRelayStart: new Set() }));
+    expect(of(killed, "closeRun")).toEqual([expect.objectContaining({ runId: open.id, detail: DAEMON })]);
+    // No first pass known (older snapshots): nothing is read as closed with the daemon.
+    const unknown = decide(snap({ ...base, aliveAtRelayStart: null }));
+    expect(of(unknown, "closeRun")).toEqual([expect.objectContaining({ runId: open.id, detail: "сессия закрыта без отчёта" })]);
+  });
+
+  it("a reviewer alive on the first pass after the start and closed later: a failed check, not a restart", () => {
+    const t = task("DST-71", { status: "in_review", updatedAt: iso(50 * MIN), comments: [comment({ kind: "system", authorName: "agent (x)", body: "Status changed to In Review by agent (x)", createdAt: iso(50 * MIN) })] });
+    const open = run({ role: "reviewer", taskId: t.id, agentId: "rev-2", startedAt: iso(2 * MIN) });
+    const actions = decide(snap({ tasks: [t], openRuns: [open], runsToday: [open], relayStartedAt: RESTART, aliveAtRelayStart: new Set(["rev-2"]) }));
+    expect(of(actions, "closeRun")).toEqual([expect.objectContaining({ runId: open.id, outcome: "failed", detail: "сессия проверяющего закрыта без вердикта" })]);
+    expect(text(actions).some((l) => l.includes("демон перезапущен"))).toBe(false);
   });
 
   it("an agent still listed after the start is not closed with the daemon", () => {
