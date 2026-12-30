@@ -17,7 +17,7 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { TasksApiStore, TasksDomain } from "../domain";
 import { readRelayConfig } from "./config";
 import type { RelayRun, RelayState } from "./state";
-import { clock, dayKey } from "./time";
+import { chainTimeZone, clock, dayKey } from "./time";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -149,5 +149,5 @@ function routeOf(deps: CommentGuardDeps, taskId: string, authorAgentId: string |
   // The closed run's chain must be live: a dry run only writes what it would do.
   const chain = live.find((c) => c.id === route.closed.chainId);
   if (!chain) return null;
-  return { route, taskKey: task.key, tz: chain.workHours?.timezone ?? "UTC" };
+  return { route, taskKey: task.key, tz: chainTimeZone(chain) };
 }

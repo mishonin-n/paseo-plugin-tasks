@@ -19,6 +19,7 @@
 import { type TasksApiStore } from "../domain";
 import { closedAt, closedRunOf, ROLE } from "./comment-route";
 import { labelName, readRelayConfig, type RelayConfig } from "./config";
+import { chainTimeZone } from "./time";
 import type { RelayRun, RelayState } from "./state";
 
 export interface NudgePlan {
@@ -124,7 +125,7 @@ function holdNudge(deps: NudgeGuardDeps, taskId: string, plan: NudgePlan, config
   deps.store.tasks.setTaskNudgedAt(taskId, now);
   deps.store.tasks.createComment({ taskId, kind: "system", authorName: "Tasks", body: "No activity for 10 minutes, and no agent could be nudged." });
   const chainId = plan.excluded[0]!.closed.chainId;
-  const tz = config.chains.find((c) => c.id === chainId)?.workHours?.timezone ?? "UTC";
+  const tz = chainTimeZone(config.chains.find((c) => c.id === chainId));
   const taskKey = deps.store.tasks.getTask(taskId)?.key ?? taskId;
   const sessions = plan.excluded.map((e) => `${e.agentId} (${ROLE[e.closed.role] ?? e.closed.role}, закрыт в ${closedAt(e.closed.endedAt!, tz)})`).join(", ");
   const text = `${taskKey}: толчок Tasks при тишине не отправлен — на карточке только сессии закрытых запусков эстафеты: ${sessions}. Задача уходит в Stopped.`;

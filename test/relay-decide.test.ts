@@ -5,11 +5,11 @@ import { parseRelayConfig, stripJsonComments, type ChainConfig, type RelayConfig
 import { choosePreset } from "../server/relay/choose";
 import { FAILED_TURN_SETTLE_MS } from "../server/relay/continuation";
 import { buildQueue, decide, executorDayLimit, pickReviewPreset, WAITS_FOR_TASK, WAITS_FOR_TIME, type DeferredItem } from "../server/relay/decide";
-import { formatWaitTime, localTimeZone } from "../server/fork/wait-until";
+import { formatWaitTime } from "../server/fork/wait-until";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "../server/relay/model";
 import { executorInstructions, HANDOFF_PLAN_REASON, handoffInstructions, handoffRunOf, handoffRunReason, handoffWakeText, isOwnerYes, ownerAnswerFor, ownerReplyText, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "../server/relay/prompts";
 import type { RelayRun, ResumeRow } from "../server/relay/state";
-import { dayKey, inWorkHours, nextDayStart } from "../server/relay/time";
+import { chainTimeZone, clock, dayKey, inWorkHours, nextDayStart } from "../server/relay/time";
 
 const NOW = Date.parse("2026-12-26T10:00:00.000Z");
 const iso = (msAgo: number) => new Date(NOW - msAgo).toISOString();
@@ -31,6 +31,8 @@ function config(chainPatch: Record<string, unknown> = {}, top: Record<string, un
           homeTask: "PLG-1",
           handoff: { preset: "Handoff", fallbackPreset: "Handoff B" },
           executors: { PLG: { preset: "Dev", fallbackPreset: "Dev B", reviewPresets: ["Review Codex", "Review Claude"] } },
+          // Days and feed times in one fixed zone, whatever the machine's (PLG-237); `timezone: null` — the machine's.
+          timezone: "UTC",
           ...chainPatch,
         },
       ],
@@ -1215,7 +1217,7 @@ describe("relay: a task waits for other tasks — task_blocks (PLG-157, §20 п.
 
 describe("relay: a task waits until a time (PLG-35)", () => {
   const until = (msFromNow: number) => ({ until: new Date(NOW + msFromNow).toISOString(), reason: "замер" });
-  const waitTz = (cfg: RelayConfig) => cfg.chains[0]!.workHours?.timezone ?? localTimeZone();
+  const waitTz = (cfg: RelayConfig) => chainTimeZone(cfg.chains[0]);
 
   it("Todo + waiting with its time still ahead: not queued, not counted for todoMin, nothing changes", () => {
     const waiting = task("PLG-5", { labels: ["waiting"], wait: until(2 * 60 * MIN) });
@@ -2018,11 +2020,66 @@ describe("relay: todoMin does not count Todo tasks the queue will not start toda
     const tasks = [...todo(), backlog()];
     const actions = decide(snap({ tasks, runsToday: usedUp(todo()), cfg: config({ limits: { launchesPerDay: 9 } }) }));
     expect(of(actions, "launchHandoff")).toHaveLength(0);
-    const shown = localTimeZone();
-    const zone = shown === "UTC" ? "" : " (сутки по UTC)";
     expect(of(actions, "journal").map((j) => j.text)).toContain(
-      `Пауза: лимит запусков за сутки исчерпан — 9 из 9 (launchesPerDay; исполнители 9). Новые запуски — с ${formatWaitTime("2026-12-27T00:00:00.000Z", shown)}${zone}, работающие доделывают ход.`,
+      "Пауза: лимит запусков за сутки исчерпан — 9 из 9 (launchesPerDay; исполнители 9). Новые запуски — с 27.12.2026 00:00, работающие доделывают ход.",
     );
+  });
+
+  // PLG-237, 29.12: `workHours: null` counted the days by UTC — launches stood from 21:43 till 05:00 in
+  // Almaty, and feed times were by UTC beside waits in the machine's zone. Now one zone.
+  it("timezone of relay.json: the day of the limits and the pause line in it, no «сутки по UTC»", () => {
+    const tasks = [...todo(), backlog()];
+    const almaty = config({ timezone: "Asia/Almaty", limits: { launchesPerDay: 9 } });
+    const actions = decide(snap({ tasks, runsToday: usedUp(todo()), cfg: almaty }));
+    const pause = of(actions, "journal").find((j) => j.event === "pause" && j.text.startsWith("Пауза: лимит запусков"));
+    // NOW is 26.12 15:00 in Almaty: launches go on at its midnight, not at 05:00 (UTC midnight).
+    expect(pause?.text).toContain("Новые запуски — с 27.12.2026 00:00, работающие доделывают ход.");
+    expect(pause?.text).not.toContain("сутки по");
+    expect(pause?.onceKey).toBe(`pause:launches:factory:${dayKey(NOW, "Asia/Almaty")}:9`);
+  });
+
+  it("timezone: runs before the zone's midnight are yesterday's — runsPerTaskPerDay counts the zone's day", () => {
+    // Now 26.12 13:30 UTC = 18:30 in Almaty. Runs 25.12 18:30 UTC (25.12 23:30 in Almaty), 25.12 19:30 UTC
+    // (26.12 00:30 in Almaty), 26.12 04:00 UTC (09:00 in Almaty): one today by UTC, two by Almaty.
+    const at = Date.parse("2026-12-26T13:30:00.000Z");
+    const done = (startedAt: string) => run({ role: "executor", taskId: "t-PLG-5", startedAt, endedAt: startedAt, outcome: "done" });
+    const runs = [done("2026-12-25T18:30:00.000Z"), done("2026-12-25T19:30:00.000Z"), done("2026-12-26T04:00:00.000Z")];
+    const launch = (timezone: string) =>
+      of(decide(snap({ now: at, tasks: [task("PLG-5")], runsToday: runs, cfg: config({ timezone, limits: { runsPerTaskPerDay: 3 } }) })), "launchExecutor");
+    // UTC: one run on 26.12 — room for two more. Almaty: 00:30 and 09:00 on 26.12 — room for one.
+    expect(launch("UTC")).toHaveLength(1);
+    expect(launch("Asia/Almaty")).toHaveLength(1);
+    const used = (timezone: string) =>
+      of(decide(snap({ now: at, tasks: [task("PLG-5")], runsToday: [...runs, done("2026-12-26T05:00:00.000Z")], cfg: config({ timezone, limits: { runsPerTaskPerDay: 3 } }) })), "launchExecutor");
+    expect(used("UTC")).toHaveLength(1);
+    expect(used("Asia/Almaty")).toHaveLength(0);
+  });
+
+  it("without timezone: the work hours' zone, else this machine's — never UTC by default", () => {
+    const zone = (chainPatch: Record<string, unknown>) => chainTimeZone(config({ timezone: null, ...chainPatch }).chains[0]);
+    expect(zone({ workHours: null })).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone);
+    expect(zone({ workHours: { timezone: "Europe/Berlin", from: "09:00", to: "18:00" } })).toBe("Europe/Berlin");
+    expect(zone({ timezone: "Asia/Almaty", workHours: { timezone: "Europe/Berlin", from: "09:00", to: "18:00" } })).toBe("Asia/Almaty");
+    // Work hours without a zone of their own are in the chain's zone: 09:00–18:00 in Almaty at 15:00 there.
+    const hours = config({ timezone: "Asia/Almaty", workHours: { from: "09:00", to: "12:00" } });
+    expect(hours.chains[0]!.workHours?.timezone).toBeUndefined();
+    expect(of(decide(snap({ tasks: [task("PLG-5")], cfg: hours })), "launchExecutor")).toHaveLength(0);
+    expect(of(decide(snap({ tasks: [task("PLG-5")], cfg: config({ timezone: "UTC", workHours: { from: "09:00", to: "12:00" } }) })), "launchExecutor")).toHaveLength(1);
+    // The pause line of the machine's zone: the day and the time in it, no mark.
+    const local = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const tasks = [...todo(), backlog()];
+    const pause = of(decide(snap({ tasks, runsToday: usedUp(todo()), cfg: config({ timezone: null, limits: { launchesPerDay: 9 } }) })), "journal").find((j) => j.event === "pause" && j.text.startsWith("Пауза: лимит запусков"));
+    expect(pause?.text).toContain(`Новые запуски — с ${formatWaitTime(nextDayStart(NOW, local), local)}, работающие доделывают ход.`);
+    expect(pause?.onceKey).toBe(`pause:launches:factory:${dayKey(NOW, local)}:9`);
+    expect(clock(NOW, chainTimeZone(config({ timezone: null }).chains[0]))).toBe(clock(NOW, local));
+  });
+
+  it("an unknown zone name is a mistake in relay.json, not days in UTC", () => {
+    const parsed = parseRelayConfig(JSON.stringify({ version: 1, chains: [{ id: "x", projects: ["PLG"], homeTask: "PLG-1", handoff: { preset: "H" }, executors: { PLG: { preset: "D" } }, timezone: "Asia/Almata" }] }));
+    expect(parsed.status).toBe("invalid");
+    if (parsed.status === "invalid") expect(parsed.error).toContain("unknown time zone");
+    const board = parseRelayConfig(JSON.stringify({ version: 2, homeTask: "PLG-1", presets: { executor: "D", handoff: "H" }, timezone: "Asia/Almaty", workHours: null }));
+    expect(board.status === "ok" && board.config.chains[0]!.timezone).toBe("Asia/Almaty");
   });
 
   // PLG-215, 29.12: the limit 400 was used up at 21:43, raised to 600 in the evening; a second time
@@ -2035,7 +2092,7 @@ describe("relay: todoMin does not count Todo tasks the queue will not start toda
       run({ role: "handoff", taskId: "t-PLG-172", endedAt: iso(30 * MIN) }),
       run({ role: "product", taskId: "t-PLG-8", endedAt: iso(20 * MIN) }),
     ];
-    const at = (limit: number) => of(decide(snap({ tasks: [task("PLG-5")], runsToday: runs, cfg: config({ limits: { launchesPerDay: limit } }) })), "journal").find((j) => j.event === "pause");
+    const at = (limit: number) => of(decide(snap({ tasks: [task("PLG-5")], runsToday: runs, cfg: config({ limits: { launchesPerDay: limit } }) })), "journal").find((j) => j.event === "pause" && j.text.startsWith("Пауза: лимит запусков"));
     const first = at(5);
     expect(first?.text).toContain("— 5 из 5 (launchesPerDay; исполнители 1, проверяющие 2, передающий 1, продакты и ведущие эпиков 1)");
     expect(first?.onceKey).toBe(`pause:launches:factory:${dayKey(NOW)}:5`);

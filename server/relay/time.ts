@@ -1,5 +1,27 @@
 import type { WorkHours } from "./config";
 
+// This machine's zone (the company's — UTC+5 on the owner's machine; company/settings.md).
+export function localTimeZone(): string {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+}
+
+/** A name Intl knows as a time zone ("Asia/Almaty", "UTC"). */
+export function isTimeZone(name: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-GB", { timeZone: name });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// The one zone of a chain (PLG-237): calendar days of the daily limits and keys, wall times in feed
+// lines and waits. relay.json `timezone`, else the work hours' zone, else this machine's — never UTC
+// by default, so `workHours: null` (round the clock) keeps days and times in the company's zone.
+export function chainTimeZone(chain: { timezone?: string | null; workHours?: Pick<WorkHours, "timezone"> | null } | undefined): string {
+  return chain?.timezone ?? chain?.workHours?.timezone ?? localTimeZone();
+}
+
 function parts(now: number, timeZone: string): Record<string, string> {
   const formatter = new Intl.DateTimeFormat("en-GB", {
     timeZone,
@@ -22,9 +44,10 @@ export function dayKey(at: number | string, timeZone = "UTC"): string {
 
 const WEEKDAYS: Record<string, number> = { Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6, Sun: 7 };
 
-export function inWorkHours(now: number, hours: WorkHours | null): boolean {
+// `timeZone`: the chain's zone, for work hours without a zone of their own.
+export function inWorkHours(now: number, hours: WorkHours | null, timeZone = localTimeZone()): boolean {
   if (!hours) return true;
-  const p = parts(now, hours.timezone);
+  const p = parts(now, hours.timezone ?? timeZone);
   const day = WEEKDAYS[p.weekday!] ?? 0;
   if (!hours.days.includes(day)) return false;
   const minutes = Number(p.hour) * 60 + Number(p.minute);

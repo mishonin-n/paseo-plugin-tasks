@@ -11,7 +11,7 @@ import { CONTINUED_FROM_LABEL } from "./continuation";
 import type { ChainSnapshot, LiveAgent, PresetView, TaskView } from "./model";
 import type { RelayRun, RelayState } from "./state";
 import { describePermission, type RawPermission } from "./permission";
-import { dayKey } from "./time";
+import { chainTimeZone, dayKey } from "./time";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -241,7 +241,7 @@ export async function buildSnapshot(input: SnapshotInput): Promise<ChainSnapshot
   }
   if (home && !tasks.some((t) => t.id === home!.id)) tasks.push(home);
 
-  const tz = chain.workHours?.timezone ?? "UTC";
+  const tz = chainTimeZone(chain);
   const today = dayKey(now, tz);
   const runsToday = state.listRunsSince(chain.id, new Date(now - 2 * 24 * 3600_000).toISOString()).filter((r) => dayKey(r.startedAt, tz) === today);
   const taskRuns = new Map(tasks.map((t) => [t.id, state.listRunsForTask(t.id).filter((r) => r.endedAt !== null)]));

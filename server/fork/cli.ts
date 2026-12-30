@@ -4,6 +4,7 @@ import type { TasksApiStore } from "../domain";
 import { resolveBoard } from "../relay/board";
 import { choosePreset } from "../relay/choose";
 import { readRelayConfig } from "../relay/config";
+import { chainTimeZone } from "../relay/time";
 import { relayStatus, setRelayPaused } from "../relay/control";
 import { buildQuotaSnapshot, quotaLine, quotaText, readQuotaFile, zerosubInstall } from "../relay/quota";
 import { createRelayState, type EventType, type RelayEvent } from "../relay/state";
@@ -136,7 +137,7 @@ function executorPreset(store: TasksApiStore, flag: Flag, wantJson: boolean): Cl
 async function quota(store: TasksApiStore, flag: Flag, wantJson: boolean): Promise<CliRunResult> {
   const loaded = readRelayConfig(store.dataDir);
   const chain = loaded.status === "ok" ? (loaded.config.chains.find((c) => c.enabled) ?? loaded.config.chains[0]) : undefined;
-  const tz = chain?.workHours?.timezone ?? "UTC";
+  const tz = chainTimeZone(chain);
   const [zerosub, last] = await Promise.all([readZerosubFiles(), readQuotaFile(store.dataDir)]);
   const snapshot = buildQuotaSnapshot({ now: Date.now(), zerosub, install: zerosubInstall(), others: last?.others ?? null, othersAt: last?.othersAt ?? null });
   if (wantJson) return { exitCode: 0, stdout: JSON.stringify(snapshot) };

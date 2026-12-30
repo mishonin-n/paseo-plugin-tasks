@@ -40,6 +40,7 @@ function boardFile(patch: Record<string, unknown> = {}) {
         handoff: "Handoff",
         byProject: { DST: { executor: "Dev", executorFallback: "Dev B" } },
       },
+      timezone: "UTC", // feed times in one fixed zone, whatever the machine's (PLG-237)
       ...patch,
     })}`,
   );
