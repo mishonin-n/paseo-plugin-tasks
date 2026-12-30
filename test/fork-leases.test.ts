@@ -63,7 +63,8 @@ function leaseBase(path: string) {
   };
   const setState = (leaseId: number, state: string) => db.prepare("UPDATE leases SET state = ?, started_at = coalesce(started_at, ?), expires_at = coalesce(expires_at, ?) WHERE id = ?").run(state, now, now + 600, leaseId);
   const stateOf = (leaseId: number) => (db.prepare("SELECT state FROM leases WHERE id = ?").get(leaseId) as { state: string }).state;
-  return { db, resource, lease, event, setState, stateOf };
+  // `now` of the base in ms: the time its leases are counted from, for `readDevices(path, base.nowMs)` (PLG-219).
+  return { db, resource, lease, event, setState, stateOf, nowMs: now * 1000 };
 }
 
 function fakePaseo() {
@@ -204,11 +205,13 @@ describe("PLG-199: leases of agent-lease in the relay", () => {
     base.lease({ resource: "android-emu", key: "PLG-12", agent: "c12c12c12fff", role: "Dev", state: "queued" });
     base.lease({ resource: "chrome-auterva", key: "владелец", state: "active", leftMin: 1 });
 
-    const devices = readDevices(basePath)!;
+    // The base's own clock: its leases were written at `now` of the base, and between it and here the setup
+    // (store, board, relay.json) takes a second and more under load — «осталось 60 с» went to 58 (PLG-219).
+    const devices = readDevices(basePath, base.nowMs)!;
     const emu = devices.find((d) => d.resource === "android-emu")!;
     expect(emu.noun).toBe("эмулятор");
     expect(emu.holders.map((h) => [h.holderKey, h.agentId, h.role])).toEqual([["PLG-7", "a7a7a7a7ffff", "Dev"]]);
-    expect(emu.holders[0]!.leftSec).toBeGreaterThan(11 * 60);
+    expect(emu.holders[0]!.leftSec).toBe(12 * 60);
     expect(emu.queue.map((q) => [q.holderKey, q.position])).toEqual([["PLG-12", 1]]);
     expect(devicesText(devices)).toEqual([
       "Устройства и браузеры:",
@@ -217,7 +220,7 @@ describe("PLG-199: leases of agent-lease in the relay", () => {
       "    ждёт 1. PLG-12 · c12c12c1 (Dev)",
       "  android-phone-R5 (телефон) — свободен",
       "  chrome-auterva (браузер)",
-      expect.stringMatching(/^ {4}держит владелец, осталось (60|59) с$/),
+      "    держит владелец, осталось 60 с",
     ]);
 
     const text = await runTasksCli(["relay", "status"], store, domain);

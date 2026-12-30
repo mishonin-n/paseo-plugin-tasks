@@ -56,6 +56,9 @@ export interface RelayHandle {
   schedule(delayMs?: number): void;
   // Runs one reconcile now (after any running one) and resolves when it is done.
   reconcileNow(): Promise<void>;
+  // Resolves when the reconcile running now, and those queued after it, are done; starts none. For tests that
+  // let a timer start a pass and wait for its end, not for a time (PLG-219).
+  settled(): Promise<void>;
   stop(): void;
 }
 
@@ -382,6 +385,7 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
       }
       return runOnce();
     },
+    settled: () => running,
     stop() {
       stopped = true;
       registerActiveRelay(null);

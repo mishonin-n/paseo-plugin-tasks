@@ -382,7 +382,12 @@ describe("PLG-161: «влить и закрыть»", () => {
     const { task } = await codeTask(root);
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
+    // The runner is at its tests when it calls them: wait for that call, not for a time (PLG-219: 50 ms was not
+    // enough under load, the check still saw «в очереди»).
+    let entered!: () => void;
+    const inTests = new Promise<void>((r) => (entered = r));
     const slow: RunTests = async (command, cwd, ms) => {
+      entered();
       await gate;
       return fakeTests(command, cwd, ms);
     };
@@ -394,7 +399,7 @@ describe("PLG-161: «влить и закрыть»", () => {
     const started = runner.start(task.id, "кнопка");
     expect(started.started).toBe(true);
     expect(runner.start(task.id, "кнопка")).toEqual({ started: false, error: "слияние этой задачи уже идёт" });
-    await new Promise((r) => setTimeout(r, 50));
+    await inTests;
     expect(await runner.check(task.id)).toMatchObject({ state: "running", step: "тесты" });
     release();
     const result = started.started ? await started.done : null;
