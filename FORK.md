@@ -134,6 +134,12 @@ lead's «Вопрос:» (+ question) asked during its turn on the step starts t
 An epic In Progress with no open sub-task, no lead and no agent at work for 30 minutes (PLG-154) gets the
 relay's «план одобрен» hand-over and a slicing lead when its plan is approved, else one `decision`; the snapshot
 carries `parentId` and the description of an epic In Progress for it.
+Why a task waits (PLG-101): every pass's `summary` carries `waits` — each task of the queue that did not start with
+its reason (the shared folder and the keys of who works there, the project's limit, the board's `maxAgents`, the chain's
+`concurrency`, the provider, the day's launches, the handoff choosing, work hours), and Todo the queue does not take now
+(another task, a time, the task's day limit, `ask-lead`, `rethink`, question/owner); `relayStatus` carries them as `waits`,
+`paseo-tasks relay status` prints a line per task. The shared folder's feed line is a `holdNote` (PLG-156) keyed by the
+pair (task, who holds the folder), not `shared-folder:<project>:<day>`. Tests: `test/relay-queue-wait.test.ts`.
 Pause, resume and status live in `server/relay/control.ts` (pause state in `relay_chain_state`,
 relay.json `paused` is only the default). It watches task changes by wrapping methods of the `domain` object at start-up
 (`watchDomain`), so `server/domain.ts` is not edited.

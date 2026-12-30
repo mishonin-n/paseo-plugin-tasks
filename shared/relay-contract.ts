@@ -33,6 +33,15 @@ export const deviceSchema = z.object({
 export type DeviceLease = z.infer<typeof deviceLeaseSchema>;
 export type Device = z.infer<typeof deviceSchema>;
 
+export const queueWaitSchema = z.object({
+  key: z.string(),
+  kind: z.enum(["executor", "reviewer"]),
+  reason: z.string(),
+  queued: z.boolean(),
+});
+
+export type QueueWait = z.infer<typeof queueWaitSchema>;
+
 export const relayStatusSchema = z.object({
   state: z.enum(["off", "error", "running", "paused", "asleep", "no-quota"]),
   label: z.string(),
@@ -48,6 +57,10 @@ export const relayStatusSchema = z.object({
   at: z.string().nullable(),
   // «Устройства и браузеры» (PLG-199); null — no lease base on this machine.
   devices: z.array(deviceSchema).nullable().optional(),
+  // Why each task waits (PLG-101), from the last pass: queued — in the queue and not started (the shared
+  // folder and who works there, the project's or the board's limit, the provider…); not queued — Todo the
+  // queue does not take now (another task, a time, the day's limit of the task, a question).
+  waits: z.array(queueWaitSchema).optional(),
 });
 
 export type RelayStatus = z.infer<typeof relayStatusSchema>;

@@ -42,8 +42,17 @@ const ALL_EVENT_TYPES = new Set<string>(RELAY_EVENT_TYPES);
 
 type Flag = (name: string) => string | undefined;
 
+// Why each task waits (PLG-101): the queue's tasks under «В очереди», then Todo the queue does not take now.
+export function waitsText(waits: NonNullable<RelayStatus["waits"]>): string[] {
+  const row = (w: (typeof waits)[number]) => `  ${w.key}${w.kind === "reviewer" ? " (проверка)" : ""} — ${w.reason}`;
+  const queued = waits.filter((w) => w.queued);
+  const out = waits.filter((w) => !w.queued);
+  return [...queued.map(row), ...(out.length > 0 ? [`Ждут вне очереди: ${out.length}`, ...out.map(row)] : [])];
+}
+
 function formatStatus(status: RelayStatus): string {
   const lines = [`Эстафета: ${status.label}`, `Работает агентов: ${status.working}`, `В очереди: ${status.queued}`];
+  lines.push(...waitsText(status.waits ?? []));
   if (status.paused) {
     lines.push(status.source === "file" ? "Пауза из relay.json (paused: true)" : `Пауза: ${status.pausedBy ?? "?"}, ${status.pausedAt ?? "?"}`);
   }

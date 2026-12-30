@@ -23,6 +23,16 @@ export interface ThreadView {
   attachedAt: string;
 }
 
+// Why a task waits (PLG-101, `relay status`): `queued` — in the queue, did not start in the pass (the shared
+// folder, the project's or the board's limit, the provider, the day's launches…); not queued — a Todo task
+// the queue does not take now (waits for another task or a time, the day's limit of the task, a question).
+export interface QueueWait {
+  key: string;
+  kind: "executor" | "reviewer";
+  reason: string;
+  queued: boolean;
+}
+
 export interface TaskView {
   id: string;
   key: string;
@@ -206,6 +216,6 @@ export type Action =
   | { kind: "archiveCard"; taskId: string; workspaceIds: string[]; agentIds: string[] }
   | { kind: "chainState"; patch: Partial<Omit<ChainState, "chainId">> }
   // What the pass saw, for `relay status` and the board button; act does nothing with it.
-  | { kind: "summary"; paused: boolean; asleep: boolean; working: number; queued: number; blocked: ("paused" | "hours" | "launches" | "maxAgents")[] }
+  | { kind: "summary"; paused: boolean; asleep: boolean; working: number; queued: number; blocked: ("paused" | "hours" | "launches" | "maxAgents")[]; waits?: QueueWait[] }
   // A journal line is also an event of the feed (§19c): type, task and who decided.
   | { kind: "journal"; text: string; onceKey?: string; event?: EventType; taskId?: string; actor?: string };

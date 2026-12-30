@@ -6,7 +6,7 @@ import { labelName, projectLimit, type LabelKey } from "./config";
 import { agentLabel, continuationOf, continuationsOf, failedTurnSettlesAt, isAtWork, keptForContinuation, roleWho, turnOf, waitsForContinuation } from "./continuation";
 import { orphanOf, OWNER_STOP_STALE_MINUTES, OWNER_STOPPED, ownerStopped, pastText, sessionsText } from "./orphan";
 import { CLOSED_WITH_DAEMON, closedWithDaemon, isCutOff, isSpawnError, isSpawnFailed, SPAWN_FAILED, SPAWN_FAILURES_PER_DAY } from "./restart";
-import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "./model";
+import type { Action, ChainSnapshot, CommentView, LiveAgent, QueueWait, TaskView } from "./model";
 import { chatIncoming, isOwnerComment, isQuestionComment, ladderHandoffs, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, LEAD_STEP, leadQuestion, PLAN_OWNER_ZONE_LINE, leadRunOf, ownerAnswers, planDecision, openQuestion, productRunOf, questionKeptBy, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type UrgentStage } from "./ladder";
 import { handoffRunOf, isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST, askLeadHoldText, leadAnswerText, ASK_LEAD_NO_EPIC } from "./prompts";
 import { allClosedAt, epicInbox, leadAsk, wakes, type LeadItem } from "./epic-run";
@@ -1668,8 +1668,14 @@ export function decide(s: ChainSnapshot): Action[] {
   }
 
   // ── Who is at work ───────────────────────────────────────────────────
-  const foreignWriters = new Map<string, number>();
-  const launchedWriters = new Map<string, number>();
+  // Keys of the tasks whose agents may be writing in a project's shared folder (one entry per agent):
+  // started by hand or carried on (foreign), launched in this pass — the queue names them (PLG-101).
+  const foreignWriters = new Map<string, string[]>();
+  const launchedWriters = new Map<string, string[]>();
+  const addWriter = (map: Map<string, string[]>, task: TaskView) => {
+    const prefix = task.prefix.toUpperCase();
+    map.set(prefix, [...(map.get(prefix) ?? []), task.key]);
+  };
   // Executors and reviewers this pass started, per project: from the moment it is decided a launch
   // takes a place of the project's own limit (PLG-94).
   const launchedIn = new Map<string, number>();
@@ -1681,7 +1687,7 @@ export function decide(s: ChainSnapshot): Action[] {
     chainWorking += 1;
     busy.add(task.id);
     // Someone at work outside review may be writing in the project's folder.
-    if (task.status !== "in_review") foreignWriters.set(task.prefix.toUpperCase(), (foreignWriters.get(task.prefix.toUpperCase()) ?? 0) + 1);
+    if (task.status !== "in_review") addWriter(foreignWriters, task);
   };
   for (const task of tasks) {
     if (task.status === "done" || task.status === "canceled") continue;
@@ -1727,7 +1733,7 @@ export function decide(s: ChainSnapshot): Action[] {
     counted.add(agent.id);
     chainWorking += 1;
     busy.add(task.id);
-    if (task.status !== "in_review") foreignWriters.set(task.prefix.toUpperCase(), (foreignWriters.get(task.prefix.toUpperCase()) ?? 0) + 1);
+    if (task.status !== "in_review") addWriter(foreignWriters, task);
   }
   // A continuation of a product, a lead, the director or the handoff at work beside a run of its role
   // (PLG-136): one more agent on the board, though not an executor's slot.
@@ -1965,26 +1971,42 @@ export function decide(s: ChainSnapshot): Action[] {
     const what = item.kind === "reviewer" ? "проверка отложена до завтра" : "запуск исполнителя отложен до завтра";
     journal(`${item.task.key}: ${what} — ${item.reason}.`, `day-limit:${item.task.id}:${today}`, "pause", item.task.id);
   }
+  // Why each task of the queue did not start in this pass (PLG-101): `relay status` names it per task.
+  const waitWhy = new Map<string, string>();
+  const waitFor = (item: QueueItem, reason: string) => waitWhy.set(`${item.kind}:${item.task.id}`, reason);
+  // A reason that stopped the queue as a whole (pause, the day's launches): every task after it waits for it.
+  let stopWhy: string | null = null;
+  const started = new Set<string>();
   let firstConsumed = false;
   for (const item of queue) {
     if (paused) {
       blocked.add("paused");
+      stopWhy = "пауза эстафеты";
       break;
     }
     const urgent = item.group === 1;
-    if (item.kind === "executor" && handoffOpen && !urgent) continue;
+    if (item.kind === "executor" && handoffOpen && !urgent) {
+      waitFor(item, "ждёт передающего: он выбирает задачу");
+      continue;
+    }
     if (!hours && !urgent) {
       blocked.add("hours");
+      waitFor(item, "нерабочие часы");
       continue;
     }
     if (launchesLeft <= 0) {
       blocked.add("launches");
+      stopWhy = `лимит запусков за сутки: ${chain.limits.launchesPerDay} исчерпан`;
       break;
     }
     const extra = urgent ? config.urgentExtra : 0;
-    if (chainWorking >= chain.concurrency + extra) continue;
+    if (chainWorking >= chain.concurrency + extra) {
+      waitFor(item, `нет места: работают ${chainWorking} из ${chain.concurrency + extra} (concurrency)`);
+      continue;
+    }
     if (boardWorking() >= config.maxAgents + extra) {
       blocked.add("maxAgents");
+      waitFor(item, `лимит доски: агентов ${boardWorking()} из ${config.maxAgents + extra} (maxAgents)`);
       continue;
     }
     // A project with a limit of its own (relay.json projectLimits, PLG-94): at most so many at work
@@ -1993,6 +2015,7 @@ export function decide(s: ChainSnapshot): Action[] {
     const cap = projectLimit(chain, prefix);
     if (cap !== null && atWorkIn(prefix) >= cap) {
       holdNote(item.task, "project-limit", `${prefix}: ${item.task.key} ждёт — лимит проекта, занято ${atWorkIn(prefix)} из ${cap}.`);
+      waitFor(item, `лимит проекта ${prefix}: занято ${atWorkIn(prefix)} из ${cap}`);
       continue;
     }
     const failed = item.kind === "reviewer" ? failedReviews(item.task) : [];
@@ -2006,22 +2029,35 @@ export function decide(s: ChainSnapshot): Action[] {
     );
     if (choice === "no-project") {
       journal(`${item.task.key}: нет заготовки исполнителя для проекта ${item.task.prefix}.`, `nopreset:${item.task.id}:${today}`, "error", item.task.id);
+      waitFor(item, `нет заготовки исполнителя для проекта ${item.task.prefix}`);
       continue;
     }
     if (choice === "no-product" || choice === "no-director") continue; // not asked here
     if (choice === "no-reviewer") {
       journal(`${item.task.key}: у проекта ${item.task.prefix} нет заготовки проверяющего — проверка не запущена.`, `noreviewer:${item.task.id}:${today}`, "error", item.task.id);
       digest(item.task.key, `у проекта ${item.task.prefix} нет заготовки проверяющего, ${item.task.key} ждёт проверки.`, `notify:noreviewer:${item.task.prefix}:${today}`);
+      waitFor(item, `нет заготовки проверяющего для проекта ${item.task.prefix}`);
       continue;
     }
-    if (held(choice, `${item.task.key} (${item.kind === "reviewer" ? "проверка" : "исполнитель"})`, `${item.kind}:${item.task.id}`, item.task.id)) continue;
+    if (held(choice, `${item.task.key} (${item.kind === "reviewer" ? "проверка" : "исполнитель"})`, `${item.kind}:${item.task.id}`, item.task.id)) {
+      waitFor(item, `ждёт провайдера — «${choice.presetName}»: ${choice.hold}`);
+      continue;
+    }
     // A project without worktrees works in one shared folder: one executor at a time there.
     if (item.kind === "executor" && !isWorktree(choice.presetName)) {
-      if (writersAt(prefix) > 0) {
-        journal(`${prefix}: работа в общей папке проекта, ${item.task.key} ждёт, пока закончит другой исполнитель.`, `shared-folder:${prefix}:${today}`, "note", item.task.id);
+      const writers = [...new Set(writerKeys(prefix))];
+      if (writers.length > 0) {
+        // One line per pair (task, who holds the folder) until the task's next run — not once a day per
+        // project (PLG-101: SRC-16 waited an hour for SRC-18, and the day's only line named SRC-4).
+        holdNote(
+          item.task,
+          `shared-folder:${writers.join(",")}`,
+          `${prefix}: работа в общей папке проекта, ${item.task.key} ждёт, пока закончит ${writers.join(", ")}.`,
+        );
+        waitFor(item, `общая папка ${prefix} — работает ${writers.join(", ")}`);
         continue;
       }
-      launchedWriters.set(prefix, (launchedWriters.get(prefix) ?? 0) + 1);
+      addWriter(launchedWriters, item.task);
     }
     if (item.kind === "reviewer") {
       actions.push({ kind: "launchReviewer", taskId: item.task.id, presetName: choice.presetName, why: choice.why, attempt, round: reviewRound(item.task.id), executorWorkspaceId: executorWorkspace(item.task.id), reportCommentId: executorReport(item.task.id) });
@@ -2044,7 +2080,15 @@ export function decide(s: ChainSnapshot): Action[] {
     launched += 1;
     chainWorking += 1;
     launchedIn.set(prefix, (launchedIn.get(prefix) ?? 0) + 1);
+    started.add(`${item.kind}:${item.task.id}`);
   }
+  const waits: QueueWait[] = [
+    ...queue
+      .filter((item) => !started.has(`${item.kind}:${item.task.id}`))
+      .map((item) => ({ key: item.task.key, kind: item.kind, reason: waitWhy.get(`${item.kind}:${item.task.id}`) ?? stopWhy ?? "ждёт следующего прохода", queued: true })),
+    ...deferred.map((d) => ({ key: d.task.key, kind: d.kind, reason: `до завтра — ${d.reason}`, queued: false })),
+    ...outOfQueue(s, has, tz),
+  ];
   if (firstConsumed) actions.push({ kind: "chainState", patch: { firstTaskId: null } });
 
   function isWorktree(presetName: string): boolean {
@@ -2070,7 +2114,15 @@ export function decide(s: ChainSnapshot): Action[] {
   // Who may be writing in a project's shared folder now: the relay's executors at work, agents started
   // by hand on its tasks and ZeroSub continuations.
   function writersAt(prefix: string): number {
-    return openRunsIn(prefix, "executor") + (foreignWriters.get(prefix) ?? 0) + (launchedWriters.get(prefix) ?? 0);
+    return writerKeys(prefix).length;
+  }
+
+  // The same writers by task key, in order, one per agent (PLG-101: «общая папка SRC — работает SRC-18»).
+  function writerKeys(prefix: string): string[] {
+    const ofRuns = s.openRuns
+      .filter((r) => r.role === "executor" && !closed.has(r.id) && byId.get(r.taskId)?.prefix.toUpperCase() === prefix)
+      .map((r) => byId.get(r.taskId)!.key);
+    return [...ofRuns, ...(foreignWriters.get(prefix) ?? []), ...(launchedWriters.get(prefix) ?? [])];
   }
 
   // Who is at work in a project now, for its own limit (relay.json projectLimits): writers, the
@@ -2123,8 +2175,34 @@ export function decide(s: ChainSnapshot): Action[] {
     working: chainWorking + (handoffOpen ? 1 : 0),
     queued: queue.length,
     blocked: [...blocked],
+    waits,
   });
   return actions;
+}
+
+// Todo tasks of the chain the queue does not take now, with what holds each (PLG-101, `relay status`):
+// another task, a time, the lead's answer, a rethink, a question or the owner.
+function outOfQueue(s: ChainSnapshot, has: (task: TaskView, key: LabelKey) => boolean, tz: string): QueueWait[] {
+  const out: QueueWait[] = [];
+  const today = dayKey(s.now, tz);
+  for (const task of s.tasks) {
+    if (task.status !== "todo" || task.id === s.home?.id || has(task, "epic")) continue;
+    if (!s.chain.projects.some((p) => p.toUpperCase() === task.prefix.toUpperCase())) continue;
+    const why: string[] = [];
+    const open = task.blocks?.open ?? [];
+    if (open.length > 0) why.push(`ждёт ${open.map((b) => b.key).join(", ")}`);
+    if (task.wait) {
+      const at = dayKey(task.wait.until, tz) === today ? clock(task.wait.until, tz) : `${dayKey(task.wait.until, tz)} ${clock(task.wait.until, tz)}`;
+      why.push(`ждёт до ${at}${task.wait.reason ? ` — ${task.wait.reason}` : ""}`);
+    }
+    if (has(task, "ask-lead")) why.push("ждёт ответа ведущего эпика");
+    if (has(task, "rethink")) why.push("надо пересмотреть (rethink)");
+    if (why.length === 0 && has(task, "waiting")) why.push("ждёт (метка waiting)");
+    if (has(task, "question")) why.push("вопрос по лестнице (question)");
+    if (has(task, "owner")) why.push("ждёт владельца (owner)");
+    if (why.length > 0) out.push({ key: task.key, kind: "executor", reason: why.join("; "), queued: false });
+  }
+  return out;
 }
 
 // Todo that waits for another task (§15) or must be rethought before it runs: the `waiting` label

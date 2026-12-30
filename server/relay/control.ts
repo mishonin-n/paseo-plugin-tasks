@@ -49,6 +49,7 @@ export function relayStatus(store: TasksApiStore): RelayStatus {
   const state = stateOf(store);
   let working = 0;
   let queued = 0;
+  const waits: NonNullable<RelayStatus["waits"]> = [];
   let pausedCount = 0;
   let asleepCount = 0;
   let noQuota = false;
@@ -71,6 +72,7 @@ export function relayStatus(store: TasksApiStore): RelayStatus {
     if (summary) {
       working += summary.working;
       queued += summary.queued;
+      waits.push(...(summary.waits ?? []));
       if (summary.blocked.includes("launches")) noQuota = true;
       if (summary.asleep) asleepCount += 1;
       if (!at || summary.at > at) at = summary.at;
@@ -84,7 +86,7 @@ export function relayStatus(store: TasksApiStore): RelayStatus {
   const kind: RelayStatus["state"] = allPaused ? "paused" : noQuota ? "no-quota" : asleepCount === chains.length ? "asleep" : "running";
   const limit = chains.map((c) => c.limits.launchesPerDay).join("/");
   const detail = kind === "no-quota" ? `лимит запусков на сутки (${limit}) исчерпан` : allPaused && working > 0 ? "работающие доделывают ход" : null;
-  return { state: kind, label: LABELS[kind], paused: allPaused, working, queued, pausedAt, pausedBy, source, detail, at, devices };
+  return { state: kind, label: LABELS[kind], paused: allPaused, working, queued, pausedAt, pausedBy, source, detail, at, devices, waits };
 }
 
 export function setRelayPaused(store: TasksApiStore, paused: boolean, by: string): RelayStatus {
