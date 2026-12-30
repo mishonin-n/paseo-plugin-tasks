@@ -74,6 +74,15 @@ for the handoff). The start time and the agents of open runs alive on the first 
 snapshot (`relayStartedAt`, `aliveAtRelayStart`): an agent alive then and gone later closed while the relay
 ran (a reload of the plugin restarts the relay, not the agents) — the old «закрыта без отчёта». Tests:
 `test/relay-restart.test.ts`, «PLG-140» in `test/relay-flow.test.ts`.
+«Closed with the daemon» is read before the last turn the relay saw (PLG-246, FVP-39, design §19h2): the
+relay stops with the daemon and may miss the turn's end, so a canceled turn (a --notify interrupt) or a failure
+seen before the stop is no owner's stop and no failed run. A turn failed «Failed to spawn … process» /
+«Process launcher helper …» without a restart is no work either (`restart.ts` `isSpawnError`, `SPAWN_FAILED`):
+Todo as a continuation in the same pass (resume reason `spawn`), not counted (`wasNoWork` → `isCutOff`), the
+session archived; past `SPAWN_FAILURES_PER_DAY` (2) a day — a failure as any. A task kept by the owner's stop
+with all its sessions gone longer than 30 minutes gets one `error` line in the feed for the duty (`orphan.ts`
+`OWNER_STOP_STALE_MINUTES`), without a return. Tests: `test/relay-restart.test.ts`, «PLG-246» in
+`test/relay-flow.test.ts`.
 A notified comment wakes only an agent the relay runs (PLG-111, design §19i, `server/relay/comment-route.ts`):
 `startRelay` wraps `domain.createComment` (installed before `watchDomain`, upstream `deliverCommentToLatestAgent`
 is not edited). When the agent upstream would wake is a session of a closed relay run, the comment goes to the

@@ -4,8 +4,8 @@ import { STATUS_LABELS, TASK_PRIORITIES, type TaskStatus } from "../../shared/co
 import { choosePreset, type PresetRequest } from "./choose";
 import { labelName, projectLimit, type LabelKey } from "./config";
 import { agentLabel, continuationOf, continuationsOf, failedTurnSettlesAt, isAtWork, keptForContinuation, roleWho, turnOf, waitsForContinuation } from "./continuation";
-import { orphanOf, OWNER_STOPPED, pastText, sessionsText } from "./orphan";
-import { CLOSED_WITH_DAEMON, closedWithDaemon, isClosedWithDaemon } from "./restart";
+import { orphanOf, OWNER_STOP_STALE_MINUTES, OWNER_STOPPED, ownerStopped, pastText, sessionsText } from "./orphan";
+import { CLOSED_WITH_DAEMON, closedWithDaemon, isCutOff, isSpawnError, isSpawnFailed, SPAWN_FAILED, SPAWN_FAILURES_PER_DAY } from "./restart";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "./model";
 import { chatIncoming, isOwnerComment, isQuestionComment, ladderHandoffs, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, LEAD_STEP, leadQuestion, PLAN_OWNER_ZONE_LINE, leadRunOf, ownerAnswers, planDecision, openQuestion, productRunOf, questionKeptBy, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type UrgentStage } from "./ladder";
 import { handoffRunOf, isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST, askLeadHoldText, leadAnswerText, ASK_LEAD_NO_EPIC } from "./prompts";
@@ -123,6 +123,9 @@ export function decide(s: ChainSnapshot): Action[] {
   const actions: Action[] = [];
   const tz = chain.workHours?.timezone ?? "UTC";
   const today = dayKey(now, tz);
+  // Executor runs of a task today whose process did not start (PLG-246): past SPAWN_FAILURES_PER_DAY a failure as any other.
+  const spawnFailuresToday = (taskId: string) =>
+    s.runsToday.filter((r) => r.taskId === taskId && r.role === "executor" && isSpawnFailed(r) && dayKey(r.startedAt, tz) === today).length;
   const label = (key: LabelKey) => labelName(config, key);
   const has = (task: TaskView, key: LabelKey) => task.labels.includes(label(key));
   const blockedInTodo = (task: TaskView) => isBlocked(task, has);
@@ -389,6 +392,33 @@ export function decide(s: ChainSnapshot): Action[] {
         if (stillAtWork()) return;
         return close(run, "canceled", { detail: `задачу вернули в ${STATUS_LABELS[task.status]}` });
     }
+    if (!agent && closedWithDaemon(run, agent, s)) {
+      // Closed with the daemon (PLG-140, restart.ts): no work of the task, and nobody to wait for.
+      // Back to the queue as a continuation in this pass; the run is not counted against the day.
+      // Read before the turn's end the relay saw (PLG-246): the relay stops with the daemon and does not
+      // see the last turn. FVP-39 29.12: its last seen turn was canceled by a --notify comment, the next
+      // one failed while the relay was down — read as the owner's stop, the task stood 15 hours.
+      const fields = report();
+      close(run, "silent", { ...fields, detail: CLOSED_WITH_DAEMON });
+      setStatus(task, { status: "todo" });
+      actions.push({
+        kind: "putResume",
+        resume: { taskId: task.id, reason: "restart", workspaceId: run.workspaceId ?? executorWorkspace(task.id), reportCommentId: fields.reportCommentId ?? executorReport(task.id), note: reworkNote(task) },
+      });
+      actions.push({
+        kind: "comment",
+        taskId: task.id,
+        onceKey: `restart:${run.id}`,
+        body: `Эстафета: демон перезапущен в ${restartedAt()} — сессия исполнителя закрылась вместе с ним. Задача возвращена в Todo продолжением: новый исполнитель продолжит её в том же рабочем месте и ветке. Этот запуск в дневной лимит задачи не входит.`,
+      });
+      journal(
+        `${task.key}: демон перезапущен в ${restartedAt()} — сессия исполнителя (агент ${run.agentId ?? "?"}) закрыта вместе с ним. Возвращена в Todo продолжением; запуск не считается в дневной лимит задачи.`,
+        `restart-line:${run.id}`,
+        "status",
+        task.id,
+      );
+      return;
+    }
     // In Progress. A canceled turn is the owner's stop only when no turn followed it (PLG-227): a comment
     // with --notify interrupts a working executor's turn and starts a new one — the agent is at work again,
     // and the run, its slot and its continuation on a failure stay.
@@ -406,6 +436,33 @@ export function decide(s: ChainSnapshot): Action[] {
       const settlesAt = failedTurnSettlesAt(run);
       if (settlesAt !== null && now < settlesAt) return holdSlot(run, task);
       const error = run.lastError ?? "ошибка хода";
+      if (isSpawnError(error) && !isLimitRefusal(run) && spawnFailuresToday(task.id) < SPAWN_FAILURES_PER_DAY) {
+        // The agent's process did not start or its launcher went away (PLG-246, restart.ts): the session
+        // was cut off, no work of the task failed. Back to the queue as a continuation in this pass, the
+        // run not counted against the day nor as a failure; the session, if still listed, to the archive.
+        const fields = report();
+        close(run, "silent", { ...fields, detail: `${SPAWN_FAILED}: ${error}` });
+        setStatus(task, { status: "todo" });
+        actions.push({
+          kind: "putResume",
+          resume: { taskId: task.id, reason: "spawn", workspaceId: run.workspaceId ?? executorWorkspace(task.id), reportCommentId: fields.reportCommentId ?? executorReport(task.id), note: reworkNote(task) },
+        });
+        if (agent) archive(run, false);
+        const at = run.lastTurnAt ? clock(run.lastTurnAt, tz) : "?";
+        actions.push({
+          kind: "comment",
+          taskId: task.id,
+          onceKey: `spawn:${run.id}`,
+          body: `Эстафета: в ${at} процесс исполнителя не запустился («${error}») — сессия оборвалась без отчёта. Задача возвращена в Todo продолжением: новый исполнитель продолжит её в том же рабочем месте и ветке. Этот запуск в дневной лимит задачи не входит.`,
+        });
+        journal(
+          `${task.key}: процесс исполнителя (агент ${run.agentId ?? "?"}) не запустился в ${at} — «${error}», отчёта нет. Возвращена в Todo продолжением; запуск не считается в дневной лимит задачи.`,
+          `spawn-line:${run.id}`,
+          "status",
+          task.id,
+        );
+        return;
+      }
       close(run, "failed", { detail: error });
       if (limitRefusal(run, task)) {
         // The provider had no quota: no failure of the task (PLG-80). Back to the queue with its
@@ -428,30 +485,6 @@ export function decide(s: ChainSnapshot): Action[] {
       close(run, "stuck", report());
       actions.push({ kind: "comment", taskId: task.id, onceKey: `stuck:${run.id}`, body: "Эстафета: исполнитель застрял (толчок не помог), место освобождено." });
       digest(task.key, `${task.key} «${task.title}»: исполнитель застрял, место освобождено.`, `notify:stuck:${run.id}`);
-      return;
-    }
-    if (!agent && closedWithDaemon(run, agent, s)) {
-      // Closed with the daemon (PLG-140, restart.ts): no work of the task, and nobody to wait for.
-      // Back to the queue as a continuation in this pass; the run is not counted against the day.
-      const fields = report();
-      close(run, "silent", { ...fields, detail: CLOSED_WITH_DAEMON });
-      setStatus(task, { status: "todo" });
-      actions.push({
-        kind: "putResume",
-        resume: { taskId: task.id, reason: "restart", workspaceId: run.workspaceId ?? executorWorkspace(task.id), reportCommentId: fields.reportCommentId ?? executorReport(task.id), note: reworkNote(task) },
-      });
-      actions.push({
-        kind: "comment",
-        taskId: task.id,
-        onceKey: `restart:${run.id}`,
-        body: `Эстафета: демон перезапущен в ${restartedAt()} — сессия исполнителя закрылась вместе с ним. Задача возвращена в Todo продолжением: новый исполнитель продолжит её в том же рабочем месте и ветке. Этот запуск в дневной лимит задачи не входит.`,
-      });
-      journal(
-        `${task.key}: демон перезапущен в ${restartedAt()} — сессия исполнителя (агент ${run.agentId ?? "?"}) закрыта вместе с ним. Возвращена в Todo продолжением; запуск не считается в дневной лимит задачи.`,
-        `restart-line:${run.id}`,
-        "status",
-        task.id,
-      );
       return;
     }
     if (!agent) {
@@ -734,7 +767,7 @@ export function decide(s: ChainSnapshot): Action[] {
     return (s.taskRuns.get(task.id) ?? []).filter((r) => r.role === "reviewer" && r.outcome === "failed" && r.startedAt >= since && dayKey(r.startedAt, tz) === today);
   };
   // Of them, the ones that count for «twice failed»: not the provider's refusals (PLG-80).
-  const failedChecks = (task: TaskView) => failedReviews(task).filter((r) => !isLimitRefusal(r) && !isClosedWithDaemon(r));
+  const failedChecks = (task: TaskView) => failedReviews(task).filter((r) => !isLimitRefusal(r) && !isCutOff(r));
   // A handoff whose first attempt failed (now, or in an earlier pass / before a restart) and was not retried yet.
   let handoffRetryOf: RelayRun | null = (() => {
     const runs = (s.taskRuns.get(home.id) ?? []).filter((r) => r.role === "handoff").sort((a, b) => a.startedAt.localeCompare(b.startedAt));
@@ -1134,16 +1167,31 @@ export function decide(s: ChainSnapshot): Action[] {
 
   for (const task of tasks) {
     if (task.status !== "in_progress" || touched.has(task.id) || !inChain(task) || has(task, "epic") || has(task, "ask-lead")) continue;
-    const orphan = orphanOf({
+    const orphanInput = {
       task,
       runs: allRuns(task.id),
       live: s.live,
       now,
-      providerOfPreset: (name) => presetFor(name)?.providerId ?? null,
+      providerOfPreset: (name: string) => presetFor(name)?.providerId ?? null,
       changeAuthor: lastStatusChange(task, "in_progress")?.author ?? null,
       relayAuthor: RELAY_AUTHOR_NAME,
-    });
-    if (!orphan) continue;
+    };
+    const orphan = orphanOf(orphanInput);
+    if (!orphan) {
+      // Kept by the owner's stop, nobody alive this long (PLG-246): not returned — the stop is the
+      // owner's — but said once in the feed, so the duty and the director see the task stand.
+      const held = ownerStopped(orphanInput.runs) ? orphanOf({ ...orphanInput, ownerStopHolds: false }) : null;
+      if (held && now - Date.parse(held.since) >= OWNER_STOP_STALE_MINUTES * MINUTE) {
+        const since = dayKey(held.since, tz) === today ? clock(held.since, tz) : `${dayKey(held.since, tz)} ${clock(held.since, tz)}`;
+        journal(
+          `${task.key}: в In Progress без живого исполнителя с ${since} — ${sessionsText(held.sessions)}${pastText(held.past)}. Последний ход записан как остановленный владельцем, поэтому эстафета её сама не возвращает. Вернуть в очередь — \`paseo-tasks update ${task.key} --status todo\`; владелец не останавливал — баг в PLG.`,
+          `owner-stop-stale:${task.id}:${held.since}`,
+          "error",
+          task.id,
+        );
+      }
+      continue;
+    }
     const who = sessionsText(orphan.sessions) + pastText(orphan.past);
     const since = dayKey(orphan.since, tz) === today ? clock(orphan.since, tz) : `${dayKey(orphan.since, tz)} ${clock(orphan.since, tz)}`;
     setStatus(task, { status: "todo" });
@@ -2135,8 +2183,8 @@ export interface DeferredItem {
  */
 export function wasNoWork(run: RelayRun): boolean {
   if (isLimitRefusal(run)) return true;
-  // Closed with the daemon (PLG-140, restart.ts): the work was cut off, not done.
-  if (isClosedWithDaemon(run)) return true;
+  // Closed with the daemon (PLG-140) or its process did not start (PLG-246, restart.ts): cut off, not done.
+  if (isCutOff(run)) return true;
   return run.outcome === "failed" && (run.detail ?? "").startsWith("запуск не удался");
 }
 
