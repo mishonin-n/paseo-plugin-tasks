@@ -235,6 +235,7 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
           db: deps.store.db,
           chainId: chain.id,
           now: now(),
+          passAt: at,
           send: (taskKey, text, channel) => sendNotice(config, taskKey, text, channel),
           batched: (channel) => notifyRoute(config, channel)?.batch ?? true,
           ownerAnsweredSince: (taskKey, since) => {

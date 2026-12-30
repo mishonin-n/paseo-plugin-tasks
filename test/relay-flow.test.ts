@@ -432,6 +432,49 @@ describe("relay flow", () => {
     expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
   });
 
+  // Live on 28.12 (DST-66): a request hung from 22:41 to 23:03, and at 23:11, 30 minutes after it came, the
+  // director got «агент ждёт разрешения» — the row was seen 8 minutes before, within the old 20-minute grace.
+  it("PLG-151: a permission answered before its 30 minutes is gone, not in the digest; one hanging 31 minutes is", async () => {
+    const { make } = board();
+    make("Work");
+    const inbox = { command: ["inbox", "{taskKey}", "{message}"], batch: false };
+    await writeConfig({}, { notify: { decision: inbox, digest: inbox } });
+    const t0 = Date.now();
+    let clock = t0;
+    start({ now: () => clock });
+    await relay!.reconcileNow();
+    const executor = fake.created[0]!;
+    const agent = fake.agents.get(executor.agentId)!;
+    const asks = () => notices.filter((n) => n.join(" ").includes("ждёт разрешения"));
+    const outbox = (key: string) => store.db.prepare<[string], { status: string | null }>("SELECT status FROM relay_outbox WHERE key = ?").get(key)?.status;
+    const at = async (minutes: number) => {
+      clock = t0 + minutes * 60_000;
+      agent.updatedAt = new Date(clock).toISOString();
+      await relay!.reconcileNow();
+    };
+
+    // Hangs 20 minutes, then answered; 10 minutes later (30 after it came) — no line.
+    agent.pendingPermissions = [{ id: "perm-1", name: "Bash", input: { command: "ls" } }];
+    await at(1);
+    await at(11);
+    await at(21);
+    agent.pendingPermissions = [];
+    await at(22);
+    await at(31);
+    expect(asks()).toEqual([]);
+    expect(outbox("notify:permission:perm-1")).toBe("gone");
+
+    // Hangs 31 minutes — the line is there.
+    agent.pendingPermissions = [{ id: "perm-2", name: "Bash", input: { command: "pwd" } }];
+    await at(32);
+    await at(47);
+    await at(61); // 29 minutes — not yet
+    expect(asks()).toEqual([]);
+    await at(63); // 31 minutes
+    expect(asks()).toEqual([["inbox", expect.any(String), expect.stringContaining("агент ждёт разрешения: Bash: `pwd`")]]);
+    expect(outbox("notify:permission:perm-2")).toBe("sent");
+  });
+
   // Live on 29.12 (PLG-158, PLG-201, SRC-49): a comment with --notify to a working executor interrupts its
   // turn (`canceled`) and Paseo starts the next one at once; the relay closed the run «ход остановлен владельцем».
   const turnInterrupted = async (agentId: string) => {
@@ -2451,7 +2494,7 @@ describe("relay flow", () => {
     const events: string[] = [];
     let answered = false;
     const flush = () => flushOutbox({
-      db, chainId: "factory", now: at,
+      db, chainId: "factory", now: at, passAt: at,
       send: async (key, text) => (sent.push([key, text]), "queued"),
       ownerAnsweredSince: () => answered,
       event: (text) => void events.push(text),
@@ -2488,6 +2531,8 @@ describe("relay flow", () => {
     const count = sent.length;
     expect(await flush()).toBeGreaterThan(at); // the next digest is tomorrow
     expect(sent).toHaveLength(count);
+    // p1 was not put by this pass — answered, gone (PLG-151).
+    expect(db.prepare<[], { status: string | null }>("SELECT status FROM relay_outbox WHERE key = 'p1'").get()?.status).toBe("gone");
     expect(answered).toBe(false);
   });
 
