@@ -286,7 +286,12 @@ describe("relay: a task In Progress with nobody alive (PLG-110)", () => {
     for (const patch of snaps) {
       const actions = decide(snap(patch));
       expect(of(actions, "putResume").filter((a) => a.resume.reason === "orphan")).toEqual([]);
-      expect(text(actions, "error").filter((l) => l.includes("без живого исполнителя"))).toEqual([]);
+      // The owner's stop with its session gone longer than 30 minutes is said once for the duty (PLG-246),
+      // without a return: that line is the only one.
+      expect(text(actions, "error").filter((l) => l.includes("без живого исполнителя") && !l.includes("остановленный владельцем"))).toEqual([]);
+      if (!(patch.taskRuns?.get(t.id) ?? []).includes(stopped)) {
+        expect(text(actions, "error").filter((l) => l.includes("остановленный владельцем"))).toEqual([]);
+      }
     }
   });
 

@@ -496,6 +496,84 @@ describe("relay flow", () => {
     expect(fake.created).toHaveLength(1);
   });
 
+  // FVP-39 on 29.12 (Almaty): started 22:54:20, the lead's «Ведущий:» with --notify interrupted its turn at
+  // 22:54:57 and a new one began; at 22:58:55 the PC was restarted — the app stopped the daemon, the turn
+  // failed «Failed to spawn Claude Code process: Process launcher helper IPC disconnected unexpectedly» while
+  // the relay was already down. The daemon came back at 23:08:35; the relay's last seen turn was the canceled
+  // one, and it closed the run «ход остановлен владельцем»: the task stood In Progress 15 hours (PLG-246).
+  const SPAWN = "Failed to spawn Claude Code process: Process launcher helper IPC disconnected unexpectedly";
+  it("PLG-246: a turn interrupted by --notify, then the daemon stopped with the turn after it — the first pass after the start returns the task as closed with the daemon, not the owner's stop; the continuation runs in its workspace, off the day's limit", async () => {
+    const { make } = board();
+    const work = make("Work");
+    await writeConfig({ limits: { runsPerTaskPerDay: 1 } });
+    let shift = 0;
+    start({ now: () => Date.now() + shift });
+    await relay!.reconcileNow();
+    const executor = fake.created.find((c) => executorsOn(work.key, c))!;
+    await domain.createComment({ taskId: work.id, body: "Ведущий: fv report бери из ветки.", notify: true, kind: "agent", authorName: "agent (lead)", threadId: "lead", awaitDelivery: true }, fake.paseo as never);
+    await turnInterrupted(executor.agentId); // the agent works on: its new turn with the comment
+    shift = 4_000;
+    await relay!.reconcileNow();
+    expect(relay!.state.listRunsOfAgent(executor.agentId)).toEqual([expect.objectContaining({ endedAt: null, lastTurn: "canceled" })]);
+
+    // The PC restarts: the relay stops with the daemon; the turn's failure reaches nobody, the agent is closed.
+    relay!.stop();
+    relay = null;
+    fake.agents.get(executor.agentId)!.status = "closed";
+    shift = 10 * 60_000;
+    start({ now: () => Date.now() + shift });
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(work.id)?.status).toBe("todo");
+    expect(relay!.state.listRunsOfAgent(executor.agentId)).toEqual([expect.objectContaining({ outcome: "silent", detail: "сессия закрыта перезапуском демона" })]);
+    expect(relay!.state.listEvents({}).some((e) => e.text.includes("остановлен владельцем"))).toBe(false);
+    expect(relay!.state.listEvents({ type: "status" }).some((e) => e.taskId === work.id && e.text.startsWith(`${work.key}: демон перезапущен в `))).toBe(true);
+
+    await relay!.reconcileNow();
+    const runs = fake.created.filter((c) => executorsOn(work.key, c));
+    expect(runs).toHaveLength(2);
+    expect(runs[1]!.workspaceId).toBe(executor.workspaceId);
+    expect(runs[1]!.prompt).toContain("Продолжение: демон Paseo перезапустили");
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+  });
+
+  it("PLG-246: the executor's process did not start («Failed to spawn … process»), the relay saw the failure — Todo as a continuation on that pass, the cause in the feed and on the card, not counted against the day nor as a failure", async () => {
+    const { make } = board();
+    const work = make("Work");
+    await writeConfig({ limits: { runsPerTaskPerDay: 1 } });
+    let clock = Date.now();
+    start({ now: () => clock });
+    await relay!.reconcileNow();
+    const executor = fake.created.find((c) => executorsOn(work.key, c))!;
+    await agentSays(executor.agentId, work.id, "Начал: собираю APK.");
+    await turnEnds(executor.agentId, null, "failed", SPAWN);
+    fake.agents.get(executor.agentId)!.status = "error";
+    clock = Date.now() + FAILED_TURN_SETTLE_MS + 1_000; // no turn followed the failure (PLG-212)
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(work.id)?.status).toBe("todo");
+    const [run] = relay!.state.listRunsOfAgent(executor.agentId);
+    expect(run).toMatchObject({ outcome: "silent", detail: `процесс агента не запустился: ${SPAWN}` });
+    expect(wasNoWork(run!)).toBe(true);
+    expect(relay!.state.listResumes()).toEqual([expect.objectContaining({ taskId: work.id, reason: "spawn", workspaceId: executor.workspaceId })]);
+    const line = relay!.state.listEvents({ type: "status" }).find((e) => e.taskId === work.id && e.text.includes("процесс исполнителя"))!;
+    expect(line.text).toContain(`${work.key}: процесс исполнителя (агент ${executor.agentId}) не запустился в `);
+    expect(line.text).toContain(SPAWN);
+    expect(line.text).toContain("запуск не считается в дневной лимит задачи");
+    expect(relayComments(work.id).some((b) => b.startsWith("Эстафета: в ") && b.includes("процесс исполнителя не запустился"))).toBe(true);
+    // Not «исполнитель — failed» with a retry: no failure of the task.
+    expect(relay!.state.listResumes().filter((r) => r.reason === "retry")).toEqual([]);
+    // No report to hand off.
+    expect(relay!.state.listUnhandedReports("factory").map((r) => r.agentId)).not.toContain(executor.agentId);
+
+    await relay!.reconcileNow();
+    const runs = fake.created.filter((c) => executorsOn(work.key, c));
+    expect(runs).toHaveLength(2);
+    expect(runs[1]!.workspaceId).toBe(executor.workspaceId);
+    expect(runs[1]!.prompt).toContain("Продолжение: процесс прошлого исполнителя не запустился");
+    expect(relay!.state.listEvents({ type: "launch" }).some((e) => e.text.includes(`на ${work.key} (продолжение: процесс прошлого исполнителя не запустился)`))).toBe(true);
+    expect(relay!.state.listEvents({ type: "sleep" }).filter((e) => e.text.includes("запусков исполнителя сегодня"))).toEqual([]);
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+  });
+
   // Live on 29.12 18:38 Almaty (DST-52, PLG-122): claude's account ran out, the turn failed, and ZeroSub carried the
   // session on in the same agent — a new turn on another account 1–3 s later. The relay's pass 4–6 s after the
   // failure took it for the end: «исполнитель — failed», the task back in Todo while its executor worked on.

@@ -362,3 +362,148 @@ describe("relay: a run closed with the daemon is not counted against runsPerTask
     expect(of(again, "launchReviewer").map((a) => a.taskId)).toEqual([t.id]);
   });
 });
+
+// FVP-39 on 29.12, as the relay's store had it (UTC): the run 1a8480a2 started 17:54:18, the lead's
+// --notify interrupted its turn at 17:54:57 (`canceled`, turns 1) and a new one began; the app stopped
+// the daemon at 17:58:55 with that turn failing «Failed to spawn Claude Code process: Process launcher
+// helper IPC disconnected unexpectedly» — the relay was down and never saw it. The daemon started again at
+// 18:08:35; the pass at 18:08:44 closed the run «ход остановлен владельцем», and the task stood In
+// Progress 15 hours: the PLG-110 rule leaves the owner's stop alone, the duty saw no line (PLG-246).
+const SPAWN = "Failed to spawn Claude Code process: Process launcher helper IPC disconnected unexpectedly";
+const FVP_AGENT = "dc4b3f10-2733-4967-b6c7-0084cc41bdb1";
+function fvp39(runPatch: Partial<RelayRun> = {}) {
+  const t = task("DST-39", {
+    status: "in_progress",
+    updatedAt: "2026-12-29T17:55:02.159Z",
+    threads: [thread(FVP_AGENT, { liveStatus: "closed", workspaceId: "w-39", presetName: "Dev", attachedAt: "2026-12-29T17:54:19.934Z" })],
+    comments: [
+      comment({ kind: "system", authorName: "Tasks", body: "Status changed to In Progress · dispatched to Dev", createdAt: "2026-12-29T17:54:20.162Z" }),
+      comment({ id: "c-lead", authorName: "agent (lead)", body: "Ведущий: `fv report` бери из ветки.", createdAt: "2026-12-29T17:54:57.941Z" }),
+      comment({ id: "c-took", threadId: FVP_AGENT, body: "Принял: расшифровываю `fv report` из ветки.", createdAt: "2026-12-29T17:55:02.159Z" }),
+    ],
+  });
+  const open = run({
+    role: "executor",
+    taskId: t.id,
+    agentId: FVP_AGENT,
+    workspaceId: "w-39",
+    reason: "queue",
+    startedAt: "2026-12-29T17:54:18.756Z",
+    turns: 1,
+    lastTurn: "canceled",
+    lastTurnAt: "2026-12-29T17:54:57.946Z",
+    ...runPatch,
+  });
+  return { t, open };
+}
+const FVP_START = "2026-12-29T18:08:36.000Z";
+const FVP_PASS = Date.parse("2026-12-29T18:08:44.149Z");
+
+describe("relay: FVP-39 — the turn after a --notify interrupt cut off by the daemon is no owner's stop (PLG-246)", () => {
+  it("the last seen turn canceled, the agent gone on the first pass after the start: closed with the daemon, Todo as a continuation, the feed names the restart", () => {
+    const { t, open } = fvp39();
+    const actions = decide(snap({ now: FVP_PASS, tasks: [t], openRuns: [open], runsToday: [open], relayStartedAt: FVP_START }));
+    expect(of(actions, "closeRun")).toEqual([expect.objectContaining({ runId: open.id, outcome: "silent", detail: DAEMON })]);
+    expect(of(actions, "setStatus")).toEqual([expect.objectContaining({ taskId: t.id, status: "todo" })]);
+    expect(of(actions, "putResume").map((a) => a.resume)).toEqual([{ taskId: t.id, reason: "restart", workspaceId: "w-39", reportCommentId: "c-took", note: null }]);
+    expect(text(actions, "status")).toContain(`DST-39: демон перезапущен в 18:08 — сессия исполнителя (агент ${FVP_AGENT}) закрыта вместе с ним. Возвращена в Todo продолжением; запуск не считается в дневной лимит задачи.`);
+    expect(of(actions, "closeRun").some((c) => c.detail === "ход остановлен владельцем")).toBe(false);
+  });
+
+  it("the failure seen before the daemon stopped: the same — closed with the daemon, not a failed run with a retry", () => {
+    const { t, open } = fvp39({ turns: 2, lastTurn: "failed", lastTurnAt: "2026-12-29T17:58:55.666Z", lastError: SPAWN });
+    const actions = decide(snap({ now: FVP_PASS, tasks: [t], openRuns: [open], runsToday: [open], relayStartedAt: FVP_START }));
+    expect(of(actions, "closeRun")).toEqual([expect.objectContaining({ runId: open.id, outcome: "silent", detail: DAEMON })]);
+    expect(of(actions, "putResume").map((a) => a.resume.reason)).toEqual(["restart"]);
+  });
+
+  it("still the owner's stop: the agent alive (idle) after a canceled turn, or closed while the relay ran", () => {
+    const { t, open } = fvp39();
+    const idle = decide(snap({ now: FVP_PASS, tasks: [t], openRuns: [open], live: live(agent(FVP_AGENT, "idle")), relayStartedAt: FVP_START }));
+    expect(of(idle, "closeRun")).toEqual([expect.objectContaining({ runId: open.id, outcome: "canceled", detail: "ход остановлен владельцем" })]);
+    const later = decide(snap({ now: FVP_PASS, tasks: [t], openRuns: [open], relayStartedAt: FVP_START, aliveAtRelayStart: new Set([FVP_AGENT]) }));
+    expect(of(later, "closeRun")).toEqual([expect.objectContaining({ runId: open.id, outcome: "canceled", detail: "ход остановлен владельцем" })]);
+  });
+});
+
+describe("relay: the executor's process did not start — no work of the task (PLG-246)", () => {
+  // The relay ran through it (started long before, the agent alive on its first pass): only the launcher failed.
+  const at = Date.parse("2026-12-29T18:00:00.000Z");
+  const base = { now: at, relayStartedAt: "2026-12-29T10:00:00.000Z", aliveAtRelayStart: new Set([FVP_AGENT]) };
+  const failed = (patch: Partial<RelayRun> = {}) => fvp39({ turns: 2, lastTurn: "failed", lastTurnAt: "2026-12-29T17:58:55.666Z", lastError: SPAWN, ...patch });
+
+  it("the session in error: Todo as a continuation in its workspace on this pass, the session archived, the cause on the card and in the feed", () => {
+    const { t, open } = failed();
+    const actions = decide(snap({ ...base, tasks: [t], openRuns: [open], runsToday: [open], live: live(agent(FVP_AGENT, "error", { lastError: SPAWN })) }));
+    expect(of(actions, "closeRun")).toEqual([expect.objectContaining({ runId: open.id, outcome: "silent", detail: `процесс агента не запустился: ${SPAWN}` })]);
+    expect(of(actions, "setStatus")).toEqual([expect.objectContaining({ taskId: t.id, status: "todo" })]);
+    expect(of(actions, "putResume").map((a) => a.resume)).toEqual([{ taskId: t.id, reason: "spawn", workspaceId: "w-39", reportCommentId: "c-took", note: null }]);
+    expect(of(actions, "archiveAgent")).toEqual([expect.objectContaining({ runId: open.id, agentId: FVP_AGENT, archiveOwnWorkspace: false })]);
+    expect(text(actions, "status")).toEqual([`DST-39: процесс исполнителя (агент ${FVP_AGENT}) не запустился в 17:58 — «${SPAWN}», отчёта нет. Возвращена в Todo продолжением; запуск не считается в дневной лимит задачи.`]);
+    expect(of(actions, "comment").map((c) => c.body)).toEqual([expect.stringContaining("Эстафета: в 17:58 процесс исполнителя не запустился")]);
+    expect(text(actions).some((l) => l.includes("две попытки"))).toBe(false);
+  });
+
+  it("the session closed: the same, nothing to archive", () => {
+    const { t, open } = failed();
+    const actions = decide(snap({ ...base, tasks: [t], openRuns: [open], runsToday: [open] }));
+    expect(of(actions, "putResume").map((a) => a.resume.reason)).toEqual(["spawn"]);
+    expect(of(actions, "archiveAgent")).toEqual([]);
+  });
+
+  it("not counted: two reported runs and one whose process did not start leave the task a run today (runsPerTaskPerDay 3), and no «два запуска не удались»", () => {
+    const t = task("DST-39", { status: "todo" });
+    const day = (n: number, patch: Partial<RelayRun> = {}) => run({ role: "executor", taskId: t.id, startedAt: iso((60 - n) * MIN), endedAt: iso((59 - n) * MIN), outcome: "reported", ...patch });
+    const spawned = { outcome: "silent" as const, detail: `процесс агента не запустился: ${SPAWN}` };
+    const runs = [day(1), day(2), day(3, spawned)];
+    const s = snap({ tasks: [t], runsToday: runs, taskRuns: history(...runs) });
+    expect(executorDayLimit(s, t.id)).toBeNull();
+    const two = [day(1, spawned), day(2, spawned)];
+    expect(executorDayLimit(snap({ tasks: [t], runsToday: two, taskRuns: history(...two) }), t.id)).toBeNull();
+  });
+
+  it("past two such runs a day the failure is as any other: a retry, then two failures — no endless relaunch", () => {
+    const { t, open } = failed();
+    const spawned = [1, 2].map((n) => run({ role: "executor", taskId: t.id, startedAt: `2026-12-29T1${n}:00:00.000Z`, endedAt: `2026-12-29T1${n}:01:00.000Z`, outcome: "silent", detail: `процесс агента не запустился: ${SPAWN}` }));
+    const actions = decide(snap({ ...base, tasks: [t], openRuns: [open], runsToday: [...spawned, open], taskRuns: history(...spawned) }));
+    expect(of(actions, "closeRun")).toEqual([expect.objectContaining({ runId: open.id, outcome: "failed", detail: SPAWN })]);
+    expect(of(actions, "putResume").map((a) => a.resume.reason)).toEqual(["retry"]);
+  });
+
+  it("another error stays a failure: a retry, counted", () => {
+    const { t, open } = failed({ lastError: "process exited with code 1" });
+    const actions = decide(snap({ ...base, tasks: [t], openRuns: [open], runsToday: [open] }));
+    expect(of(actions, "closeRun")).toEqual([expect.objectContaining({ runId: open.id, outcome: "failed", detail: "process exited with code 1" })]);
+    expect(of(actions, "putResume").map((a) => a.resume.reason)).toEqual(["retry"]);
+  });
+});
+
+describe("relay: a task kept by the owner's stop with nobody alive is said in the feed for the duty (PLG-246)", () => {
+  // The run closed «ход остановлен владельцем» at 18:08:44, its session gone; the duty's step 3 looks for such tasks.
+  const stopped = () => {
+    const { t, open } = fvp39();
+    const ended = { ...open, endedAt: "2026-12-29T18:08:44.149Z", outcome: "canceled" as const, detail: "ход остановлен владельцем" };
+    const card = { ...t, comments: [...t.comments, comment({ kind: "system", authorName: "Tasks", body: "No activity for 10 minutes, and no agent could be nudged.", createdAt: "2026-12-29T18:19:38.127Z" })] };
+    return { card, ended };
+  };
+
+  it("longer than 30 minutes: one error line naming the task, the gone session and what to do — the task itself is not moved", () => {
+    const { card, ended } = stopped();
+    const s = snap({ now: Date.parse("2026-12-29T18:50:00.000Z"), tasks: [card], taskRuns: history(ended), runsToday: [ended] });
+    const actions = decide(s);
+    expect(text(actions, "error")).toEqual([
+      `DST-39: в In Progress без живого исполнителя с 18:19 — агент ${FVP_AGENT} (claude) закрыт. Последний ход записан как остановленный владельцем, поэтому эстафета её сама не возвращает. Вернуть в очередь — \`paseo-tasks update DST-39 --status todo\`; владелец не останавливал — баг в PLG.`,
+    ]);
+    expect(of(actions, "journal").find((j) => j.event === "error")?.onceKey).toBe(`owner-stop-stale:${card.id}:2026-12-29T18:19:38.127Z`);
+    expect(of(actions, "setStatus")).toEqual([]);
+    expect(of(actions, "putResume")).toEqual([]);
+  });
+
+  it("quiet: under 30 minutes, or a session still alive (idle — the owner's to carry on)", () => {
+    const { card, ended } = stopped();
+    const early = decide(snap({ now: Date.parse("2026-12-29T18:40:00.000Z"), tasks: [card], taskRuns: history(ended), runsToday: [ended] }));
+    expect(text(early, "error")).toEqual([]);
+    const idle = decide(snap({ now: Date.parse("2026-12-29T20:00:00.000Z"), tasks: [card], taskRuns: history(ended), runsToday: [ended], live: live(agent(FVP_AGENT, "idle")) }));
+    expect(text(idle, "error")).toEqual([]);
+  });
+});

@@ -45,3 +45,30 @@ export function closedWithDaemon(run: Pick<RelayRun, "startedAt" | "endedAt" | "
 export function isClosedWithDaemon(run: Pick<RelayRun, "detail">): boolean {
   return run.detail === CLOSED_WITH_DAEMON;
 }
+
+// The agent's process did not start or its launcher went away (PLG-246). 29.12 22:58 the PC was
+// restarted: the Paseo app stopped the daemon, the process launcher went first, and FVP-39's turn
+// failed «Failed to spawn Claude Code process: Process launcher helper IPC disconnected unexpectedly».
+// No work of the task failed: the session was cut off, like with the daemon (CLOSED_WITH_DAEMON).
+
+/** The detail of a run whose agent process did not start (spawn error): wasNoWork and the feed read it. */
+export const SPAWN_FAILED = "процесс агента не запустился";
+
+/** Spawn failures of one task a day read as no work; more go the way of any failure (retry, two failures). */
+export const SPAWN_FAILURES_PER_DAY = 2;
+
+const SPAWN_ERROR = /failed to spawn .*process|process launcher helper|launcher helper ipc disconnected/i;
+
+/** The turn's error says the agent's process did not start (not the task's failure). */
+export function isSpawnError(error: string | null | undefined): boolean {
+  return Boolean(error && SPAWN_ERROR.test(error));
+}
+
+export function isSpawnFailed(run: Pick<RelayRun, "detail">): boolean {
+  return (run.detail ?? "").startsWith(SPAWN_FAILED);
+}
+
+/** Cut off from outside (the daemon, the process launcher): no work of the task, no report, not counted. */
+export function isCutOff(run: Pick<RelayRun, "detail">): boolean {
+  return isClosedWithDaemon(run) || isSpawnFailed(run);
+}

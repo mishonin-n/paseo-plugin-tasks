@@ -134,6 +134,8 @@ const RESUME_REASONS: Record<string, string> = {
   // PLG-161: «влить и закрыть» did not merge the branch — a conflict with the base or red tests.
   merge: "«влить и закрыть» не влило ветку задачи в базовую — конфликт с базой или красные тесты; причина и вывод — в комментарии-замечаниях, исправь в той же ветке и сдай снова",
   restart: "демон Paseo перезапустили, и сессия прошлого исполнителя закрылась на середине работы; посмотри в ветке и рабочем месте, что уже сделано, и продолжи",
+  // PLG-246: the executor's process did not start or its launcher went away («Failed to spawn … process»).
+  spawn: "процесс прошлого исполнителя не запустился (сбой запуска процесса в Paseo, например при остановке приложения), и сессия оборвалась на середине работы без отчёта; посмотри в ветке и рабочем месте, что уже сделано, и продолжи",
 };
 
 export function executorInstructions(input: ExecutorPromptInput): string {

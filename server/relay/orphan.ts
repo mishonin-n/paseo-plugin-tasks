@@ -18,6 +18,13 @@ export const OWNER_STOPPED = "ход остановлен владельцем";
 /** A session gone this long (closed, or in error) before its task goes back: ZeroSub's continuation comes within a second. */
 export const ORPHAN_GRACE_MINUTES = 10;
 
+/**
+ * A task the owner's stop keeps In Progress, all its sessions gone this long: one error line in the feed
+ * for the duty (PLG-246). FVP-39 29.12: a turn cut off by the daemon read as the owner's stop, and the
+ * task stood 15 hours with no line — the duty and the director saw nothing.
+ */
+export const OWNER_STOP_STALE_MINUTES = 30;
+
 export interface DeadSession {
   agentId: string;
   provider: string | null;
@@ -50,6 +57,8 @@ export interface OrphanInput {
   changeAuthor: string | null;
   // The relay's own author name (ladder.ts RELAY_AUTHOR_NAME).
   relayAuthor: string;
+  // false: the owner's stop of the last executor run does not keep the task (the stale check, PLG-246).
+  ownerStopHolds?: boolean;
 }
 
 /**
@@ -64,7 +73,7 @@ export function orphanOf(input: OrphanInput): Orphan | null {
   if (task.status !== "in_progress") return null;
   if (runs.some((r) => !r.endedAt)) return null; // its open run decides
   const executorRuns = runs.filter((r) => r.role === "executor").sort((a, b) => a.startedAt.localeCompare(b.startedAt));
-  if (executorRuns.at(-1)?.outcome === "canceled" && executorRuns.at(-1)?.detail === OWNER_STOPPED) return null;
+  if (input.ownerStopHolds !== false && ownerStopped(executorRuns)) return null;
   // The relay's other roles on the task (product, director, reviewer) are not its executors: an idle
   // product that answered a question does not keep the task alive.
   const otherRoles = new Set(runs.filter((r) => r.role !== "executor" && r.agentId).map((r) => r.agentId!));
@@ -111,6 +120,12 @@ export function orphanOf(input: OrphanInput): Orphan | null {
   // Their last word: a signed comment of one of them, or an unsigned one (Codex over MCP, PLG-67).
   const report = task.comments.findLast((c) => (c.kind === "agent" && c.threadId !== null && ids.has(c.threadId)) || (c.kind === "user" && c.threadId === null && c.authorName === "cli"));
   return { sessions, since, workspaceId, reportCommentId: report?.id ?? null, past };
+}
+
+/** The last executor run was stopped by the owner (decide.ts OWNER_STOPPED). */
+export function ownerStopped(runs: readonly RelayRun[]): boolean {
+  const last = runs.filter((r) => r.role === "executor").sort((a, b) => a.startedAt.localeCompare(b.startedAt)).at(-1);
+  return last?.outcome === "canceled" && last.detail === OWNER_STOPPED;
 }
 
 /** «; старые сессии прошлых запусков простаивают и не в счёт: ca9c0d44-…, 5d97bef1-…» (PLG-140), or "". */
