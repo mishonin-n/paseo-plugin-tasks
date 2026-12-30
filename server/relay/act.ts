@@ -3,12 +3,12 @@
 import { execFile } from "node:child_process";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { TasksApiStore, TasksDomain } from "../domain";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { copyHeads, createReviewCopy, findReviewTargets, removeReviewCopy, type ReviewCopy } from "../fork/review-copy";
 import { agentLabel, roleWho } from "./continuation";
 import { LEAD_STEP, leadRunReason, openQuestion, productRunReason, questionText, URGENT_LINE, urgentRunReason } from "./ladder";
 import { leadCarries } from "./epic-run";
-import { refCommit, resolveTaskBase, reviewBase, taskBaseBranch, worktreeStart } from "../fork/task-base";
+import { findTaskBase, mergeRepoPaths, refCommit, reviewBase, taskBaseBranch, worktreeStart } from "../fork/task-base";
 import { reviewSource, taskProjectRoot } from "./review-source";
 import { putNotice } from "./outbox";
 import { loadLiveAgents } from "./snapshot";
@@ -342,6 +342,8 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       let baseBranch: string | null;
       let baseRef: string | null = null;
       let baseCommit: string | null = null;
+      // The nested repository the base was found in (PLG-180); null — the project's root.
+      let baseRepo: string | null = null;
       // A preset without worktrees works in the project's shared folder (PLG-102): the task's base is
       // then where the executor starts its branch and what the reviewer diffs from, not a new worktree.
       const sharedFolder = preset.environmentKind !== "new-worktree";
@@ -351,9 +353,12 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         if (baseBranch) {
           const root = await taskProjectRoot(paseo, store, current.id);
           if (!root) throw new Error("Не найден репозиторий проекта для базовой ветки");
-          baseRef = await resolveTaskBase(root, baseBranch);
-          if (sharedFolder) baseCommit = await refCommit(root, baseRef);
-          else forkWorktreeSource = { kind: "worktree", cwd: root, action: "branch-off", baseBranch: baseRef, worktreeSlug: current.key.toLowerCase() };
+          // The project's repository first, then the ones nested in it (PLG-180: the Tasks fork in the factory).
+          const found = await findTaskBase(root, baseBranch, mergeRepoPaths(config.merge, root));
+          baseRef = found.ref;
+          if (found.nested) baseRepo = found.repo;
+          if (sharedFolder) baseCommit = await refCommit(found.repo, baseRef);
+          else forkWorktreeSource = { kind: "worktree", cwd: found.repo, action: "branch-off", baseBranch: baseRef, worktreeSlug: current.key.toLowerCase() };
         }
       } catch (error) {
         // A launch refused over the task's own settings goes up the ladder like any question (PLG-102):
@@ -361,7 +366,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         // provider retries or block the queue, nor sit On Hold with nobody to wake.
         const reason = (error as Error).message;
         const prefix = current.key.split("-")[0]!.toUpperCase();
-        const body = `Вопрос: продакту ${prefix} — исполнитель ${current.key} не запущен: ${reason}. Исправьте строку «База: <ветка>» в описании задачи (ветка должна быть локально или в origin репозитория проекта) или уберите её, чтобы взять базу заготовки; затем ответьте «Продакт: …» и верните задачу в Todo.`;
+        const body = `Вопрос: продакту ${prefix} — исполнитель ${current.key} не запущен: ${reason}. Исправьте строку «База: <ветка>» в описании задачи (ветка должна быть локально или в origin репозитория проекта или одного из вложенных в него — merge.repos в relay.json, git-папки внутри проекта) или уберите её, чтобы взять базу заготовки; затем ответьте «Продакт: …» и верните задачу в Todo.`;
         await perform({ kind: "setStatus", taskId: current.id, status: "on_hold", addLabels: ["question"] }, ctx, journal);
         store.tasks.createComment({ taskId: current.id, kind: "system", authorName: RELAY_AUTHOR, presetName: null, threadId: null, body });
         journal(`${current.key}: исполнитель не запущен — ${reason}. Вопрос продакту ${prefix}, задача On Hold с меткой ${labelName(config, "question")}.`, undefined, { type: "error", taskId: current.id });
@@ -378,6 +383,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         skill: config.skills.executor,
         baseBranch: baseBranch ?? preset.baseBranch,
         baseRef,
+        baseRepo,
         sharedFolder: Boolean(baseBranch) && sharedFolder,
         retryError: action.retryError ?? null,
         resume: resume && resume.reason !== "retry" ? { reason: resume.reason, reportCommentId: resume.reportCommentId, note: resume.note, sameWorkspace } : null,
@@ -451,14 +457,20 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
           if (before) state.setRunHead(run.id, before, JSON.stringify({ copy: heads }));
         }
       }
+      const projectRoot = await taskProjectRoot(paseo, store, current.id).catch(() => null);
+      const baseRoot = projectRoot ?? place.dir;
       const base = await reviewBase({
         description: current.description,
         presetBase: executorPreset?.baseBranch ?? null,
-        projectRoot: () => taskProjectRoot(paseo, store, current.id),
+        projectRoot: async () => projectRoot,
         fallbackDir: place.dir,
         runs: state.listRunsForTask(current.id).filter((r) => r.role === "executor"),
         head: copy?.repos?.find((r) => r.place === "root")?.head ?? headAt?.head ?? null,
+        heads: copy?.repos?.filter((r) => r.place !== "root").map((r) => r.head) ?? [],
+        mergeRepos: baseRoot ? mergeRepoPaths(config.merge, baseRoot) : [],
       });
+      // A base in a nested repository (PLG-180): the reviewer diffs there — in the copy, at its copy.
+      const baseRepoCopy = base.repo ? copy?.repos?.find((r) => resolve(r.repo) === resolve(base.repo!))?.path ?? null : null;
       const extra = (copyPath: string | null) => reviewerInstructions({
         chain: chain.id,
         key: current.key,
@@ -467,6 +479,8 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         baseRef: base.ref,
         baseStart: base.start,
         baseError: base.error,
+        baseRepo: base.repo ?? null,
+        baseRepoCopy,
         round: action.round,
         maxRounds: chain.limits.maxReworks + 1,
         reportCommentId: action.reportCommentId,

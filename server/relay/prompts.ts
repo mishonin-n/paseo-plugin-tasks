@@ -112,6 +112,8 @@ export interface ExecutorPromptInput {
   baseRef?: string | null;
   // The executor works in the project's shared folder, not a worktree the relay branched (PLG-102).
   sharedFolder?: boolean;
+  // The repository nested in the project the base was found in (PLG-180); null — the project's root.
+  baseRepo?: string | null;
   chain: string;
   key: string;
   skill: string;
@@ -140,10 +142,12 @@ const RESUME_REASONS: Record<string, string> = {
 
 export function executorInstructions(input: ExecutorPromptInput): string {
   const out = [`Задача ${input.key}, эстафета «${input.chain}». Работай по навыку \`${input.skill}\`.`];
+  const nested = input.baseRepo ? ` Ветка базы — во вложенном репозитории ${input.baseRepo}, а не в корне проекта: ветка задачи и её коммиты — в этом репозитории.` : "";
   if (input.baseBranch && input.sharedFolder) {
     const ref = input.baseRef ?? input.baseBranch;
-    out.push(`Базовая ветка задачи: ${input.baseBranch}${input.baseRef ? ` (эстафета взяла её как ${input.baseRef})` : ""}. Отдельного worktree нет: ты в общей папке проекта, и ветку от базы эстафета не создавала. Ветки задачи ещё нет — создай её сам от базы (\`git switch -c <ветка задачи> ${ref}\`); есть — продолжай её. Чужие ветки и незакоммиченные чужие изменения в общей папке не трогай. Проверяющий сравнит работу с этой базой. В базовую ветку не вливай без отдельного разрешения задачи.`);
-  } else if (input.baseBranch) out.push(`Базовая ветка задачи: ${input.baseBranch}${input.baseRef ? ` (эстафета взяла её как ${input.baseRef})` : ""}. Новую ветку начинай от неё; продолжение веди в существующей ветке задачи. В базовую ветку не вливай без отдельного разрешения задачи.`);
+    const switchCommand = input.baseRepo ? `git -C ${input.baseRepo} switch -c <ветка задачи> ${ref}` : `git switch -c <ветка задачи> ${ref}`;
+    out.push(`Базовая ветка задачи: ${input.baseBranch}${input.baseRef ? ` (эстафета взяла её как ${input.baseRef})` : ""}.${nested} Отдельного worktree нет: ты в общей папке проекта, и ветку от базы эстафета не создавала. Ветки задачи ещё нет — создай её сам от базы (\`${switchCommand}\`${input.baseRepo ? `; папка репозитория занята чужой веткой — свой worktree: \`git -C ${input.baseRepo} worktree add -b <ветка задачи> <папка> ${ref}\`` : ""}); есть — продолжай её. Чужие ветки и незакоммиченные чужие изменения в общей папке не трогай. Проверяющий сравнит работу с этой базой. В базовую ветку не вливай без отдельного разрешения задачи.`);
+  } else if (input.baseBranch) out.push(`Базовая ветка задачи: ${input.baseBranch}${input.baseRef ? ` (эстафета взяла её как ${input.baseRef})` : ""}.${input.baseRepo ? ` Ветка базы — во вложенном репозитории ${input.baseRepo}: worktree задачи эстафета создала в нём.` : ""} Новую ветку начинай от неё; продолжение веди в существующей ветке задачи. В базовую ветку не вливай без отдельного разрешения задачи.`);
   if (input.retryError) {
     out.push(`Это повтор: прошлая попытка упала с ошибкой «${input.retryError}».`);
   }
@@ -168,6 +172,9 @@ export interface ReviewerPromptInput {
   baseRef?: string | null;
   baseStart?: string | null;
   baseError?: string | null;
+  // The base is in a repository nested in the project (PLG-180), and that repository's place in the copy.
+  baseRepo?: string | null;
+  baseRepoCopy?: string | null;
   chain: string;
   key: string;
   skill: string;
@@ -220,10 +227,15 @@ function baseLine(branch: string, ref: string | null, start: string | null, erro
   return `Базовая ветка задачи: ${branch}. Для diff найди refs/heads/${branch}, иначе refs/remotes/origin/${branch}; сравни изменения через git diff <найденный-ref>...HEAD и git log <найденный-ref>..HEAD. Если базы нет, сообщи об этом в вердикте: не подменяй её другой веткой.`;
 }
 
+function baseRepoLine(repo: string | null, copy: string | null): string {
+  if (!repo) return "";
+  return ` База — во вложенном репозитории ${repo}, а не в корне проекта: git diff и git log запускай в нём${copy ? ` (в твоей копии — ${copy})` : " (в копии — на том же месте внутри неё; нет его там — сделай копию нужного коммита сам)"}.`;
+}
+
 export function reviewerInstructions(input: ReviewerPromptInput): string {
   return [
     `Задача ${input.key}, эстафета «${input.chain}». Ты проверяющий: работай по навыку \`${input.skill}\`.`,
-    ...(input.baseBranch ? [baseLine(input.baseBranch, input.baseRef ?? null, input.baseStart ?? null, input.baseError ?? null)] : []),
+    ...(input.baseBranch ? [baseLine(input.baseBranch, input.baseRef ?? null, input.baseStart ?? null, input.baseError ?? null) + baseRepoLine(input.baseRepo ?? null, input.baseRepoCopy ?? null)] : []),
     `Круг проверки ${input.round} из ${input.maxRounds}.` +
       (input.reportCommentId ? ` Отчёт исполнителя — комментарий ${input.reportCommentId}.` : " Отчёт исполнителя — последний комментарий агента в задаче.") +
       (input.workspaceDirectory ? ` Рабочее место исполнителя: ${input.workspaceDirectory}.` : "") +

@@ -269,6 +269,17 @@ base, remote fetch, defaults, continuation, reviewer copy/diff (including execut
 a local base lagging origin or diverging during the work: the reviewer's own commands show only the
 task's change), a base gone by review time, invalid bases and the error feed.
 
+A base in a repository nested in the project (PLG-180: the Tasks fork's `feat/quota-fallback` inside the
+factory): `findTaskBase` tries the project's root first as before; a branch the root does not have is
+looked for in the repositories nested in it — relay.json `merge.repos` paths inside the root
+(`mergeRepoPaths`) and git folders one or two levels below it (`nestedRepos`; a worktree, with its `.git`
+file, is no repository) — local heads and cached origin refs first, then origin. One repository has it —
+the task's base is there: a `new-worktree` executor's worktree is cut from it (`cwd`), a shared-folder
+executor is told to branch in it (`git -C <repo> switch -c …`), its base commit is the recorded start.
+Several have it — refused as ambiguous; none — the old refusal. The reviewer looks for the recorded start
+in the nested repositories too, against the heads of the copy's repositories, and is told to diff in that
+repository's copy. Regression: `test/relay-task-base-nested.test.ts`.
+
 ## Wait until a time (PLG-35, branch `feat/waiting-until`)
 
 A task waits in Todo with `waiting` until a moment (design §15a): `paseo-tasks update KEY --wait-until <time>
