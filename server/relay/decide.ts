@@ -1366,7 +1366,8 @@ export function decide(s: ChainSnapshot): Action[] {
   // The lead puts the epic In Review with its plan: the code sets approve and the director gets one
   // notice. The director's «да» approves when the plan has no items of the owner's zone (lines with
   // «зона владельца»), the owner's «да» always; other words are remarks. Approved or remarks → back
-  // In Progress for the lead, without approve.
+  // In Progress for the lead, without approve. The feed line has its own once-key (`…-line:`): the
+  // comment comes first in the actions and would take a shared key, leaving no line (PLG-155).
   // Sessions of the relay's own runs: their «Владелец DD.MM: …» is no record of the owner's word.
   const relayThreads = new Set(recentRuns.map((r) => r.agentId).filter((id): id is string => Boolean(id)));
   for (const task of tasks) {
@@ -1397,11 +1398,11 @@ export function decide(s: ChainSnapshot): Action[] {
     } else if (plan.kind === "approved") {
       setStatus(task, { status: "in_progress", remove: ["approve"] });
       actions.push({ kind: "comment", taskId: task.id, onceKey: `epic-plan-approved:${task.id}:${since}`, body: `Эстафета: план одобрен (${plan.who}) ${new Date(now).toISOString().slice(0, 10)}${plan.commentId ? `, комментарий ${plan.commentId}` : ""}. Ведущему: строка в журнал решений, режь подзадачи по плану.` });
-      journal(`${task.key}: план эпика одобрен (${plan.who}).`, `epic-plan-approved:${task.id}:${since}`, "status", task.id);
+      journal(`${task.key}: план эпика одобрен (${plan.who}).`, `epic-plan-approved-line:${task.id}:${since}`, "status", task.id);
     } else {
       setStatus(task, { status: "in_progress", remove: ["approve"] });
       actions.push({ kind: "comment", taskId: task.id, onceKey: `epic-plan-remarks:${plan.commentId}`, body: `Эстафета: правки к плану (${plan.who}, комментарий ${plan.commentId}). Ведущему: переделай план и верни эпик в In Review.` });
-      journal(`${task.key}: правки к плану эпика (${plan.who}) — ведущему.`, `epic-plan-remarks:${plan.commentId}`, "status", task.id);
+      journal(`${task.key}: правки к плану эпика (${plan.who}) — ведущему.`, `epic-plan-remarks-line:${plan.commentId}`, "status", task.id);
     }
   }
 
