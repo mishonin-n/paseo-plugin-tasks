@@ -89,6 +89,12 @@ is not edited). When the agent upstream would wake is a session of a closed rela
 agent of the task's open run, or nowhere (a `note` in the feed). A task whose executor stopped with «Ждёт»
 (run detail `ждёт другую задачу`) goes to the queue as a continuation (resume reason `waiting`) once unblocked.
 Tests: `test/relay-comment-route.test.ts`, «PLG-111» in `test/relay-flow.test.ts`.
+The answer to a question goes to the agent that asked (PLG-235): `paseo-tasks comment --notify --to-agent <id>`
+(one marked line in `cli-runner.ts` passes `toAgentId`; the Telegram plugin gives the session that sent the owner the
+message). In the same wrapper: the asker alive (there, not archived, not closed) takes the place of upstream's
+addressee — the author of the latest agent comment — and the PLG-111 rule above applies to it (a session of a closed
+relay run: the open run's agent or nobody); gone — a `note` and the comment goes as before, to one agent. Without the
+relay the flag is ignored. Tests: «PLG-235» in `test/relay-comment-route.test.ts` and `test/relay-flow.test.ts`.
 Such a comment to an executor at work interrupts its turn (`canceled`) and starts the next one (PLG-227): a canceled
 turn closes the run «ход остановлен владельцем» (`OWNER_STOPPED` in `orphan.ts`) only when the agent is not at work again
 and the canceled turn is at least `CANCEL_SETTLE_MS` (2 s) old; otherwise the run, its slot and its retry on a failure stay.

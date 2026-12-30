@@ -1705,6 +1705,66 @@ describe("relay flow", () => {
     expect(fake.sent.filter(([id]) => id === "agent-old")).toHaveLength(2);
   });
 
+  it("PLG-235: two director sessions commented, the second asked the owner — his answer (--to-agent) wakes only it; it is gone — exactly one session", async () => {
+    const { make } = board();
+    const work = make("DST-63", "on_hold");
+    await writeConfig();
+    start();
+    // The director's passes are not relay runs: sessions of a schedule, idle between turns.
+    const director = (id: string) => fake.agents.set(id, { id, status: "idle", provider: "claude", workspaceId: "hq", updatedAt: new Date().toISOString(), archivedAt: null, pendingPermissions: [] });
+    director("dir-19");
+    director("dir-14");
+    // As 29.12: the 19:00 pass sent the question (paseo-telegram send), the 14:00 one wrote in the task after it.
+    await agentSays("dir-19", work.id, "Директор: спросил владельца про телефон.");
+    await agentSays("dir-14", work.id, "Директор: паспорт поправлен.");
+    const saved = { PASEO_AGENT_ID: process.env.PASEO_AGENT_ID, BB_THREAD_ID: process.env.BB_THREAD_ID };
+    delete process.env.PASEO_AGENT_ID; // the Telegram plugin's paseo-tasks is no agent
+    delete process.env.BB_THREAD_ID;
+    try {
+      const r = await runTasksCli(["comment", work.key, "--notify", "--to-agent", "dir-19", "--json", "--body", "**Владелец ответил в Telegram** (бот компании)\n\n> готов"], store, domain);
+      expect(r.exitCode).toBe(0);
+      expect(JSON.parse(r.stdout).comment.notifiedCount).toBe(1);
+    } finally {
+      for (const [k, v] of Object.entries(saved)) if (v !== undefined) process.env[k] = v;
+    }
+    expect(fake.sent.map(([id]) => id)).toEqual(["dir-19"]);
+    expect(fake.sent[0]![1]).toContain(`New comment on task ${work.key} from cli: **Владелец ответил в Telegram**`);
+
+    // The 19:00 session is gone (archived): the answer wakes one session by the usual rule — the latest commenter.
+    fake.agents.get("dir-19")!.archivedAt = new Date().toISOString();
+    const again = await domain.createComment({ taskId: work.id, body: "**Владелец ответил в Telegram**\n\n> да", notify: true, kind: "user", authorName: "cli", awaitDelivery: true, toAgentId: "dir-19" } as never, fake.paseo as never);
+    expect(fake.sent.slice(1).map(([id]) => id)).toEqual(["dir-14"]);
+    expect(store.tasks.listComments(work.id).find((c) => c.id === again.comment.id)?.notifiedCount).toBe(1);
+    expect(relay!.state.listEvents({ type: "note" }).some((e) => e.taskId === work.id && e.text.includes("отправившая сессия dir-19 закрыта"))).toBe(true);
+    // An agent the daemon does not know is gone too.
+    await domain.createComment({ taskId: work.id, body: "> ещё", notify: true, kind: "user", authorName: "cli", awaitDelivery: true, toAgentId: "nobody" } as never, fake.paseo as never);
+    expect(fake.sent.slice(2).map(([id]) => id)).toEqual(["dir-14"]);
+  });
+
+  it("PLG-235: FVP-39 — the executor at work asked «подключи телефон», a director commented a minute before: «подключил» wakes the executor, not the director", async () => {
+    const { make } = board();
+    const work = make("Work");
+    await writeConfig();
+    start();
+    await relay!.reconcileNow();
+    const executor = fake.created[0]!;
+    fake.agents.set("dir-14", { id: "dir-14", status: "idle", provider: "claude", workspaceId: "hq", updatedAt: new Date().toISOString(), archivedAt: null, pendingPermissions: [] });
+    await agentSays(executor.agentId, work.id, "Жду телефон: android-device take.");
+    await agentSays("dir-14", work.id, "Директор: смотрю очередь.");
+    await domain.createComment({ taskId: work.id, body: "**Владелец ответил в Telegram**\n\n> подключил", notify: true, kind: "user", authorName: "cli", awaitDelivery: true, toAgentId: executor.agentId } as never, fake.paseo as never);
+    expect(fake.sent.map(([id]) => id)).toEqual([executor.agentId]);
+
+    // The executor's run is closed: its answer follows the relay's rule (PLG-111) — held, not to the director.
+    await agentSays(executor.agentId, work.id, "Готово.\nПредлагаю следующим: нет");
+    domain.updateTask({ taskId: work.id, status: "in_review", authorName: `agent (${executor.agentId})` });
+    await turnEnds(executor.agentId);
+    await relay!.reconcileNow();
+    await agentSays("dir-14", work.id, "Директор: ещё раз.");
+    const before = fake.sent.length;
+    await domain.createComment({ taskId: work.id, body: "> нет", notify: true, kind: "user", authorName: "cli", awaitDelivery: true, toAgentId: executor.agentId } as never, fake.paseo as never);
+    expect(fake.sent.slice(before).filter(([id]) => id === "dir-14")).toEqual([]);
+  });
+
   it("PLG-112: after «вернуть» the continuation goes quiet — the silence nudge reaches it, not the idle session of the round before nor the reviewer", async () => {
     const { make } = board();
     const work = make("Work");

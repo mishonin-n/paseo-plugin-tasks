@@ -3,7 +3,7 @@
 // went, as upstream does, to the author of the latest agent comment — the old session — which took
 // the task In Progress outside any run. End to end: test/relay-flow.test.ts, scenarios «PLG-111».
 import { describe, expect, it } from "vitest";
-import { commentPrompt, routeComment } from "../server/relay/comment-route";
+import { askerOf, commentPrompt, isAliveAgent, routeComment } from "../server/relay/comment-route";
 import type { RelayRun } from "../server/relay/state";
 
 function run(patch: Partial<RelayRun>): RelayRun {
@@ -51,5 +51,24 @@ describe("PLG-111: routeComment", () => {
     expect(commentPrompt("DST-47", "agent (product)", "Начинай от integration/android.")).toBe(
       "New comment on task DST-47 from agent (product): Начинай от integration/android.\n\nTreat this as updated context for your work on this task; reply via `paseo-tasks comment DST-47 --body \"...\"` when relevant.",
     );
+  });
+});
+
+describe("PLG-235: the agent that asked", () => {
+  it("askerOf: --to-agent's id, trimmed; nothing else counts", () => {
+    expect(askerOf({ toAgentId: " dir-19 " })).toBe("dir-19");
+    expect(askerOf({ toAgentId: "" })).toBeNull();
+    expect(askerOf({ toAgentId: 5 })).toBeNull();
+    expect(askerOf({})).toBeNull();
+    expect(askerOf(null)).toBeNull();
+  });
+
+  it("isAliveAgent: there, not archived, not closed", () => {
+    expect(isAliveAgent({ agent: { status: "idle", archivedAt: null } })).toBe(true);
+    expect(isAliveAgent({ agent: { status: "running" } })).toBe(true);
+    expect(isAliveAgent({ agent: { status: "idle", archivedAt: "2026-12-29T14:00:00.000Z" } })).toBe(false);
+    expect(isAliveAgent({ agent: { status: "closed", archivedAt: null } })).toBe(false);
+    expect(isAliveAgent(null)).toBe(false);
+    expect(isAliveAgent({ agent: null })).toBe(false);
   });
 });
