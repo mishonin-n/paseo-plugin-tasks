@@ -1572,6 +1572,32 @@ describe("relay flow", () => {
     expect(relay!.state.listEvents({ type: "note" }).some((e) => e.text.includes(`передан агенту ${again.agentId}, который сейчас работает на задаче (исполнитель), а не агенту ${reviewer.agentId} закрытого запуска (проверяющий`))).toBe(true);
   });
 
+  it("PLG-229: the executor comments with --notify in its own task after a closed run's comment — not back to itself, not to the closed session, and the feed does not say nobody is at work", async () => {
+    const { make } = board();
+    const work = make("Work");
+    await writeConfig();
+    start();
+    await relay!.reconcileNow();
+    const executor = fake.created[0]!;
+    // As PLG-227 at 17:39: the latest agent comment on the task is of a session whose run is closed (the product's).
+    const execRun = relay!.state.listOpenRuns().find((r) => r.agentId === executor.agentId)!;
+    const product = "product-plg229";
+    const productRun = relay!.state.insertRun({ chainId: execRun.chainId, role: "product", taskId: work.id, agentId: product });
+    await agentSays(product, work.id, "Продакт: делай по плану.");
+    relay!.state.closeRun(productRun.id, "reported");
+    const sentBefore = fake.sent.length;
+    const { comment } = await domain.createComment(
+      { taskId: work.id, body: "Принял: делаю по плану.", notify: true, kind: "agent", authorName: `agent (${executor.agentId})`, threadId: executor.agentId, awaitDelivery: true },
+      fake.paseo as never,
+    );
+    expect(fake.sent.slice(sentBefore)).toEqual([]);
+    expect(store.tasks.listComments(work.id).find((c) => c.id === comment.id)?.notifiedCount).toBe(0);
+    const notes = relay!.state.listEvents({ type: "note" }).filter((e) => e.taskId === work.id);
+    expect(notes.some((e) => e.text.includes("открытого запуска на задаче нет"))).toBe(false);
+    const own = notes.find((e) => e.text.includes("автор сам работает на задаче"))!;
+    expect(own.text).toContain(`комментарий от agent (${executor.agentId}) — автор сам работает на задаче (исполнитель, открытый запуск); самому себе и агенту ${product} закрытого запуска (продакт,`);
+  });
+
   it("PLG-111: a task that waited is carried on once unblocked — runs closed before the fix too; not one waiting for people, not one still blocked", async () => {
     const { project, make } = board();
     const waitingLabel = store.tasks.createLabel({ projectId: project.id, name: "waiting", color: "gray" });

@@ -26,10 +26,24 @@ describe("PLG-111: routeComment", () => {
   it("the task has an open run with an agent at work — the comment goes to it", () => {
     const now = run({ id: "r-new", agentId: "e2", startedAt: "2026-12-28T05:00:00.000Z" });
     expect(routeComment(OLD, [closed], [now])).toMatchObject({ kind: "redirect", agentId: OLD, to: { id: "r-new", agentId: "e2" } });
-    // Not back to the agent at work when it writes the comment itself.
-    expect(routeComment(OLD, [closed], [now], "e2")).toMatchObject({ kind: "hold" });
+    // Not back to the agent at work when it writes the comment itself — and that is no «nobody at work» (PLG-229).
+    expect(routeComment(OLD, [closed], [now], "e2")).toEqual({ kind: "own", agentId: OLD, closed, author: now });
     // An open run still launching (no agent yet) is nobody to deliver to.
     expect(routeComment(OLD, [closed], [run({ id: "r-launch", agentId: null })])).toMatchObject({ kind: "hold" });
+  });
+
+  it("PLG-229: the executor comments with --notify in its own task after the closed product's comment — «own», not «hold»", () => {
+    // 29.12 PLG-227: the executor 09a65404 (open run e2224089) commented; the latest agent comment was the product's 8ff9ef0b, its run closed at 17:39.
+    const product = run({ id: "r-product", role: "product", agentId: "8ff9ef0b", startedAt: "2026-12-29T17:30:00.000Z", endedAt: "2026-12-29T17:39:00.000Z", outcome: "reported" });
+    const executor = run({ id: "e2224089", agentId: "09a65404", startedAt: "2026-12-29T17:40:00.000Z" });
+    expect(routeComment("8ff9ef0b", [product], [executor], "09a65404")).toEqual({ kind: "own", agentId: "8ff9ef0b", closed: product, author: executor });
+    // Another agent at work on the task beside the author still gets it.
+    const other = run({ id: "r-other", role: "reviewer", agentId: "rv1", startedAt: "2026-12-29T17:41:00.000Z" });
+    expect(routeComment("8ff9ef0b", [product], [executor, other], "09a65404")).toMatchObject({ kind: "redirect", to: { agentId: "rv1" } });
+    // «hold» — only when nobody is at work: no open run, or the author is not one of the task's runs.
+    expect(routeComment("8ff9ef0b", [product], [], "09a65404")).toMatchObject({ kind: "hold" });
+    expect(routeComment("8ff9ef0b", [product], [run({ id: "r-launch", agentId: null })], "09a65404")).toMatchObject({ kind: "hold" });
+    expect(routeComment("8ff9ef0b", [product], [{ ...executor, endedAt: "2026-12-29T17:44:00.000Z" }], "09a65404")).toMatchObject({ kind: "hold" });
   });
 
   it("the latest of the agent's closed runs is named", () => {

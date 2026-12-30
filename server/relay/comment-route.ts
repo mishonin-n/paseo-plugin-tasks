@@ -11,7 +11,10 @@
 // upstream would wake is a session of a closed run of the relay and is not at work in an open one:
 // - the task has an open run with an agent → the comment goes to that agent (the one at work now);
 // - otherwise → it is not delivered; the task goes on through the relay (a task that waited for
-//   another one is carried on as a continuation by the queue, decide.ts «Waited for another task»).
+//   another one is carried on as a continuation by the queue, decide.ts «Waited for another task»);
+// - the author is the task's open run itself (the executor commenting with --notify in its own task)
+//   → not delivered either: not back to its author, not to the closed session (PLG-229 — the feed
+//   said «открытого запуска на задаче нет» while the author's run was open).
 // An agent the relay never ran (started by hand) gets its comments as upstream.
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { TasksApiStore, TasksDomain } from "../domain";
@@ -26,7 +29,9 @@ export type CommentRoute =
   // The addressee's run is closed; the task's open run has an agent at work: it gets the comment.
   | { kind: "redirect"; agentId: string; closed: RelayRun; to: RelayRun & { agentId: string } }
   // The addressee's run is closed and nobody of the relay works on the task: not delivered.
-  | { kind: "hold"; agentId: string; closed: RelayRun };
+  | { kind: "hold"; agentId: string; closed: RelayRun }
+  // The addressee's run is closed and the only one at work on the task is the author: not delivered (PLG-229).
+  | { kind: "own"; agentId: string; closed: RelayRun; author: RelayRun & { agentId: string } };
 
 /**
  * Pure: where a notified comment goes. `target` is the agent upstream would wake, `targetRuns` the
@@ -37,12 +42,14 @@ export function routeComment(target: string | null, targetRuns: readonly RelayRu
   if (!target) return { kind: "upstream" };
   const closed = closedRunOf(target, targetRuns);
   if (!closed) return { kind: "upstream" };
-  const to = openOnTask
-    // Not back to its own author (the agent at work commenting with --notify).
-    .filter((r): r is RelayRun & { agentId: string } => r.endedAt === null && Boolean(r.agentId) && r.agentId !== target && r.agentId !== authorAgentId)
-    .sort((a, b) => a.startedAt.localeCompare(b.startedAt))
-    .at(-1);
-  return to ? { kind: "redirect", agentId: target, closed, to } : { kind: "hold", agentId: target, closed };
+  const atWork = openOnTask
+    .filter((r): r is RelayRun & { agentId: string } => r.endedAt === null && Boolean(r.agentId) && r.agentId !== target)
+    .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+  // Not back to its own author (the agent at work commenting with --notify).
+  const to = atWork.filter((r) => r.agentId !== authorAgentId).at(-1);
+  if (to) return { kind: "redirect", agentId: target, closed, to };
+  const author = authorAgentId ? atWork.filter((r) => r.agentId === authorAgentId).at(-1) : undefined;
+  return author ? { kind: "own", agentId: target, closed, author } : { kind: "hold", agentId: target, closed };
 }
 
 /**
@@ -102,6 +109,12 @@ export function guardCommentDelivery(deps: CommentGuardDeps): () => void {
       const text = `${taskKey}: комментарий от ${author} не передан агенту ${route.agentId} — его запуск (${role}) закрыт в ${when}, а открытого запуска на задаче нет. Задачу ведёт эстафета: в работу её возьмёт очередь.`;
       deps.state.addEvent({ chainId: route.closed.chainId, taskId: comment.taskId, taskKey, type: "note", text });
       deps.log(`[${route.closed.chainId}] ${text}`);
+      return result;
+    }
+    if (route.kind === "own") {
+      const text = `${taskKey}: комментарий от ${author} — автор сам работает на задаче (${ROLE[route.author.role] ?? route.author.role}, открытый запуск); самому себе и агенту ${route.agentId} закрытого запуска (${role}, ${when}) он не передаётся.`;
+      deps.state.addEvent({ chainId: route.author.chainId, taskId: comment.taskId, taskKey, type: "note", text });
+      deps.log(`[${route.author.chainId}] ${text}`);
       return result;
     }
     const deliver = async (): Promise<CreateCommentResult> => {
