@@ -596,19 +596,14 @@ describe("relay flow", () => {
       await relay!.reconcileNow();
       const executor = fake.created[0]!;
       await turnEnds(executor.agentId, null, "failed", FIVE_HOUR); // schedules the pass after the debounce
-      // A pass does file and process I/O: let it finish (setImmediate is not faked) before looking.
-      const passDone = async () => {
-        for (let i = 0; i < 100; i += 1) {
-          await new Promise((resolve) => setImmediate(resolve));
-          await vi.advanceTimersByTimeAsync(5);
-        }
-      };
       clock = Date.now() + 3_100;
       await relay!.reconcileNow(); // the pass after the debounce (an hour in these tests)
       expect(store.tasks.getTask(work.id)?.status).toBe("in_progress"); // within the wait
       clock = Date.now() + FAILED_TURN_SETTLE_MS + 1_500;
       await vi.advanceTimersByTimeAsync(FAILED_TURN_SETTLE_MS); // the wake, not the hourly debounce and interval of the test
-      await passDone();
+      // The wake's pass does file and process I/O: wait for its end, not a number of ticks (PLG-219: under load
+      // 100 setImmediate were not enough and the task was still In Progress).
+      await relay!.settled();
       expect(store.tasks.getTask(work.id)?.status).toBe("todo");
       expect(executorFailedLines(work.key)).toHaveLength(1);
     } finally {

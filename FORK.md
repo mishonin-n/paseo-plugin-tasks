@@ -415,6 +415,16 @@ A fix in an upstream file by exception — upstream has the same bug; upstream P
 - `server/bridge.ts` `buildCliWrapperScript`: the two lines `process.exitCode = …` at the end of the
   `try` and in its `catch`.
 
+## Tests under load (PLG-219, branch `fix/tests-under-load`)
+
+The owner's PC runs the tests beside other agents (load 26–45 on 24 cores). The fork's `vitest.config.ts` (a fork
+file; upstream has no vitest config) raises the limits of a test and a hook from 5 s to 30 s: with a real SQLite
+store on ZFS and real git repositories a test runs 10–25 times slower there, and upstream's `delete.test.ts`
+«deletes at most 200 a call» hit 5 s. The rest of vitest's defaults stay. Races are waited out on a signal, not a
+time: `RelayHandle.settled()` (`server/relay/index.ts`) resolves when the pass running now is done and starts none,
+for a test that lets a timer start a pass; the merge runner's test waits for its `runTests` call; the lease tests
+read the devices at the fake base's own clock (`readDevices(path, base.nowMs)`). Upstream test files stay untouched.
+
 ## Schema rule
 
 Never add fork columns to `MIGRATIONS` in `server/schema.ts`: its versions are positions in
