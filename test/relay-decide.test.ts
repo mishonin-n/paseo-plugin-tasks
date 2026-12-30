@@ -2,7 +2,10 @@
 // Numbers in test names are the rows of §20.
 import { describe, expect, it } from "vitest";
 import { parseRelayConfig, stripJsonComments, type ChainConfig, type RelayConfig } from "../server/relay/config";
-import { choosePreset } from "../server/relay/choose";
+import { choosePreset, reviewList } from "../server/relay/choose";
+import { costlyReason, doneWhenSection } from "../server/relay/review-cost";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { FAILED_TURN_SETTLE_MS } from "../server/relay/continuation";
 import { buildQueue, decide, executorDayLimit, pickReviewPreset, WAITS_FOR_TASK, WAITS_FOR_TIME, type DeferredItem } from "../server/relay/decide";
 import { formatWaitTime, localTimeZone } from "../server/fork/wait-until";
@@ -2135,5 +2138,123 @@ describe("relay: a director's comment while the question waits in the owner's ba
   it("the director's own «Директор: да, делай …» after the batch line still returns the task to Todo", () => {
     const t = plg171([comment({ authorName: dir, threadId: "dir", body: "Директор: да, делай вариант (б) — решаю сам, это обратимо.", createdAt: iso(5 * MIN) })]);
     expect(of(decide(snap({ tasks: [t] })), "setStatus")).toEqual([expect.objectContaining({ taskId: t.id, status: "todo", removeLabels: ["question"] })]);
+  });
+});
+
+describe("relay: Codex checks only the costly tasks (PLG-231, director 30.12)", () => {
+  const RULE = {
+    only: ["Review Codex"],
+    projects: ["PLG"],
+    priorities: ["high", "urgent"],
+    labels: ["release"],
+    text: ["при[её]мк\\p{L}* владельц", "выкладк|выложи", "(?<!\\p{L})цен(?:а|ы|у|е|ой|ам|ами|ах)(?!\\p{L})"],
+  };
+  const cfg = (rule: unknown = RULE) =>
+    config({
+      projects: ["PLG", "SRC", "PRO"],
+      concurrency: 6,
+      costlyReview: rule,
+      executors: {
+        PLG: { preset: "Dev", reviewPresets: ["Review Codex", "Review Claude"] },
+        SRC: { preset: "Dev", reviewPresets: ["Review Codex", "Review Claude"] },
+        // PRO's own list: its own reviewer first, Codex second.
+        PRO: { preset: "Dev", reviewPresets: ["Review Claude", "Review Codex"] },
+      },
+    }, { maxAgents: 8 });
+  const inReview = (key: string, patch: Partial<TaskView> = {}) =>
+    task(key, { status: "in_review", comments: [comment({ kind: "system", body: "Status changed to In Review by agent (a-x)", createdAt: iso(30 * MIN) })], ...patch });
+  const exec = (key: string, provider = "claude") => run({ role: "executor", taskId: `t-${key}`, endedAt: iso(25 * MIN), outcome: "reported", provider });
+  const reviewers = (tasks: TaskView[], patch: Partial<ChainSnapshot> = {}, c = cfg()) => {
+    const taskRuns = new Map(tasks.map((t) => [t.id, [exec(t.key)]]));
+    return Object.fromEntries(of(decide(snap({ cfg: c, tasks, taskRuns, ...patch })), "launchReviewer").map((a) => [a.taskId, a]));
+  };
+
+  it("the rule's reasons: project, priority, label, the title, «Готово, когда» — not the rest of the description", () => {
+    const rule = cfg().chains[0]!.costlyReview!;
+    const base = { prefix: "SRC", priority: "medium" as const, labels: [] as string[], title: "Иконка", description: "" };
+    expect(costlyReason({ ...base, prefix: "plg" }, rule)).toBe("проект PLG");
+    expect(costlyReason({ ...base, priority: "high" }, rule)).toBe("приоритет high");
+    expect(costlyReason({ ...base, priority: "urgent" }, rule)).toBe("приоритет urgent");
+    expect(costlyReason({ ...base, labels: ["release"] }, rule)).toBe("метка release");
+    expect(costlyReason({ ...base, title: "Выкладка 1.4 в Google Play" }, rule)).toBe("в заголовке «Выкладка»");
+    const doneWhen = "## Почему\nВыкладка была в среду, цена выросла.\n\n## Готово, когда\n- приёмка владельца: экран оплаты\n\n## Ссылки\nцены";
+    expect(costlyReason({ ...base, description: doneWhen }, rule)).toBe("в «Готово, когда» «приёмка владельца»");
+    // Words outside «Готово, когда» do not count when it is there; «оценка», «сцена» are not prices.
+    expect(costlyReason({ ...base, description: "## Почему\nвыкладка, цены\n## Готово, когда\n- оценка сцены готова" }, rule)).toBeNull();
+    // No «Готово, когда»: the whole description.
+    expect(costlyReason({ ...base, description: "Поменять цены в лендинге" }, rule)).toBe("в описании «цены»");
+    expect(costlyReason({ ...base, priority: "low", description: undefined }, rule)).toBeNull();
+    expect(doneWhenSection("# T\n### Готово когда\n- a\n#### деталь\n- b\n### Дальше\n- c")).toBe("- a\n#### деталь\n- b");
+    expect(doneWhenSection("без раздела")).toBeNull();
+  });
+
+  it("a costly task gets Codex when it is free, an ordinary one goes straight to Claude; the reason is in the launch's why", () => {
+    const launched = reviewers([
+      inReview("PLG-5"),
+      inReview("SRC-6"),
+      inReview("SRC-7", { priority: "high" }),
+      inReview("SRC-8", { description: "## Готово, когда\n- выложить сборку в закрытый тест" }),
+      inReview("PRO-9"),
+      inReview("PRO-10", { labels: ["release"] }),
+    ]);
+    const by = (id: string) => launched[`t-${id}`]!;
+    expect(by("PLG-5")).toMatchObject({ presetName: "Review Codex", why: "дорогая задача (проект PLG); другой провайдер, чем у исполнителя (claude)" });
+    expect(by("SRC-6")).toMatchObject({ presetName: "Review Claude", why: "обычная задача — «Review Codex» только для дорогих (PLG-231); первая из списка проверяющих" });
+    expect(by("SRC-7")).toMatchObject({ presetName: "Review Codex", why: expect.stringContaining("дорогая задача (приоритет high)") });
+    expect(by("SRC-8")).toMatchObject({ presetName: "Review Codex", why: expect.stringContaining("дорогая задача (в «Готово, когда» «выложить»)") });
+    // A project's own list: an ordinary task drops Codex from it, a costly one still prefers the other provider.
+    expect(by("PRO-9")).toMatchObject({ presetName: "Review Claude", why: expect.stringContaining("обычная задача") });
+    expect(by("PRO-10")).toMatchObject({ presetName: "Review Codex", why: expect.stringContaining("дорогая задача (метка release)") });
+  });
+
+  it("an ordinary task done by Codex is checked by Claude, another provider; without the rule the order is as before", () => {
+    const t = inReview("SRC-6");
+    const fromCodex = of(decide(snap({ cfg: cfg(), tasks: [t], taskRuns: new Map([[t.id, [exec("SRC-6", "codex")]]]) })), "launchReviewer")[0]!;
+    expect(fromCodex).toMatchObject({ presetName: "Review Claude", why: expect.stringContaining("другой провайдер, чем у исполнителя (codex)") });
+    const plain = reviewers([inReview("SRC-6")], {}, cfg(null));
+    expect(plain["t-SRC-6"]).toMatchObject({ presetName: "Review Codex", why: "другой провайдер, чем у исполнителя (claude)" });
+  });
+
+  it("Claude out → an ordinary task's check waits instead of spending Codex; a costly one still goes to Codex", () => {
+    const out = run({ role: "reviewer", taskId: "t-SRC-1", presetName: "Review Claude", provider: "claude", startedAt: iso(6 * MIN), endedAt: iso(5 * MIN), outcome: "failed", detail: "Claude AI usage limit reached" });
+    const tasks = [inReview("SRC-6"), inReview("SRC-7", { priority: "urgent" })];
+    const taskRuns = new Map<string, RelayRun[]>([["t-SRC-1", [out]], ...tasks.map((t) => [t.id, [exec(t.key, "codex")]] as [string, RelayRun[]])]);
+    const actions = decide(snap({ cfg: cfg(), tasks, taskRuns }));
+    const launched = of(actions, "launchReviewer");
+    expect(launched.map((a) => [a.taskId, a.presetName])).toEqual([["t-SRC-7", "Review Codex"]]);
+    const hold = of(actions, "journal").find((j) => j.text.startsWith("SRC-6 (проверка): ждёт"));
+    expect(hold?.text).toContain("другой заготовки нет («Review Codex» — только для дорогих задач)");
+  });
+
+  it("the rule with no other reviewer keeps the list; a bad pattern makes relay.json invalid", () => {
+    const solo = config({ projects: ["SRC"], costlyReview: RULE, executors: { SRC: { preset: "Dev", reviewPresets: ["Review Codex"] } } });
+    const t = inReview("SRC-6");
+    const launched = of(decide(snap({ cfg: solo, tasks: [t], taskRuns: new Map([[t.id, [exec("SRC-6")]]]) })), "launchReviewer")[0]!;
+    expect(launched).toMatchObject({ presetName: "Review Codex", why: expect.stringContaining("других проверяющих, кроме «Review Codex», у проекта нет") });
+    const bad = parseRelayConfig(JSON.stringify({ version: 2, homeTask: "PLG-1", presets: { executor: "Dev", handoff: "H" }, costlyReview: { only: ["X"], text: ["(" ] } }));
+    expect(bad.status).toBe("invalid");
+  });
+
+  // The factory's board/relay.json, when the plugin sits in the factory (plugins/paseo-plugin-tasks*).
+  const BOARD = join(__dirname, "../../../board/relay.json");
+  it.skipIf(!existsSync(BOARD))("the board's relay.json carries the rule: Codex only for costly tasks, Claude for the rest", () => {
+    const file = readFileSync(BOARD, "utf8");
+    const parsed = parseRelayConfig(file);
+    if (parsed.status !== "ok") throw new Error(parsed.status === "invalid" ? parsed.error : "missing");
+    const chain = parsed.config.chains[0]!;
+    expect(chain.costlyReview?.only).toEqual(["Доска · Проверяющий (Codex)"]);
+    const rule = chain.costlyReview!;
+    const base = { prefix: "SRC", priority: "medium" as const, labels: [] as string[], title: "Экран настроек", description: "## Готово, когда\n- тесты зелёные" };
+    expect(costlyReason(base, rule)).toBeNull();
+    expect(costlyReason({ ...base, prefix: "PLG" }, rule)).toBe("проект PLG");
+    expect(costlyReason({ ...base, priority: "high" }, rule)).toBe("приоритет high");
+    expect(costlyReason({ ...base, description: "## Готово, когда\n- Вердикт «приёмка владельца»" }, rule)).not.toBeNull();
+    expect(costlyReason({ ...base, description: "## Готово, когда\n- релиз 1.2 в Google Play" }, rule)).not.toBeNull();
+    expect(costlyReason({ ...base, description: "## Готово, когда\n- новые цены на лендинге" }, rule)).not.toBeNull();
+    expect(costlyReason({ ...base, description: "## Готово, когда\n- страница опубликована на auterva.com" }, rule)).not.toBeNull();
+    const src = reviewList(chain.executors.SRC!, { costly: null }, chain);
+    expect(src.list).toEqual(["Доска · Проверяющий (Claude)"]);
+    expect(reviewList(chain.executors.PRO!, { costly: null }, chain).list).toEqual(["Отдел · Проверяющий"]);
+    expect(reviewList(chain.executors.SRC!, { costly: "проект PLG" }, chain).list).toEqual(["Доска · Проверяющий (Codex)", "Доска · Проверяющий (Claude)"]);
   });
 });

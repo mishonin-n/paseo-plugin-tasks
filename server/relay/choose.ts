@@ -3,7 +3,7 @@
 // handoff and its retry — asks here. Stage 1 reads the per-project presets of
 // relay.json and the presets' own fallbacks; the role-preset step (PLG-19)
 // replaces only this function with role → provider by quota.
-import type { ChainConfig } from "./config";
+import type { ChainConfig, ExecutorConfig } from "./config";
 import type { PresetView } from "./model";
 import { providerKey, roomNames, type AccountRoom, type ProviderLimit } from "./provider-limit";
 import { clock } from "./time";
@@ -22,6 +22,9 @@ export interface PresetRequest {
   avoidProvider?: string | null;
   // Why the run being retried failed (its detail): a missing folder keeps the preset (PLG-68).
   previousError?: string | null;
+  // Reviewer under relay.json costlyReview (PLG-231, review-cost.ts): why the task is costly, null —
+  // an ordinary task (checked without the presets kept for costly ones); absent — no such rule.
+  costly?: string | null;
 }
 
 export interface PresetChoice {
@@ -98,17 +101,34 @@ function chooseByConfig(request: PresetRequest, ctx: ChooseContext): PresetChoic
     return request.attempt > 1 ? retry(cfg.preset, cfg.fallbackPreset) : pick(cfg.preset, `заготовка проекта ${request.prefix}`);
   }
   if (cfg.reviewPresets.length === 0) return "no-reviewer";
-  const name = pickReviewPreset(cfg.reviewPresets, request.avoidProvider ?? null, byName);
+  const { list, note } = reviewList(cfg, request, ctx.chain);
+  const because = (why: string) => (note ? `${note}; ${why}` : why);
+  const name = pickReviewPreset(list, request.avoidProvider ?? null, byName);
   if (request.attempt > 1) {
     // The folder was not there: not the provider's fault, the check stays with the preset chosen for it.
     if (isPlaceError(request.previousError) && request.previous && cfg.reviewPresets.includes(request.previous)) {
-      return pick(request.previous, "повтор проверки: не было рабочего места, не сбой провайдера — та же заготовка");
+      return pick(request.previous, because("повтор проверки: не было рабочего места, не сбой провайдера — та же заготовка"));
     }
-    const next = nextReviewPreset(cfg.reviewPresets, request.previous ?? null)!;
-    return pick(next, "повтор проверки: следующая заготовка из списка");
+    const next = nextReviewPreset(list, request.previous ?? null)!;
+    return pick(next, because("повтор проверки: следующая заготовка из списка"));
   }
   const other = request.avoidProvider && byName(name)?.providerId.toLowerCase() !== providerOf(request.avoidProvider);
-  return pick(name, other ? `другой провайдер, чем у исполнителя (${request.avoidProvider})` : "первая из списка проверяющих");
+  return pick(name, because(other ? `другой провайдер, чем у исполнителя (${request.avoidProvider})` : "первая из списка проверяющих"));
+}
+
+// The review presets for the task (PLG-231): a costly task keeps the whole list, an ordinary one goes
+// without the presets of costlyReview.only — unless nothing else is left. `note` starts the feed's why.
+export function reviewList(cfg: Pick<ExecutorConfig, "reviewPresets">, request: Pick<PresetRequest, "costly">, chain: Pick<ChainConfig, "costlyReview">): { list: string[]; note: string | null; without: string[] } {
+  const all = [...cfg.reviewPresets];
+  const rule = chain.costlyReview;
+  if (!rule || request.costly === undefined) return { list: all, note: null, without: [] };
+  if (request.costly !== null) return { list: all, note: `дорогая задача (${request.costly})`, without: [] };
+  const without = all.filter((name) => rule.only.includes(name));
+  const kept = all.filter((name) => !rule.only.includes(name));
+  const names = without.map((name) => `«${name}»`).join(", ");
+  if (without.length === 0) return { list: all, note: null, without: [] };
+  if (kept.length === 0) return { list: all, note: `обычная задача, но других проверяющих, кроме ${names}, у проекта нет`, without: [] };
+  return { list: kept, note: `обычная задача — ${names} только для дорогих (PLG-231)`, without };
 }
 
 const providerOf = providerKey;
@@ -145,7 +165,10 @@ function avoidLimited(choice: PresetChoice, request: PresetRequest, ctx: ChooseC
   const other = pool.find((name) => !avoid || providerOf(byName(name)!.providerId) !== avoid) ?? pool[0];
   // No preset of another provider: launching would only be refused again, and a refusal is no
   // failure of the task (PLG-80), so nothing else would stop a stream of launches. Wait instead.
-  if (!other) return { ...choice, why: `${choice.why}; ${reason}, другой заготовки нет`, hold: `${reason}, другой заготовки нет` };
+  // An ordinary task does not go to the presets kept for costly ones (PLG-231): it waits as well.
+  const kept = request.role === "reviewer" ? reviewKept(request, ctx) : [];
+  const none = kept.length > 0 ? `другой заготовки нет (${kept.map((name) => `«${name}»`).join(", ")} — только для дорогих задач)` : "другой заготовки нет";
+  if (!other) return { ...choice, why: `${choice.why}; ${reason}, ${none}`, hold: `${reason}, ${none}` };
   const next = limitOf(other);
   return {
     presetName: other,
@@ -169,9 +192,15 @@ function candidates(request: PresetRequest, ctx: ChooseContext): string[] {
   else {
     const cfg = request.prefix ? ctx.chain.executors[request.prefix] : undefined;
     if (!cfg) return [];
-    list = request.role === "executor" ? chainOf(cfg.preset, cfg.fallbackPreset) : [...cfg.reviewPresets];
+    list = request.role === "executor" ? chainOf(cfg.preset, cfg.fallbackPreset) : reviewList(cfg, request, ctx.chain).list;
   }
   return [...new Set(list)];
+}
+
+// The presets an ordinary task's check went without (costlyReview.only), for the hold's text.
+function reviewKept(request: PresetRequest, ctx: ChooseContext): string[] {
+  const cfg = request.prefix ? ctx.chain.executors[request.prefix] : undefined;
+  return cfg ? reviewList(cfg, request, ctx.chain).without : [];
 }
 
 export function nextReviewPreset(list: readonly string[], current: string | null): string | null {

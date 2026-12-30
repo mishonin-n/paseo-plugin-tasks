@@ -1,6 +1,7 @@
 // Pure decider (design/README.md §7, §13, §14, §20). Every reconcile starts
 // from facts; events only wake it up. Nothing here talks to Paseo or SQLite.
 import { STATUS_LABELS, TASK_PRIORITIES, type TaskStatus } from "../../shared/constants";
+import { costlyReason } from "./review-cost";
 import { choosePreset, type PresetRequest } from "./choose";
 import { labelName, projectLimit, type LabelKey } from "./config";
 import { agentLabel, continuationOf, continuationsOf, failedTurnSettlesAt, isAtWork, keptForContinuation, roleWho, turnOf, waitsForContinuation } from "./continuation";
@@ -1952,7 +1953,7 @@ export function decide(s: ChainSnapshot): Action[] {
     const attempt = item.kind === "reviewer" ? failed.length + 1 : retry ? 2 : 1;
     const choice = choosePreset(
       item.kind === "reviewer"
-        ? { role: "reviewer", prefix: item.task.prefix, attempt, previous: failed.at(-1)?.presetName ?? null, previousError: failed.at(-1)?.detail ?? null, avoidProvider: executorProviderFor(item.task) }
+        ? { role: "reviewer", prefix: item.task.prefix, attempt, previous: failed.at(-1)?.presetName ?? null, previousError: failed.at(-1)?.detail ?? null, avoidProvider: executorProviderFor(item.task), ...(chain.costlyReview ? { costly: costlyReason(item.task, chain.costlyReview) } : {}) }
         : { role: "executor", prefix: item.task.prefix, attempt },
       chooseCtx,
     );
