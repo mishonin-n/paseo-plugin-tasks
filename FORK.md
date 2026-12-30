@@ -84,6 +84,11 @@ Such a comment to an executor at work interrupts its turn (`canceled`) and start
 turn closes the run «ход остановлен владельцем» (`OWNER_STOPPED` in `orphan.ts`) only when the agent is not at work again
 and the canceled turn is at least `CANCEL_SETTLE_MS` (2 s) old; otherwise the run, its slot and its retry on a failure stay.
 Tests: «PLG-227» in `test/relay-decide.test.ts` and `test/relay-flow.test.ts`.
+ZeroSub carries a session stopped on its account's limit on in the same agent too — a new turn 1–3 s after the
+failure (PLG-212, design §19g): an executor's failed turn closes its run (`failed`, Todo with a retry) only when the agent
+is not at work again and the failed turn is at least `FAILED_TURN_SETTLE_MS` (15 s, `continuation.ts`) old; meanwhile the
+run, its slot and the task In Progress stay, and the relay looks again right after the wait (`wakeAt` in `index.ts`).
+Tests: «PLG-212» in `test/relay-decide.test.ts` and `test/relay-flow.test.ts`.
 A message in a watched Telegram chat (PLG-24, design §19k): the Telegram plugin only writes the comment
 («**Слушатель Telegram: новый ответ в @chat**», with --notify) and starts nobody. An On Hold task in the chain without
 `question`, `owner`, `approve` and without an open run goes to Todo on such a comment written after it went On Hold

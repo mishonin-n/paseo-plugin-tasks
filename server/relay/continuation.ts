@@ -37,6 +37,21 @@ export function keptForContinuation(run: RelayRun, now: number): boolean {
   return waitsForContinuation(run) && Boolean(run.endedAt) && isLimitRefusal(run) && now - Date.parse(run.endedAt!) < CONTINUATION_WAIT_MS;
 }
 
+/**
+ * How long an executor whose turn failed keeps its run, slot and task In Progress before the failure is
+ * taken for the end of its work (PLG-212). ZeroSub carries a session stopped on its account's limit on in
+ * the same agent too — a new turn on another account 1–3 s after the failure (29.12: DST-52, PLG-122); a
+ * pass that lands in between waits for this, and the relay looks again right after it.
+ */
+export const FAILED_TURN_SETTLE_MS = 15_000;
+
+/** When the failed turn of an open executor run still may be carried on in its agent (ms epoch), else null. */
+export function failedTurnSettlesAt(run: Pick<RelayRun, "role" | "endedAt" | "lastTurn" | "lastTurnAt">): number | null {
+  if (run.role !== "executor" || run.endedAt || run.lastTurn !== "failed" || !run.lastTurnAt) return null;
+  const at = Date.parse(run.lastTurnAt);
+  return Number.isFinite(at) ? at + FAILED_TURN_SETTLE_MS : null;
+}
+
 /** Running or starting its turn, or waiting for a permission. */
 export function isAtWork(agent: LiveAgent): boolean {
   return WORKING.has(agent.status) || agent.pendingPermissionIds.length > 0;

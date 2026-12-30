@@ -8,7 +8,7 @@ import { upperAnswers } from "./ladder";
 import { flushOutbox, NOTIFY_QUEUED, type Channel } from "./outbox";
 import { notifyRoute, readRelayConfig, labelName, type RelayConfig } from "./config";
 import { resolveBoard } from "./board";
-import { continuationsOf, keptForContinuation } from "./continuation";
+import { continuationsOf, failedTurnSettlesAt, keptForContinuation } from "./continuation";
 import { openRelayConfig, registerActiveRelay, relayStatus, setRelayPaused, type PassSummary } from "./control";
 import { relayEventsRpc, relayOpenConfigRpc, relaySetPausedRpc, relayStatusRpc, relayWaitsRpc } from "../../shared/relay-contract";
 import { boardWaits } from "../fork/wait-until";
@@ -221,6 +221,12 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
       // A wait until a time due before the next interval pass (PLG-35): look again right then.
       const nextWait = Math.min(...snapshot.tasks.map((t) => (t.wait ? Date.parse(t.wait.until) : Infinity)).filter((t) => t > at));
       if (Number.isFinite(nextWait) && nextWait - at <= WAIT_WAKE_WINDOW_MS) wakeAt = wakeAt === null ? nextWait + 1_000 : Math.min(wakeAt, nextWait + 1_000);
+      // An executor's failed turn the decider holds for ZeroSub's carry-on in the same agent (PLG-212): look
+      // again right after the wait — a session that really stopped goes back to Todo then, not on the 15-min pass.
+      for (const run of state.listOpenRuns()) {
+        const settles = run.chainId === chain.id ? failedTurnSettlesAt(run) : null;
+        if (settles !== null && settles > at) wakeAt = wakeAt === null ? settles + 1_000 : Math.min(wakeAt, settles + 1_000);
+      }
       const summary = actions.find((a): a is Extract<typeof a, { kind: "summary" }> => a.kind === "summary");
       if (summary) summaries.set(chain.id, { ...summary, at: new Date(at).toISOString() });
       await act(actions, { store: deps.store, domain: deps.domain, paseo, state, config, chain, snapshot, now: at, runCommand: deps.runCommand, log: (m) => log(`[${chain.id}] ${m}`) });

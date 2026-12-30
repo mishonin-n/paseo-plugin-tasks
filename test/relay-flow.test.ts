@@ -10,6 +10,7 @@ import { createApiStore, createDomainHandlers, NUDGE_MESSAGE, sweepStoppedTasks,
 import { startRelay, watchDomain, type RelayHandle } from "../server/relay";
 import { RELAY_AUTHOR } from "../server/relay/act";
 import { wasNoWork } from "../server/relay/decide";
+import { FAILED_TURN_SETTLE_MS } from "../server/relay/continuation";
 import { leadRunReason } from "../server/relay/ladder";
 import { flushOutbox, initOutbox, putNotice } from "../server/relay/outbox";
 import { confirmRunAgents, loadLiveAgents } from "../server/relay/snapshot";
@@ -407,7 +408,8 @@ describe("relay flow", () => {
     const { make } = board();
     const work = make("Work");
     await writeConfig();
-    start();
+    let clock = Date.now();
+    start({ now: () => clock });
     await relay!.reconcileNow();
     const executor = fake.created[0]!;
     fake.agents.get(executor.agentId)!.pendingPermissions = [{ id: "perm-7", name: "Bash", input: { command: "rm -rf /mnt/d/tmp/x/*" } }];
@@ -420,6 +422,7 @@ describe("relay flow", () => {
     expect(held).toEqual([{ channel: "digest", hold_minutes: 30, text: `${work.key} «Work»: агент ждёт разрешения: Bash: \`rm -rf /mnt/d/tmp/x/*\`` }]);
     fake.agents.get(executor.agentId)!.pendingPermissions = [];
     await turnEnds(executor.agentId, null, "failed");
+    clock = Date.now() + FAILED_TURN_SETTLE_MS + 1_000; // no turn followed the failure (PLG-212)
     await relay!.reconcileNow(); // closes the run: Todo + retry record
     await relay!.reconcileNow(); // the queue retries it
     expect(fake.created).toHaveLength(2);
@@ -463,7 +466,7 @@ describe("relay flow", () => {
     expect(fake.created).toHaveLength(1);
 
     await turnEnds(executor.agentId, null, "failed");
-    clock = Date.now() + 8_000;
+    clock = Date.now() + FAILED_TURN_SETTLE_MS + 1_000; // no turn followed the failure (PLG-212)
     await relay!.reconcileNow(); // closes the run: Todo + retry record
     await relay!.reconcileNow(); // the queue carries it on
     expect(fake.created).toHaveLength(2);
@@ -491,6 +494,126 @@ describe("relay flow", () => {
     await relay!.reconcileNow();
     expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
     expect(fake.created).toHaveLength(1);
+  });
+
+  // Live on 29.12 18:38 Almaty (DST-52, PLG-122): claude's account ran out, the turn failed, and ZeroSub carried the
+  // session on in the same agent — a new turn on another account 1–3 s later. The relay's pass 4–6 s after the
+  // failure took it for the end: «исполнитель — failed», the task back in Todo while its executor worked on.
+  const FIVE_HOUR = "You've hit your 5-hour limit · resets 7pm (Asia/Almaty)";
+  const turnStarts = async (agentId: string) => {
+    const agent = fake.agents.get(agentId)!;
+    agent.status = "running";
+    agent.updatedAt = new Date().toISOString();
+    await server.fire("agent.turn_started", { agent: { id: agentId, workspaceId: agent.workspaceId, parentAgentId: null, provider: agent.provider, cwd: tempDir, title: null }, turnId: "t2" });
+  };
+  const executorFailedLines = (key: string) => relay!.state.listEvents({ type: "run" }).filter((e) => e.text.startsWith(`${key}: исполнитель — failed`));
+
+  it("PLG-212: the executor's turn failed on the account's limit and ZeroSub began a new turn in the same agent 1 s later — the task stays In Progress, no «исполнитель — failed», no retry; its report closes the run as usual", async () => {
+    const { make } = board();
+    const work = make("Work");
+    make("Next");
+    await writeConfig({ concurrency: 1 });
+    let clock = Date.now();
+    start({ now: () => clock });
+    await relay!.reconcileNow();
+    const executor = fake.created[0]!;
+    await turnEnds(executor.agentId, null, "failed", FIVE_HOUR);
+    clock = Date.now() + 1_000;
+    await turnStarts(executor.agentId); // ZeroSub: the same session on another account
+    clock = Date.now() + 6_000; // the pass of 29.12, 6 s after the failure
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+    expect(executorFailedLines(work.key)).toEqual([]);
+    expect(relay!.state.listResumes()).toEqual([]);
+    expect(relay!.state.listOpenRuns().map((r) => r.agentId)).toEqual([executor.agentId]);
+    expect(fake.created).toHaveLength(1); // no retry, and «Next» waits for the slot the executor holds
+    // The account's limit is still said once.
+    expect(relay!.state.listEvents({}).filter((e) => e.text.startsWith("Провайдер claude: лимит"))).toHaveLength(1);
+    // Long after the failure, the new turn still at work: the same.
+    clock = Date.now() + 10 * 60_000;
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+    expect(executorFailedLines(work.key)).toEqual([]);
+    // The new turn reports and ends: the run closes «reported», as any other.
+    await agentSays(executor.agentId, work.id, "Готово к проверке.\nПредлагаю следующим: нет");
+    domain.updateTask({ taskId: work.id, status: "in_review", authorName: `agent (${executor.agentId})` });
+    await turnEnds(executor.agentId);
+    await relay!.reconcileNow();
+    expect(relay!.state.listRunsForTask(work.id).find((r) => r.role === "executor")).toMatchObject({ agentId: executor.agentId, outcome: "reported" });
+    expect(executorFailedLines(work.key)).toEqual([]);
+  });
+
+  it("PLG-212: the pass lands between the failure and ZeroSub's new turn — it waits, and the new turn keeps the task In Progress", async () => {
+    const { make } = board();
+    const work = make("Work");
+    await writeConfig();
+    let clock = Date.now();
+    start({ now: () => clock });
+    await relay!.reconcileNow();
+    const executor = fake.created[0]!;
+    await turnEnds(executor.agentId, null, "failed", FIVE_HOUR);
+    clock = Date.now() + 500;
+    await relay!.reconcileNow(); // the agent idle, no new turn yet
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+    expect(relay!.state.listOpenRuns()).toHaveLength(1);
+    await turnStarts(executor.agentId);
+    clock = Date.now() + FAILED_TURN_SETTLE_MS + 60_000;
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+    expect(executorFailedLines(work.key)).toEqual([]);
+    expect(fake.created).toHaveLength(1);
+  });
+
+  it("PLG-212: the session really stopped (no new turn) — after the wait the task is back in Todo with its retry in the same workspace, as before", async () => {
+    const { make } = board();
+    const work = make("Work");
+    await writeConfig();
+    let clock = Date.now();
+    start({ now: () => clock });
+    await relay!.reconcileNow();
+    const executor = fake.created[0]!;
+    await turnEnds(executor.agentId, null, "failed", FIVE_HOUR);
+    clock = Date.now() + 4_000;
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress"); // still within the wait
+    expect(executorFailedLines(work.key)).toEqual([]);
+    clock = Date.now() + FAILED_TURN_SETTLE_MS + 1_000;
+    await relay!.reconcileNow(); // closes the run: Todo + retry record
+    expect(executorFailedLines(work.key).map((e) => e.text)).toEqual([`${work.key}: исполнитель — failed (${FIVE_HOUR})`]);
+    expect(store.tasks.getTask(work.id)?.status).toBe("todo");
+    expect(relay!.state.listResumes()).toEqual([expect.objectContaining({ taskId: work.id, reason: "retry", workspaceId: executor.workspaceId })]);
+  });
+
+  it("PLG-212: the relay looks again by itself right after the wait — a session that really stopped is back in Todo without the next interval pass", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    try {
+      const { make } = board();
+      const work = make("Work");
+      await writeConfig();
+      let clock = Date.now();
+      start({ now: () => clock });
+      await relay!.reconcileNow();
+      const executor = fake.created[0]!;
+      await turnEnds(executor.agentId, null, "failed", FIVE_HOUR); // schedules the pass after the debounce
+      // A pass does file and process I/O: let it finish (setImmediate is not faked) before looking.
+      const passDone = async () => {
+        for (let i = 0; i < 100; i += 1) {
+          await new Promise((resolve) => setImmediate(resolve));
+          await vi.advanceTimersByTimeAsync(5);
+        }
+      };
+      clock = Date.now() + 3_100;
+      await relay!.reconcileNow(); // the pass after the debounce (an hour in these tests)
+      expect(store.tasks.getTask(work.id)?.status).toBe("in_progress"); // within the wait
+      clock = Date.now() + FAILED_TURN_SETTLE_MS + 1_500;
+      await vi.advanceTimersByTimeAsync(FAILED_TURN_SETTLE_MS); // the wake, not the hourly debounce and interval of the test
+      await passDone();
+      expect(store.tasks.getTask(work.id)?.status).toBe("todo");
+      expect(executorFailedLines(work.key)).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a restart between agent creation and setRunAgent: the agent is adopted, no second one (review blocker 1)", async () => {
@@ -709,11 +832,13 @@ describe("relay flow", () => {
     const { make } = board();
     const work = make("Work");
     await writeConfig();
-    start();
+    let clock = Date.now();
+    start({ now: () => clock });
     await relay!.reconcileNow();
     const executor = fake.created[0]!;
     const failed = relay!.state.listOpenRuns()[0]!;
     await turnEnds(executor.agentId, null, "failed", CREDIT);
+    clock = Date.now() + FAILED_TURN_SETTLE_MS + 1_000; // past the wait for a turn in the same agent (PLG-212)
     await relay!.reconcileNow(); // only the failure is seen: Todo with a retry, as before
     expect(store.tasks.getTask(work.id)?.status).toBe("todo");
     expect(relay!.state.listResumes()).toEqual([expect.objectContaining({ taskId: work.id, reason: "retry", note: CREDIT })]);

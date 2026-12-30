@@ -3,6 +3,7 @@
 import { describe, expect, it } from "vitest";
 import { parseRelayConfig, stripJsonComments, type ChainConfig, type RelayConfig } from "../server/relay/config";
 import { choosePreset } from "../server/relay/choose";
+import { FAILED_TURN_SETTLE_MS } from "../server/relay/continuation";
 import { buildQueue, decide, executorDayLimit, pickReviewPreset, WAITS_FOR_TASK, WAITS_FOR_TIME, type DeferredItem } from "../server/relay/decide";
 import { formatWaitTime, localTimeZone } from "../server/fork/wait-until";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "../server/relay/model";
@@ -325,12 +326,50 @@ describe("relay: executor runs", () => {
   });
 
   it("PLG-227: after the interrupt by --notify the agent failed → Todo with its retry in the same workspace", () => {
-    const r = run({ role: "executor", taskId: "t-PLG-5", lastTurn: "failed", lastTurnAt: iso(10_000), lastError: "process exited with code 1", turns: 4 });
+    const r = run({ role: "executor", taskId: "t-PLG-5", lastTurn: "failed", lastTurnAt: iso(20_000), lastError: "process exited with code 1", turns: 4 });
     const t = task("PLG-5", { status: "in_progress" });
     const actions = decide(snap({ tasks: [t], openRuns: [r], live: new Map([[r.agentId!, agent(r.agentId!, "error")]]) }));
     expect(of(actions, "closeRun")).toEqual([expect.objectContaining({ runId: r.id, outcome: "failed" })]);
     expect(of(actions, "setStatus")).toEqual([expect.objectContaining({ taskId: t.id, status: "todo" })]);
     expect(of(actions, "putResume")).toEqual([expect.objectContaining({ resume: expect.objectContaining({ taskId: t.id, reason: "retry", workspaceId: r.workspaceId }) })]);
+  });
+
+  // 29.12 18:38 Almaty (DST-52, PLG-122): the turn failed on claude's account limit and ZeroSub carried the session
+  // on in the same agent a second later; the pass 6 s after the failure returned the task to Todo.
+  const FIVE_HOUR = "You've hit your 5-hour limit · resets 7pm (Asia/Almaty)";
+  it("PLG-212: the turn failed on the account's limit and a new turn began in the same agent → the run stays open, its slot held, the task In Progress", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-5", provider: "claude", lastTurn: "failed", lastTurnAt: iso(6_000), lastError: FIVE_HOUR, turns: 3 });
+    const t = task("PLG-5", { status: "in_progress" });
+    for (const lastTurnAt of [iso(6_000), iso(10 * 60_000)]) {
+      const at = decide(snap({ tasks: [t, task("PLG-6")], openRuns: [{ ...r, lastTurnAt }], live: new Map([[r.agentId!, agent(r.agentId!, "running")]]), cfg: config({ concurrency: 1 }) }));
+      expect(of(at, "closeRun")).toHaveLength(0);
+      expect(of(at, "setStatus")).toHaveLength(0);
+      expect(of(at, "putResume")).toHaveLength(0);
+      expect(of(at, "launchExecutor")).toHaveLength(0); // its slot is held
+    }
+    // The same while the new turn waits for a permission.
+    const asking = decide(snap({ tasks: [t], openRuns: [r], live: new Map([[r.agentId!, agent(r.agentId!, "idle", { pendingPermissionIds: ["p-1"] })]]) }));
+    expect(of(asking, "closeRun")).toHaveLength(0);
+    expect(of(asking, "setStatus")).toHaveLength(0);
+  });
+
+  it("PLG-212: a pass between the failure and the new turn (under FAILED_TURN_SETTLE_MS) holds the run and its slot; after it the task goes back to Todo with its retry", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-5", provider: "claude", lastTurn: "failed", lastTurnAt: iso(2_000), lastError: FIVE_HOUR, turns: 3 });
+    const t = task("PLG-5", { status: "in_progress" });
+    for (const status of ["idle", "error"] as const) {
+      const between = decide(snap({ tasks: [t, task("PLG-6")], openRuns: [r], live: new Map([[r.agentId!, agent(r.agentId!, status)]]), cfg: config({ concurrency: 1 }) }));
+      expect(of(between, "closeRun")).toHaveLength(0);
+      expect(of(between, "setStatus")).toHaveLength(0);
+      expect(of(between, "launchExecutor")).toHaveLength(0);
+    }
+    // Gone from the live list for a moment (reopened on another account): the same.
+    expect(of(decide(snap({ tasks: [t], openRuns: [r] })), "closeRun")).toHaveLength(0);
+    // No new turn within the wait: the session really stopped.
+    const late = { ...r, lastTurnAt: iso(FAILED_TURN_SETTLE_MS + 1_000) };
+    const dead = decide(snap({ tasks: [t], openRuns: [late], live: new Map([[r.agentId!, agent(r.agentId!, "error")]]) }));
+    expect(of(dead, "closeRun")).toEqual([expect.objectContaining({ runId: r.id, outcome: "failed", detail: FIVE_HOUR })]);
+    expect(of(dead, "setStatus")).toEqual([expect.objectContaining({ taskId: t.id, status: "todo" })]);
+    expect(of(dead, "putResume")).toEqual([expect.objectContaining({ resume: expect.objectContaining({ taskId: t.id, reason: "retry", workspaceId: r.workspaceId }) })]);
   });
 
   it("14: after a restart, runs whose agents are gone close by the task status", () => {
@@ -1833,7 +1872,7 @@ describe("relay: a weekly limit is a provider's limit, not the task's failure (P
 
   it("a refused second attempt is not «two attempts failed»: back to Todo with its workspace, no digest", () => {
     const t = task("PLG-68", { status: "in_progress" });
-    const open = run({ role: "executor", taskId: t.id, attempt: 2, lastTurn: "failed", lastTurnAt: iso(2000), lastError: WEEKLY });
+    const open = run({ role: "executor", taskId: t.id, attempt: 2, lastTurn: "failed", lastTurnAt: iso(20_000), lastError: WEEKLY });
     const actions = decide(snap({ tasks: [t], openRuns: [open] }));
     expect(of(actions, "closeRun")[0]).toMatchObject({ runId: open.id, outcome: "failed" });
     expect(of(actions, "setStatus")[0]).toMatchObject({ taskId: t.id, status: "todo" });
@@ -1869,7 +1908,7 @@ describe("relay: a weekly limit is a provider's limit, not the task's failure (P
       why: expect.stringContaining("проба claude после лимита провайдера (отказ в 09:55): в ZeroSub свободен «mishonin.n api» (платный API)"),
     });
     // The refusal seen in a pass while ZeroSub has room is a note, not an error.
-    const open = run({ role: "executor", taskId: "t-PLG-7", lastTurn: "failed", lastTurnAt: iso(2000), lastError: WEEKLY });
+    const open = run({ role: "executor", taskId: "t-PLG-7", lastTurn: "failed", lastTurnAt: iso(20_000), lastError: WEEKLY });
     const seen = decide(snapSolo({ tasks: [task("PLG-7", { status: "in_progress" })], openRuns: [open], accountRoom: new Map([["claude", API]]) }));
     expect(of(seen, "journal").filter((j) => j.onceKey?.startsWith("provider-limit:")).map((j) => [j.event, j.text])).toEqual([
       ["note", expect.stringContaining("В ZeroSub свободен «mishonin.n api» (платный API) — следующий запуск сразу на claude.")],
