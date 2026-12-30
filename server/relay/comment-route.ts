@@ -83,6 +83,33 @@ export interface CommentGuardDeps {
   log: (message: string) => void;
 }
 
+/**
+ * PLG-235: the agent a notified comment is the answer for — `paseo-tasks comment --notify --to-agent <id>`. The
+ * Telegram plugin passes the session that sent the owner the message (`send`, `batch`, `send --device`); upstream
+ * would wake the author of the task's latest agent comment instead (29.12 DST-63: the director's 14:00 pass woke on
+ * the answer to the question of the 19:00 one; 30.12 FVP-39: the director on the answer to the executor's
+ * «подключи телефон»).
+ */
+export function askerOf(input: unknown): string | null {
+  const id = (input as { toAgentId?: unknown } | null)?.toAgentId;
+  return typeof id === "string" && id.trim() ? id.trim() : null;
+}
+
+/** Pure: an agent from `refresh()` is alive when it is there, not archived and not closed. */
+export function isAliveAgent(found: { agent?: { archivedAt?: string | null; status?: string | null } | null } | null | undefined): boolean {
+  const agent = found?.agent;
+  return Boolean(agent) && !agent!.archivedAt && agent!.status !== "closed";
+}
+
+async function askerAlive(paseo: PaseoApi | null, agentId: string): Promise<boolean> {
+  if (!paseo) return false;
+  try {
+    return isAliveAgent((await paseo.agents.ref(agentId).refresh()) as never);
+  } catch {
+    return false; // unknown agent: gone
+  }
+}
+
 /** Wraps `domain.createComment`; returns the unwrap. Off without a live, enabled chain in relay.json. */
 export function guardCommentDelivery(deps: CommentGuardDeps): () => void {
   const target = deps.domain as unknown as { createComment: TasksDomain["createComment"] };
@@ -90,8 +117,23 @@ export function guardCommentDelivery(deps: CommentGuardDeps): () => void {
   const guarded = async function guardedCreateComment(this: unknown, input: CreateCommentInput, paseoOverride?: PaseoApi | null): Promise<CreateCommentResult> {
     const call = (patch: Partial<CreateCommentInput>) => original.call(this ?? deps.domain, { ...input, ...patch }, paseoOverride);
     if (!input.notify) return call({});
-    const decided = routeOf(deps, input.taskId, input.threadId ?? null);
-    if (!decided) return call({});
+    // PLG-235: the agent that asked gets the answer while it is alive; gone — the comment goes as before (one agent).
+    const asker = askerOf(input);
+    const alive = asker ? await askerAlive(paseoOverride ?? deps.getPaseo(), asker) : false;
+    const decided = routeOf(deps, input.taskId, input.threadId ?? null, alive ? asker : null);
+    if (asker && !alive) {
+      const task = deps.store.tasks.getTask(input.taskId);
+      const text = `${task?.key ?? input.taskId}: отправившая сессия ${asker} закрыта — ответ разбудит одного агента по обычному правилу.`;
+      const chainId = decided?.route.closed.chainId ?? liveChainId(deps);
+      if (chainId) deps.state.addEvent({ chainId, taskId: input.taskId, taskKey: task?.key ?? null, type: "note", text });
+      deps.log(text);
+    }
+    if (!decided) {
+      if (!asker || !alive) return call({});
+      // The asker is alive and the relay has nothing against it (not a relay run, or at work in an open one).
+      const result = await call({ notify: false });
+      return deliverTo(deps, result, asker, paseoOverride, input.awaitDelivery, null);
+    }
     const { route, taskKey, tz } = decided;
     const result = await call({ notify: false });
     const comment = result.comment;
@@ -104,28 +146,12 @@ export function guardCommentDelivery(deps: CommentGuardDeps): () => void {
       deps.log(`[${route.closed.chainId}] ${text}`);
       return result;
     }
-    const deliver = async (): Promise<CreateCommentResult> => {
-      const paseo = paseoOverride ?? deps.getPaseo();
-      let notified = 0;
-      try {
-        if (paseo) {
-          await paseo.agents.ref(route.to.agentId).send(commentPrompt(taskKey, author, comment.body));
-          notified = 1;
-        }
-      } catch (error) {
-        console.warn(`Tasks relay: comment ${comment.id} not delivered to ${route.to.agentId}:`, error);
-      }
-      const text = notified
+    return deliverTo(deps, result, route.to.agentId, paseoOverride, input.awaitDelivery, (notified) => ({
+      chainId: route.to.chainId,
+      text: notified
         ? `${taskKey}: комментарий от ${author} передан агенту ${route.to.agentId}, который сейчас работает на задаче (${ROLE[route.to.role] ?? route.to.role}), а не агенту ${route.agentId} закрытого запуска (${role}, ${when}).`
-        : `${taskKey}: комментарий от ${author} не доставлен агенту ${route.to.agentId} (${ROLE[route.to.role] ?? route.to.role}); агенту ${route.agentId} закрытого запуска он не передан.`;
-      deps.state.addEvent({ chainId: route.to.chainId, taskId: comment.taskId, taskKey, type: "note", text });
-      deps.log(`[${route.to.chainId}] ${text}`);
-      const updated = deps.store.transaction(() => deps.store.tasks.updateComment(comment.id, { notifiedCount: notified }));
-      return { ...result, comment: updated };
-    };
-    if (input.awaitDelivery) return deliver();
-    void deliver().catch((error) => console.warn(`Tasks relay: comment ${comment.id}:`, error));
-    return result;
+        : `${taskKey}: комментарий от ${author} не доставлен агенту ${route.to.agentId} (${ROLE[route.to.role] ?? route.to.role}); агенту ${route.agentId} закрытого запуска он не передан.`,
+    }));
   };
   target.createComment = guarded as TasksDomain["createComment"];
   return () => {
@@ -133,16 +159,60 @@ export function guardCommentDelivery(deps: CommentGuardDeps): () => void {
   };
 }
 
+/** The comment is written (without notify): hand it to `agentId` as upstream would, and set its notifiedCount. */
+async function deliverTo(
+  deps: CommentGuardDeps,
+  result: CreateCommentResult,
+  agentId: string,
+  paseoOverride: PaseoApi | null | undefined,
+  awaitDelivery: boolean | undefined,
+  note: ((notified: number) => { chainId: string; text: string }) | null,
+): Promise<CreateCommentResult> {
+  const comment = result.comment;
+  const taskKey = deps.store.tasks.getTask(comment.taskId)?.key ?? comment.taskId;
+  const deliver = async (): Promise<CreateCommentResult> => {
+    const paseo = paseoOverride ?? deps.getPaseo();
+    let notified = 0;
+    try {
+      if (paseo) {
+        await paseo.agents.ref(agentId).send(commentPrompt(taskKey, comment.authorName, comment.body));
+        notified = 1;
+      }
+    } catch (error) {
+      console.warn(`Tasks relay: comment ${comment.id} not delivered to ${agentId}:`, error);
+    }
+    if (note) {
+      const { chainId, text } = note(notified);
+      deps.state.addEvent({ chainId, taskId: comment.taskId, taskKey, type: "note", text });
+      deps.log(`[${chainId}] ${text}`);
+    } else if (!notified) {
+      deps.log(`${taskKey}: комментарий от ${comment.authorName} не доставлен отправившей сессии ${agentId}.`);
+    }
+    const updated = deps.store.transaction(() => deps.store.tasks.updateComment(comment.id, { notifiedCount: notified }));
+    return { ...result, comment: updated };
+  };
+  if (awaitDelivery) return deliver();
+  void deliver().catch((error) => console.warn(`Tasks relay: comment ${comment.id}:`, error));
+  return result;
+}
+
+function liveChainId(deps: CommentGuardDeps): string | null {
+  const loaded = readRelayConfig(deps.store.dataDir);
+  if (loaded.status !== "ok") return null;
+  return loaded.config.chains.find((c) => c.enabled && c.mode === "live")?.id ?? null;
+}
+
 // The agent upstream would wake — as deliverCommentToLatestAgent picks it: the author of the
-// latest agent comment, else the newest attached thread — and where it should go instead.
-function routeOf(deps: CommentGuardDeps, taskId: string, authorAgentId: string | null): { route: Exclude<CommentRoute, { kind: "upstream" }>; taskKey: string; tz: string } | null {
+// latest agent comment, else the newest attached thread; the asker instead when it is given (PLG-235) — and where
+// it should go instead.
+function routeOf(deps: CommentGuardDeps, taskId: string, authorAgentId: string | null, asker: string | null = null): { route: Exclude<CommentRoute, { kind: "upstream" }>; taskKey: string; tz: string } | null {
   const loaded = readRelayConfig(deps.store.dataDir);
   if (loaded.status !== "ok") return null;
   const live = loaded.config.chains.filter((c) => c.enabled && c.mode === "live");
   if (live.length === 0) return null;
   const task = deps.store.tasks.getTask(taskId);
   if (!task) return null;
-  const addressee = deps.store.tasks.getLatestAgentComment(taskId, "")?.threadId ?? deps.store.tasks.listTaskThreads(taskId)[0]?.threadId ?? null;
+  const addressee = asker ?? deps.store.tasks.getLatestAgentComment(taskId, "")?.threadId ?? deps.store.tasks.listTaskThreads(taskId)[0]?.threadId ?? null;
   if (!addressee) return null;
   const route = routeComment(addressee, deps.state.listRunsOfAgent(addressee), deps.state.listOpenRuns().filter((r) => r.taskId === taskId), authorAgentId);
   if (route.kind === "upstream") return null;

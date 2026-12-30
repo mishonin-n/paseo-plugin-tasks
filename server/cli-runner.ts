@@ -1421,6 +1421,7 @@ export async function runTasksCli(
         body,
         notify: parsed.booleans.has("notify"),
         awaitDelivery: true,
+        ...(getFlag(parsed, "to-agent") ? { toAgentId: getFlag(parsed, "to-agent") } : {}), // fork: the asker wakes (PLG-235, FORK.md)
       });
       return {
         exitCode: 0,
