@@ -119,7 +119,7 @@ const carried = (from: string | null | undefined, patch: Partial<LiveAgent> = {}
 
 // The executor's run whose turn failed on the account's credit three seconds ago.
 const failed = (taskId: string, patch: Partial<RelayRun> = {}) =>
-  run({ role: "executor", taskId, workspaceId: "w-src", lastTurn: "failed", lastTurnAt: iso(3000), lastError: CREDIT, ...patch });
+  run({ role: "executor", taskId, workspaceId: "w-src", lastTurn: "failed", lastTurnAt: iso(20_000), lastError: CREDIT, ...patch });
 const failedAgent = (r: RelayRun) => agent(r.agentId!, "error", { workspaceId: "w-src", lastError: CREDIT, updatedAt: iso(3000) });
 
 const live = (...agents: LiveAgent[]) => new Map(agents.map((a) => [a.id, a]));
@@ -302,7 +302,7 @@ describe("relay: a session ZeroSub carried on (PLG-94)", () => {
   it("the continuation failed too: the usual way — Todo with its retry, once; a refusal for a limit is no failure of the task", () => {
     const r = failed("t-DST-46");
     const b = carried(r.agentId, { workspaceId: r.workspaceId, status: "error", lastError: CODEX_LIMIT });
-    const run2 = continuationRun(r, b, { attempt: 2, lastTurn: "failed", lastTurnAt: iso(3000), lastError: CODEX_LIMIT });
+    const run2 = continuationRun(r, b, { attempt: 2, lastTurn: "failed", lastTurnAt: iso(20_000), lastError: CODEX_LIMIT });
     const t = task("DST-46", { status: "in_progress", threads: [attached(b)] });
     const actions = decide(snap({ tasks: [t], openRuns: [run2], live: live(b) }));
     expect(of(actions, "closeRun")).toEqual([expect.objectContaining({ runId: run2.id, outcome: "failed", detail: CODEX_LIMIT })]);

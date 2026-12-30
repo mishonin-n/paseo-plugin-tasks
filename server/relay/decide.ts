@@ -3,7 +3,7 @@
 import { STATUS_LABELS, TASK_PRIORITIES, type TaskStatus } from "../../shared/constants";
 import { choosePreset, type PresetRequest } from "./choose";
 import { labelName, projectLimit, type LabelKey } from "./config";
-import { agentLabel, continuationOf, continuationsOf, isAtWork, keptForContinuation, roleWho, turnOf, waitsForContinuation } from "./continuation";
+import { agentLabel, continuationOf, continuationsOf, failedTurnSettlesAt, isAtWork, keptForContinuation, roleWho, turnOf, waitsForContinuation } from "./continuation";
 import { orphanOf, OWNER_STOPPED, pastText, sessionsText } from "./orphan";
 import { CLOSED_WITH_DAEMON, closedWithDaemon, isClosedWithDaemon } from "./restart";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "./model";
@@ -396,7 +396,15 @@ export function decide(s: ChainSnapshot): Action[] {
       if (run.lastTurnAt && now - Date.parse(run.lastTurnAt) < CANCEL_SETTLE_MS) return holdSlot(run, task);
       return close(run, "canceled", { detail: OWNER_STOPPED });
     }
-    if (run.lastTurn === "failed" || agent?.status === "error") {
+    // A failed turn is the end of the run only when no turn followed it (PLG-212): ZeroSub carries a
+    // session stopped on its account's limit on in the same agent, a new turn 1–3 s later. The agent at
+    // work again keeps its run, slot and task In Progress; a pass between the two waits FAILED_TURN_SETTLE_MS.
+    const turnFailed = run.lastTurn === "failed" || agent?.status === "error";
+    if (turnFailed && agent && isAtWork(agent)) {
+      limitRefusal(run, task); // the account's limit is still said, once per run
+    } else if (turnFailed) {
+      const settlesAt = failedTurnSettlesAt(run);
+      if (settlesAt !== null && now < settlesAt) return holdSlot(run, task);
       const error = run.lastError ?? "ошибка хода";
       close(run, "failed", { detail: error });
       if (limitRefusal(run, task)) {
