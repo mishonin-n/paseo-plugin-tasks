@@ -40,3 +40,18 @@ export function clock(at: number | string, timeZone = "UTC"): string {
   const p = parts(typeof at === "string" ? Date.parse(at) : at, timeZone);
   return `${p.hour}:${p.minute}`;
 }
+
+// When the next calendar day begins in the zone (its first minute): daily limits reset then.
+// Found by search, not by adding the hours left, so a zone that moves its clocks is right too.
+export function nextDayStart(now: number, timeZone = "UTC"): number {
+  const today = dayKey(now, timeZone);
+  let lo = now;
+  let hi = now + 27 * 3600_000;
+  while (hi - lo > 60_000) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    if (dayKey(mid, timeZone) === today) lo = mid;
+    else hi = mid;
+  }
+  // The day begins on a whole minute b, lo < b <= hi < b + 1 min.
+  return Math.floor(hi / 60_000) * 60_000;
+}

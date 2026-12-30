@@ -10,12 +10,12 @@ import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "./
 import { chatIncoming, isOwnerComment, isQuestionComment, ladderHandoffs, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, LEAD_STEP, leadQuestion, PLAN_OWNER_ZONE_LINE, leadRunOf, ownerAnswers, planDecision, openQuestion, productRunOf, questionKeptBy, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type UrgentStage } from "./ladder";
 import { handoffRunOf, isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST, askLeadHoldText, leadAnswerText, ASK_LEAD_NO_EPIC } from "./prompts";
 import { allClosedAt, epicInbox, leadAsk, wakes, type LeadItem } from "./epic-run";
-import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
+import type { EventType, RelayRun, ResumeRow, RunOutcome, RunRole } from "./state";
 
 export { nextReviewPreset, pickReviewPreset } from "./choose";
 export { isOwnerComment, ownerAnswers } from "./ladder";
 import { isLimitRefusal, providerKey, providerLimits, roomNames, PROVIDER_LIMIT_MINUTES } from "./provider-limit";
-import { clock, dayKey, inWorkHours } from "./time";
+import { clock, dayKey, inWorkHours, nextDayStart } from "./time";
 import { formatWaitTime, localTimeZone, waitedLine } from "../fork/wait-until";
 
 const WORKING = new Set(["running", "initializing"]);
@@ -2046,7 +2046,9 @@ export function decide(s: ChainSnapshot): Action[] {
   }
   if (blocked.has("hours")) journal("Пауза: нерабочие часы.", `pause:hours:${chain.id}:${today}`, "pause");
   if (blocked.has("launches")) {
-    journal(`Пауза: лимит запусков ${chain.limits.launchesPerDay} в сутки исчерпан.`, `pause:launches:${chain.id}:${today}`, "pause");
+    // PLG-215: the line says what the limit counts and when launches go on; the key carries the
+    // limit, so a limit raised the same day and used up again is in the feed once more.
+    journal(launchesPauseText(s, chain.limits.launchesPerDay - launchesLeft, waitTz), `pause:launches:${chain.id}:${today}:${chain.limits.launchesPerDay}`, "pause");
   }
   if (blocked.has("maxAgents")) {
     journal(`Пауза: на доске уже ${config.maxAgents} агентов (maxAgents).`, `pause:max:${chain.id}:${today}`, "pause");
@@ -2253,4 +2255,27 @@ function readBaseline(raw: string | null): RefillBaseline | null {
   } catch {
     return null;
   }
+}
+
+// The feed line of a used-up launchesPerDay (PLG-215): every launch of the chain since the start of
+// its day counts — executors, reviewers, the handoff, products and epic leads (role product), the
+// director; who took how many, and when the day ends (the day is counted in the chain's zone, the
+// time is shown in the zone of the feed's other times).
+const LAUNCH_ROLES: Array<[RunRole, string]> = [
+  ["executor", "исполнители"],
+  ["reviewer", "проверяющие"],
+  ["handoff", "передающий"],
+  ["product", "продакты и ведущие эпиков"],
+  ["director", "директор"],
+];
+
+export function launchesPauseText(s: ChainSnapshot, used: number, shownTz: string): string {
+  const { chain } = s;
+  const tz = chain.workHours?.timezone ?? "UTC";
+  const count = (role: RunRole) => s.runsToday.filter((r) => r.role === role).length;
+  const parts = LAUNCH_ROLES.map(([role, name]) => [name, count(role)] as const).filter(([, n]) => n > 0).map(([name, n]) => `${name} ${n}`);
+  const thisPass = used - s.runsToday.length;
+  if (thisPass > 0) parts.push(`в этом проходе ${thisPass}`);
+  const zone = tz === shownTz ? "" : ` (сутки по ${tz})`;
+  return `Пауза: лимит запусков за сутки исчерпан — ${used} из ${chain.limits.launchesPerDay} (launchesPerDay${parts.length ? `; ${parts.join(", ")}` : ""}). Новые запуски — с ${formatWaitTime(nextDayStart(s.now, tz), shownTz)}${zone}, работающие доделывают ход.`;
 }
