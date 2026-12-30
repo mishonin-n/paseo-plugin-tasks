@@ -11,6 +11,7 @@ import { leadRunReason, productRunReason, urgentRunReason } from "../server/rela
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "../server/relay/model";
 import { HANDOFF_PLAN_REASON } from "../server/relay/prompts";
 import type { RelayRun } from "../server/relay/state";
+import { FAILED_TURN_SETTLE_MS } from "../server/relay/continuation";
 
 const NOW = Date.parse("2026-12-29T10:00:00.000Z");
 const iso = (msAgo: number) => new Date(NOW - msAgo).toISOString();
@@ -155,9 +156,9 @@ const summaryOf = (actions: Action[]) => of(actions, "summary")[0]!;
 const launches = (actions: Action[]) => actions.filter((a) => a.kind.startsWith("launch"));
 const agentLabel = (b: LiveAgent) => `агент ${b.id} (${b.provider!.split("/")[0]})`;
 
-// A run of the role whose turn failed on the account's credit three seconds ago, and its agent in error.
+// A run of the role whose turn failed on the account's credit twenty seconds ago (past FAILED_TURN_SETTLE_MS: no new turn in the same agent), and its agent in error.
 const failedTurn = (patch: Partial<RelayRun> & Pick<RelayRun, "role" | "taskId">) =>
-  run({ workspaceId: "w-src", lastTurn: "failed", lastTurnAt: iso(3000), lastError: CREDIT, ...patch });
+  run({ workspaceId: "w-src", lastTurn: "failed", lastTurnAt: iso(20_000), lastError: CREDIT, ...patch });
 const inError = (r: RelayRun) => agent(r.agentId!, "error", { workspaceId: "w-src", lastError: r.lastError, updatedAt: iso(3000) });
 // ZeroSub's continuation of `from`: a Codex agent in the same workspace, the label its only link.
 const carried = (from: string | null | undefined, patch: Partial<LiveAgent> = {}) =>
@@ -476,4 +477,76 @@ describe("relay: the handoff's session ZeroSub carried on (PLG-136)", () => {
       expect.objectContaining({ event: "error", text: `PLG-1: продолжение сбойной сессии (${agentLabel(b)}) работает вместе с передающим эстафеты — два агента на одном ходе; нового запуска нет.` }),
     ]);
   });
+});
+
+// ── The same agent carries the turn on (PLG-234) ─────────────────────
+// ZeroSub carries a session stopped on its account's limit on in the same agent too: a new turn on another
+// account 1–3 s after the failure, no new agent, no label (PLG-212 fixed it for the executor). The product,
+// the urgent product, the director, the lead and the handoff closed «failed» while their agent worked again,
+// and a retry started beside it — two agents on one turn. The reviewer's case is in relay-continuation.test.ts.
+describe("relay: a failed turn of the product, the lead, the director or the handoff carried on in the same agent (PLG-234)", () => {
+  const FIVE_HOUR = "You've hit your 5-hour limit · resets 7pm (Asia/Almaty)";
+  const question = () =>
+    task("PLG-5", { status: "on_hold", labels: ["question"], comments: [comment({ body: "Вопрос: продакту — вариант A или Б?", createdAt: iso(50 * MIN) })] });
+  const raised = comment({ body: "Срочно: сайт отдаёт 502 с 09:50", createdAt: iso(10 * MIN), threadId: "exec", authorName: "agent (exec)" });
+  const passUp = comment({ body: "К директору: срочно — нужен откат DNS", createdAt: iso(8 * MIN), threadId: "prod", authorName: "agent (prod)" });
+  const roles: { name: string; tasks: () => TaskView[]; turn: Partial<RelayRun> & Pick<RelayRun, "role" | "taskId">; failedLine: RegExp | null }[] = [
+    { name: "the product", tasks: () => [question()], turn: { role: "product", taskId: "t-PLG-5", reason: productRunReason("PLG", ["t-PLG-5"]), presetName: "Product" }, failedLine: /^Продакт PLG не справился: / },
+    {
+      name: "the urgent product",
+      tasks: () => [task("PLG-5", { status: "in_progress", labels: ["urgent"], comments: [raised] })],
+      turn: { role: "product", taskId: "t-PLG-5", reason: urgentRunReason("product", "PLG", "t-PLG-5"), presetName: "Product" },
+      failedLine: /^Продакт PLG не справился со срочным PLG-5: /,
+    },
+    {
+      name: "the director",
+      tasks: () => [task("PLG-5", { status: "in_progress", labels: ["urgent"], comments: [raised, passUp] })],
+      turn: { role: "director", taskId: "t-PLG-5", reason: urgentRunReason("director", "PLG", "t-PLG-5"), presetName: "Director" },
+      failedLine: /^Директор не справился со срочным PLG-5: /,
+    },
+    {
+      name: "the lead of an epic",
+      tasks: () => [task("PLG-51", { labels: ["epic"], status: "in_progress", title: "Stats dashboard" })],
+      turn: { role: "product", taskId: "t-PLG-51", reason: leadRunReason("PLG", "t-PLG-51", "plan"), presetName: "Product" },
+      failedLine: /^Ведущий эпика PLG-51 не справился \(/,
+    },
+    // The handoff's first failure writes no line of its own (its retry follows); the closed run is the sign.
+    { name: "the handoff", tasks: () => [], turn: { role: "handoff", taskId: "t-PLG-1", reason: HANDOFF_PLAN_REASON, presetName: "Handoff" }, failedLine: null },
+  ];
+  const failedAgo = (r: (typeof roles)[number], msAgo: number) => run({ workspaceId: "w-src", startedAt: iso(5 * MIN + 30_000), lastTurn: "failed", lastTurnAt: iso(msAgo), lastError: FIVE_HOUR, turns: 2, ...r.turn });
+  const failures = (actions: Action[]) => of(actions, "journal").filter((j) => j.text.includes("не справился"));
+
+  for (const role of roles) {
+    it(`${role.name}: the turn failed on the limit and the same agent began a new turn → the run stays open, no retry, no «не справился»`, () => {
+      // A second after the failure and minutes into the new turn; the new turn waiting for a permission too.
+      for (const [msAgo, status, pending] of [[2_000, "running", []], [5 * MIN, "running", []], [2_000, "idle", ["p-1"]]] as const) {
+        const r = failedAgo(role, msAgo);
+        const actions = decide(snap({ tasks: role.tasks(), openRuns: [r], live: live(agent(r.agentId!, status, { workspaceId: "w-src", pendingPermissionIds: [...pending] })) }));
+        expect(of(actions, "closeRun")).toEqual([]);
+        expect(launches(actions)).toEqual([]);
+        expect(of(actions, "archiveAgent")).toEqual([]);
+        expect(failures(actions)).toEqual([]);
+      }
+      // Its new turn ends as any turn of the role: closed as done, not failed.
+      const r = { ...failedAgo(role, 5 * MIN), lastTurn: "completed" as const, lastTurnAt: iso(1000), lastMessage: "Разобрал.\nПервой: нет" };
+      const done = decide(snap({ tasks: role.tasks(), openRuns: [r], live: live(agent(r.agentId!, "idle", { workspaceId: "w-src" })) }));
+      expect(of(done, "closeRun").map((c) => c.outcome)).not.toContain("failed");
+    });
+
+    it(`${role.name}: a pass between the failure and the new turn waits FAILED_TURN_SETTLE_MS; no new turn by then → failed, as before`, () => {
+      const r = failedAgo(role, 2_000);
+      // The agent idle, in error, or gone from the live list for a moment (reopened on another account).
+      for (const agents of [[agent(r.agentId!, "idle")], [agent(r.agentId!, "error", { lastError: FIVE_HOUR })], []]) {
+        const between = decide(snap({ tasks: role.tasks(), openRuns: [r], live: live(...agents) }));
+        expect(of(between, "closeRun")).toEqual([]);
+        expect(launches(between)).toEqual([]);
+        expect(failures(between)).toEqual([]);
+      }
+      // The session really stopped: no new turn within the wait.
+      const late = failedAgo(role, FAILED_TURN_SETTLE_MS + 1_000);
+      const dead = decide(snap({ tasks: role.tasks(), openRuns: [late], live: live(agent(late.agentId!, "error", { lastError: FIVE_HOUR })) }));
+      expect(of(dead, "closeRun")).toEqual([expect.objectContaining({ runId: late.id, outcome: "failed", detail: FIVE_HOUR })]);
+      if (role.failedLine) expect(failures(dead).map((j) => j.text)).toEqual([expect.stringMatching(role.failedLine)]);
+    });
+  }
 });

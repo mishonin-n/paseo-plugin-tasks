@@ -89,6 +89,11 @@ failure (PLG-212, design §19g): an executor's failed turn closes its run (`fail
 is not at work again and the failed turn is at least `FAILED_TURN_SETTLE_MS` (15 s, `continuation.ts`) old; meanwhile the
 run, its slot and the task In Progress stay, and the relay looks again right after the wait (`wakeAt` in `index.ts`).
 Tests: «PLG-212» in `test/relay-decide.test.ts` and `test/relay-flow.test.ts`.
+The same for every other role (PLG-234): the reviewer, the product, the urgent product and the director, the lead and
+the handoff keep their run (the check's place, the role's turn) while their agent is at work again after a failed turn, and
+wait `FAILED_TURN_SETTLE_MS` before the failure ends it — no retry beside the carried-on turn (two checks of one task).
+One call for all, `turnFailure` in `decide.ts`. Tests: «PLG-234» in `test/relay-continuation.test.ts`,
+`test/relay-continuation-roles.test.ts` and `test/relay-flow.test.ts`.
 A message in a watched Telegram chat (PLG-24, design §19k): the Telegram plugin only writes the comment
 («**Слушатель Telegram: новый ответ в @chat**», with --notify) and starts nobody. An On Hold task in the chain without
 `question`, `owner`, `approve` and without an open run goes to Todo on such a comment written after it went On Hold

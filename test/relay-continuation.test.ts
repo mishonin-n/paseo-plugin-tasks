@@ -547,7 +547,7 @@ describe("relay: a reviewer's session ZeroSub carried on (PLG-95)", () => {
   const reviewed = (key = "DST-46", patch: Partial<TaskView> = {}) =>
     task(key, { status: "in_review", comments: [comment({ kind: "system", body: "Status changed to In Review by agent (a-x)", createdAt: iso(50 * MIN) })], ...patch });
   const failedReview = (taskId: string, patch: Partial<RelayRun> = {}) =>
-    run({ role: "reviewer", taskId, workspaceId: "w-copy", headBefore: "h1", lastTurn: "failed", lastTurnAt: iso(3000), lastError: CODEX_LIMIT, ...patch });
+    run({ role: "reviewer", taskId, workspaceId: "w-copy", headBefore: "h1", lastTurn: "failed", lastTurnAt: iso(20_000), lastError: CODEX_LIMIT, ...patch });
   const reviewerAgent = (r: RelayRun, patch: Partial<LiveAgent> = {}) =>
     agent(r.agentId!, "error", { provider: "codex", workspaceId: "w-copy", lastError: r.lastError, updatedAt: iso(3000), ...patch });
   const carriedReview = (r: RelayRun, patch: Partial<LiveAgent> = {}) => carried(r.agentId, { provider: "claude", workspaceId: "w-copy", ...patch });
@@ -624,7 +624,7 @@ describe("relay: a reviewer's session ZeroSub carried on (PLG-95)", () => {
   it("the continuation failed too: the usual way — the check failed, one retry on the next pass", () => {
     const r = failedReview("t-DST-46");
     const b = carriedReview(r, { status: "error", lastError: CRASH });
-    const run2 = reviewRun(r, b, { lastTurn: "failed", lastTurnAt: iso(10_000), lastError: CRASH });
+    const run2 = reviewRun(r, b, { lastTurn: "failed", lastTurnAt: iso(20_000), lastError: CRASH });
     const t = reviewed("DST-46", { threads: [attached(b)] });
     const history = [closedFailed(r, 60_000)];
     const actions = decide(snap({ tasks: [t], openRuns: [run2], taskRuns: new Map([[t.id, history]]), runsToday: history, live: live(b) }));
@@ -633,6 +633,38 @@ describe("relay: a reviewer's session ZeroSub carried on (PLG-95)", () => {
     const all = [...history, { ...run2, endedAt: iso(5000), outcome: "failed" as const, detail: CRASH }];
     const next = decide(snap({ tasks: [t], taskRuns: new Map([[t.id, all]]), runsToday: all, live: new Map() }));
     expect(of(next, "launchReviewer")).toEqual([expect.objectContaining({ taskId: t.id })]);
+  });
+
+  // PLG-234 (29.12 13:38:48Z, the reviewer of PLG-199): ZeroSub carries the check on in the same agent too — a new
+  // turn on another account 1–3 s after the failure, no new agent. The run closed «проверяющий — failed» and the queue
+  // started a second check of the task beside it.
+  it("PLG-234: the check failed on the account's limit and the same agent began a new turn → the run stays open, no second check, no «проверка не удалась»", () => {
+    const t = reviewed();
+    for (const msAgo of [2_000, 10 * MIN]) {
+      const r = failedReview("t-DST-46", { lastTurnAt: iso(msAgo), turns: 2 });
+      for (const at of [reviewerAgent(r, { status: "running" }), reviewerAgent(r, { status: "idle", pendingPermissionIds: ["p-1"] })]) {
+        const actions = decide(snap({ tasks: [t, reviewed("DST-47")], openRuns: [r], live: live(at), cfg: boardFile({ maxAgents: 9 }) }));
+        expect(of(actions, "closeRun")).toEqual([]);
+        expect(of(actions, "launchReviewer").map((a) => a.taskId)).toEqual(["t-DST-47"]); // DST-46 is checked: no second check
+        expect(of(actions, "archiveAgent")).toEqual([]);
+        expect(of(actions, "journal").filter((j) => j.text.includes("проверка не удалась"))).toEqual([]);
+      }
+    }
+  });
+
+  it("PLG-234: a pass between the failed check and the new turn waits 15 s (FAILED_TURN_SETTLE_MS); no new turn by then → the check failed, as before", () => {
+    const t = reviewed();
+    const r = failedReview("t-DST-46", { lastTurnAt: iso(2_000) });
+    for (const agents of [[reviewerAgent(r)], [reviewerAgent(r, { status: "idle" })], []]) {
+      const between = decide(snap({ tasks: [t], openRuns: [r], live: live(...agents) }));
+      expect(of(between, "closeRun")).toEqual([]);
+      expect(of(between, "launchReviewer")).toEqual([]);
+      expect(of(between, "journal").filter((j) => j.text.includes("проверка не удалась"))).toEqual([]);
+    }
+    const late = failedReview("t-DST-46", { lastTurnAt: iso(16_000) });
+    const dead = decide(snap({ tasks: [t], openRuns: [late], live: live(reviewerAgent(late)) }));
+    expect(of(dead, "closeRun")).toEqual([expect.objectContaining({ runId: late.id, outcome: "failed", detail: CODEX_LIMIT })]);
+    expect(of(dead, "journal").filter((j) => j.text.includes("проверка не удалась"))).toHaveLength(1);
   });
 
   it("the pass came before the continuation: the failed check is closed, the task In Review — the continuation gets the run, the queue no second check", () => {

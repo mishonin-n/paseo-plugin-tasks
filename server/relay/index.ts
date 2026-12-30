@@ -221,8 +221,8 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
       // A wait until a time due before the next interval pass (PLG-35): look again right then.
       const nextWait = Math.min(...snapshot.tasks.map((t) => (t.wait ? Date.parse(t.wait.until) : Infinity)).filter((t) => t > at));
       if (Number.isFinite(nextWait) && nextWait - at <= WAIT_WAKE_WINDOW_MS) wakeAt = wakeAt === null ? nextWait + 1_000 : Math.min(wakeAt, nextWait + 1_000);
-      // An executor's failed turn the decider holds for ZeroSub's carry-on in the same agent (PLG-212): look
-      // again right after the wait — a session that really stopped goes back to Todo then, not on the 15-min pass.
+      // A failed turn (any role) the decider holds for ZeroSub's carry-on in the same agent (PLG-212, PLG-234): look
+      // again right after the wait — a session that really stopped is closed then, not on the 15-min pass.
       for (const run of state.listOpenRuns()) {
         const settles = run.chainId === chain.id ? failedTurnSettlesAt(run) : null;
         if (settles !== null && settles > at) wakeAt = wakeAt === null ? settles + 1_000 : Math.min(wakeAt, settles + 1_000);
