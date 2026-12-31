@@ -456,6 +456,22 @@ time: `RelayHandle.settled()` (`server/relay/index.ts`) resolves when the pass r
 for a test that lets a timer start a pass; the merge runner's test waits for its `runTests` call; the lease tests
 read the devices at the fake base's own clock (`readDevices(path, base.nowMs)`). Upstream test files stay untouched.
 
+## Label filter across projects (PLG-263, branch `fix/plg-263-label-all-projects`)
+
+Labels belong to a project, so one name is one label in each project. Upstream's `list --label <name>` took
+the first label with the name, and without `--project` listed only that project's tasks (`list --label owner`
+showed DST's and none of FVP's, SRC's, PLG's). Now a name stands for every label with it among the projects in
+scope: with `--project` that project's label, as before; without it, every project's. MCP `tasks_list` had no
+label filter; it gets `label` (one name). Code: `server/fork/label-filter.ts`; test `test/fork-label-filter.test.ts`.
+A fix in an upstream file by exception — upstream has the same bug; upstream PR candidate.
+
+**Merge points in upstream files**, each marked `// fork: label filter (FORK.md)`:
+
+- `server/cli-runner.ts`: the import of `./fork/label-filter`; in `list`, the names go through `labelIdsByName`
+  instead of `matches[0]`.
+- `server/bridge.ts`: the import; `...LABEL_MCP_LIST_PROPERTIES` in `tasks_list`'s properties;
+  `argv.push(...labelMcpArgs(name, args))` beside the other fork arguments.
+
 ## Schema rule
 
 Never add fork columns to `MIGRATIONS` in `server/schema.ts`: its versions are positions in

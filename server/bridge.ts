@@ -8,6 +8,7 @@ import { IDEAS_MCP_LIST_PROPERTIES, IDEAS_MCP_UPDATE_PROPERTIES, ideasMcpArgs } 
 import { WAIT_MCP_UPDATE_PROPERTIES, waitMcpArgs } from "./fork/wait-until"; // fork: wait until (FORK.md)
 import { BLOCKS_MCP_TOOLS, blocksMcpArgv } from "./fork/deps"; // fork: task blocks (FORK.md)
 import { ARCHIVED_MCP_LIST_PROPERTIES, archivedMcpArgs } from "./fork/archived"; // fork: archive (FORK.md)
+import { LABEL_MCP_LIST_PROPERTIES, labelMcpArgs } from "./fork/label-filter"; // fork: label filter (FORK.md)
 
 export interface TasksBridgeHandle {
   readonly url: string;
@@ -75,6 +76,7 @@ const MCP_TOOLS = [
         },
         ...IDEAS_MCP_LIST_PROPERTIES, // fork: ideas (FORK.md)
         ...ARCHIVED_MCP_LIST_PROPERTIES, // fork: archive (FORK.md)
+        ...LABEL_MCP_LIST_PROPERTIES, // fork: label filter (FORK.md)
       },
       additionalProperties: false,
     },
@@ -355,6 +357,7 @@ async function executeMcpToolCall(
     defaultThreadId;
 
   argv.push(...ideasMcpArgs(name, args)); // fork: ideas (FORK.md)
+  argv.push(...labelMcpArgs(name, args)); // fork: label filter (FORK.md)
   argv.push(...archivedMcpArgs(name, args)); // fork: archive (FORK.md)
   argv.push(...waitMcpArgs(name, args)); // fork: wait until (FORK.md)
   const blocksArgv = blocksMcpArgv(name, args); // fork: task blocks (FORK.md)
