@@ -19,6 +19,7 @@ import { z } from "zod";
 import type { TasksApiStore } from "../domain";
 import { readRelayConfig, type RelayConfig } from "../relay/config";
 import type { RelayState } from "../relay/state";
+import { taskBaseBranch } from "./task-base";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -42,6 +43,12 @@ const archiveSchema = z.object({
   // A worktree's branch counts as merged when it is in one of these (local or origin/), in the base
   // the relay recorded for the task, or in the repository's origin/HEAD.
   baseBranches: z.array(z.string().min(1)).default(["main", "master"]),
+  // Shared branches of a project, by its prefix (PLG-290): Dostato takes what is accepted into
+  // `integration/android`, not master. Besides these: the task's own «База:» line and the relay's record.
+  projectBases: z.record(z.string().min(1), z.array(z.string().min(1))).default({}),
+  // Branches that never count as a base, whatever names them (PLG-290): `*` stands for any characters.
+  // A stand's `integration/dev-*` gathers branches not accepted yet, so being in it is not being merged.
+  notBases: z.array(z.string().min(1)).default([]),
   // At most so many workspaces archived in one live pass; the rest go on the next one.
   maxPerPass: z.number().int().min(1).default(40),
 });
@@ -186,9 +193,20 @@ function isDirectory(path: string | null): boolean {
   }
 }
 
+// `integration/dev-*` → a test of a short ref name (local or origin/).
+export function branchPattern(patterns: readonly string[]): (ref: string) => boolean {
+  const escape = (part: string) => part.replace(/[.+?^$|()[\]{}\\]/g, "\\$&");
+  const res = patterns.map((p) => new RegExp("^" + p.replace(/^origin\//, "").split("*").map(escape).join(".*") + "$"));
+  return (ref) => {
+    const short = ref.replace(/^origin\//, "");
+    return res.some((re) => re.test(short));
+  };
+}
+
 // Why a worktree may not go, or null when it may: its branch is in a base branch and nothing is
 // left uncommitted or untracked (ignored files are build output, they go with the folder).
-export async function worktreeBlock(ws: Pick<ArchiveWorkspaceInfo, "directory" | "branch">, bases: readonly string[], git: Git): Promise<string | null> {
+// `notBases` never count, not even the repository's origin/HEAD (a stand's integration/dev-*, PLG-290).
+export async function worktreeBlock(ws: Pick<ArchiveWorkspaceInfo, "directory" | "branch">, bases: readonly string[], git: Git, notBases: readonly string[] = []): Promise<string | null> {
   const dir = ws.directory;
   // The executor removed the worktree after merging (PLG-68): nothing is left to lose.
   if (!isDirectory(dir)) return null;
@@ -215,18 +233,27 @@ export async function worktreeBlock(ws: Pick<ArchiveWorkspaceInfo, "directory" |
   const originHead = (await git(dir!, ["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"]).catch(() => "")).trim();
   if (originHead) candidates.add(originHead);
   const branch = ws.branch ?? ((await git(dir!, ["symbolic-ref", "-q", "--short", "HEAD"]).catch(() => "")).trim() || null);
+  const notBase = branchPattern(notBases);
   const tried: string[] = [];
   for (const ref of candidates) {
     // The branch itself and its own copy on origin are no base.
     if (branch && (ref === branch || ref === `origin/${branch}`)) continue;
+    if (notBase(ref)) continue;
     const exists = await git(dir!, ["rev-parse", "--verify", "-q", `${ref}^{commit}`]).then(() => true, () => false);
     if (!exists) continue;
     tried.push(ref);
     const merged = await git(dir!, ["merge-base", "--is-ancestor", head, ref]).then(() => true, () => false);
     if (merged) return null;
   }
-  if (tried.length === 0) return `не найдена базовая ветка (${[...candidates].join(", ") || "нет"})`;
-  return `ветка ${branch ?? head.slice(0, 8)} не влита в ${tried.join(", ")}`;
+  if (tried.length === 0) return `не найдена базовая ветка (${[...candidates].filter((ref) => !notBase(ref)).join(", ") || "нет"})`;
+  // Merged only into a stand: named, so the project's product decides — merge, drop or keep (PLG-290).
+  let stands: string[] = [];
+  if (notBases.length > 0) {
+    const refs = await git(dir!, ["for-each-ref", "--contains", head, "--format=%(refname:short)", "refs/heads", "refs/remotes/origin"]).catch(() => "");
+    stands = [...new Set(refs.split("\n").map((r) => r.trim()).filter((r) => r && notBase(r)).map((r) => r.replace(/^origin\//, "")))].sort();
+  }
+  const only = stands.length > 0 ? `; есть только в стенде: ${stands.slice(0, 3).join(", ")}${stands.length > 3 ? ` и ещё ${stands.length - 3}` : ""}` : "";
+  return `ветка ${branch ?? head.slice(0, 8)} не влита в ${tried.join(", ")}${only}`;
 }
 
 // ── One workspace of a task (shared with «влить и закрыть», PLG-161) ───
@@ -251,6 +278,8 @@ export interface ArchiveWorkspaceInput {
   agents: readonly ArchiveAgent[];
   // Base branches a worktree's branch must be in.
   bases: readonly string[];
+  // Branches that never count as a base (archive.notBases).
+  notBases?: readonly string[];
   dryRun: boolean;
   git?: Git;
 }
@@ -265,7 +294,7 @@ export async function archiveTaskWorkspace(paseo: PaseoApi, input: ArchiveWorksp
   const strangers = inside.filter((a) => !input.ownAgentIds.has(a.id) && a.status !== "closed");
   if (strangers.length > 0) return { ...base, outcome: "kept", reason: `в нём агент не этой задачи: ${strangers.map(agentName).join(", ")}` };
   if (!ws.kind || !LOCAL_WORKSPACE_KINDS.has(ws.kind)) {
-    const block = await worktreeBlock(ws, input.bases, input.git ?? runGit);
+    const block = await worktreeBlock(ws, input.bases, input.git ?? runGit, input.notBases ?? []);
     if (block) return { ...base, outcome: "kept", reason: block };
   }
   const agentIds = inside.map((a) => a.id);
@@ -284,7 +313,7 @@ export async function archiveTaskWorkspace(paseo: PaseoApi, input: ArchiveWorksp
 // Every workspace and agent of one task now, whatever its age (PLG-161 «влить и закрыть»): the same
 // checks as the pass, one task. A workspace another open task still needs stays; the task is not hidden
 // here — the pass hides it after `afterDays`, so it stays in Done meanwhile.
-export async function archiveTaskNow(input: { store: TasksApiStore; paseo: PaseoApi; taskId: string; bases: readonly string[]; git?: Git }): Promise<{ workspaces: WorkspaceOutcome[]; agents: number }> {
+export async function archiveTaskNow(input: { store: TasksApiStore; paseo: PaseoApi; taskId: string; bases: readonly string[]; notBases?: readonly string[]; git?: Git }): Promise<{ workspaces: WorkspaceOutcome[]; agents: number }> {
   const { store, paseo, taskId } = input;
   const agents = await listAgents(paseo);
   const own = ownership(store, agents);
@@ -300,7 +329,7 @@ export async function archiveTaskNow(input: { store: TasksApiStore; paseo: Paseo
       if (ws && !ws.archived) workspaces.push({ workspaceId, kind: ws.kind, directory: ws.directory, branch: ws.branch, outcome: "kept", reason: `рабочее место нужно задаче ${other.key} (${other.status})`, agentIds: [] });
       continue;
     }
-    workspaces.push(await archiveTaskWorkspace(paseo, { workspaceId, ownAgentIds: ownAgents, agents, bases: input.bases, dryRun: false, git: input.git }));
+    workspaces.push(await archiveTaskWorkspace(paseo, { workspaceId, ownAgentIds: ownAgents, agents, bases: input.bases, notBases: input.notBases, dryRun: false, git: input.git }));
   }
   const inWorkspaces = new Set(workspaces.flatMap((o) => o.agentIds));
   const stays = new Set(workspaces.filter((o) => o.outcome === "kept").map((o) => o.workspaceId));
@@ -361,14 +390,14 @@ export interface ArchivePassDeps {
   log?: (message: string) => void;
 }
 
-type TaskRow = { id: string; key: string; title: string; status: string; updated_at: string; parent_task_id: string | null; last_comment: string | null };
+type TaskRow = { id: string; key: string; prefix: string; title: string; description: string | null; status: string; updated_at: string; parent_task_id: string | null; last_comment: string | null };
 
 // Closed tasks not hidden yet, with the time of their last change (a comment counts, but not the
 // archive's own «не архивировано»: it would put the archive off by afterDays after every note).
 function closedTasks(store: TasksApiStore): TaskRow[] {
   return store.db
     .prepare<[{ archive: string }], TaskRow>(
-      `SELECT t.id, p.prefix || '-' || t.number AS key, t.title, t.status, t.updated_at, t.parent_task_id,
+      `SELECT t.id, p.prefix || '-' || t.number AS key, p.prefix, t.title, t.description, t.status, t.updated_at, t.parent_task_id,
               (SELECT MAX(c.created_at) FROM comments c WHERE c.task_id = t.id AND c.author_name IS NOT @archive) AS last_comment
        FROM tasks t JOIN projects p ON p.id = t.project_id
        WHERE t.status IN ('done', 'canceled') AND t.archived_at IS NULL
@@ -483,14 +512,16 @@ export async function planAndArchive(deps: ArchivePassDeps): Promise<ArchivePlan
     else eligible.set(task.id, task);
   }
   // A sub-task leaves the board with its epic or after it: the epic's progress and the relay's view of it
-  // («нарезан», «все подзадачи закрыты») count the sub-tasks on the board.
+  // («нарезан», «все подзадачи закрыты») count the sub-tasks on the board. Its workspaces need not wait
+  // for the epic (PLG-290, §17.3): they go by the same checks (merged, clean, no live agent), the task
+  // itself stays on the board — `heldByEpic`.
   const hidden = idsOf(store, "tasks", "SELECT id FROM tasks WHERE archived_at IS NOT NULL");
+  const heldByEpic = new Map<string, string>();
   for (const task of [...eligible.values()]) {
     if (!task.parent_task_id || hidden.has(task.parent_task_id) || eligible.has(task.parent_task_id)) continue;
     const parent = store.tasks.getTask(task.parent_task_id);
     if (!parent) continue;
-    eligible.delete(task.id);
-    kept.set(task.id, { task, reason: CLOSED_STATUSES.has(parent.status) ? `подзадача эпика ${parent.key}, он ещё на доске` : `подзадача открытого эпика ${parent.key}` });
+    heldByEpic.set(task.id, CLOSED_STATUSES.has(parent.status) ? `подзадача эпика ${parent.key}, он ещё на доске` : `подзадача открытого эпика ${parent.key}`);
   }
   // A workspace another task still needs stays (a shared folder, an open task's workspace).
   // Tasks hidden before left nothing there to keep (`hidden` above).
@@ -508,7 +539,7 @@ export async function planAndArchive(deps: ArchivePassDeps): Promise<ArchivePlan
   let deferred = 0;
   for (const task of eligible.values()) {
     const ownAgents = own.agentsOf.get(task.id) ?? new Set<string>();
-    const bases = [...(own.basesOf.get(task.id) ?? []), ...settings.baseBranches];
+    const bases = [...new Set([...(own.basesOf.get(task.id) ?? []), ...ownBase(task), ...(settings.projectBases[task.prefix] ?? []), ...settings.baseBranches])];
     const outcomes: WorkspaceOutcome[] = [];
     let waiting = false;
     for (const workspaceId of own.workspacesOf.get(task.id) ?? []) {
@@ -531,13 +562,15 @@ export async function planAndArchive(deps: ArchivePassDeps): Promise<ArchivePlan
       // Agents of every eligible task sharing it are its own.
       const owners = new Set<string>(ownAgents);
       for (const other of own.tasksOfWorkspace.get(workspaceId) ?? []) for (const id of own.agentsOf.get(other) ?? []) owners.add(id);
-      const outcome = await archiveTaskWorkspace(paseo, { workspaceId, ownAgentIds: owners, agents, bases, dryRun, git });
+      const outcome = await archiveTaskWorkspace(paseo, { workspaceId, ownAgentIds: owners, agents, bases, notBases: settings.notBases, dryRun, git });
       if (outcome.outcome === "archived") budget -= 1;
       done.set(workspaceId, outcome);
       outcomes.push(outcome);
     }
     if (waiting) {
       deferred += 1;
+      const held = heldByEpic.get(task.id);
+      if (held) planned.push({ taskId: task.id, key: task.key, title: task.title, status: task.status, closedAt: closedAtOf(task), action: "keep", reason: held, workspaces: outcomes, agents: 0 });
       continue;
     }
     const stays = outcomes.filter((o) => o.outcome === "kept");
@@ -546,19 +579,25 @@ export async function planAndArchive(deps: ArchivePassDeps): Promise<ArchivePlan
     const loose = agents.filter((a) => ownAgents.has(a.id) && !inWorkspaces.has(a.id) && !stays.some((o) => o.workspaceId === a.workspaceId) && !WORKING_STATUSES.has(a.status) && !a.pending);
     if (!dryRun) for (const agent of loose) await paseo.agents.ref(agent.id).archive().catch(() => undefined);
     const agentCount = inWorkspaces.size + loose.length;
-    const closedAt = [task.updated_at, task.last_comment].filter((t): t is string => Boolean(t)).sort().at(-1)!;
-    const entry: PlannedTask = { taskId: task.id, key: task.key, title: task.title, status: task.status, closedAt, action: stays.length > 0 ? "partly" : "hide", reason: stays.length > 0 ? stays.map((o) => `${o.workspaceId}: ${o.reason}`).join("; ") : null, workspaces: outcomes, agents: agentCount };
+    const closedAt = closedAtOf(task);
+    const staysWhy = stays.map((o) => `${o.workspaceId}: ${o.reason}`).join("; ");
+    const held = heldByEpic.get(task.id);
+    // Held by its epic: the workspaces went (or stay with their reasons), the task stays on the board.
+    const entry: PlannedTask = held
+      ? { taskId: task.id, key: task.key, title: task.title, status: task.status, closedAt, action: "keep", reason: stays.length > 0 ? `${held}; ${staysWhy}` : held, workspaces: outcomes, agents: agentCount }
+      : { taskId: task.id, key: task.key, title: task.title, status: task.status, closedAt, action: stays.length > 0 ? "partly" : "hide", reason: stays.length > 0 ? staysWhy : null, workspaces: outcomes, agents: agentCount };
     planned.push(entry);
     if (dryRun) continue;
-    if (stays.length === 0) {
+    if (held) {
+      for (const o of stays) noteKept(deps, task, o, held);
+    } else if (stays.length === 0) {
       store.db.prepare("UPDATE tasks SET archived_at = ? WHERE id = ?").run(at, task.id);
     } else {
       for (const o of stays) noteKept(deps, task, o);
     }
   }
   for (const { task, reason } of kept.values()) {
-    const closedAt = [task.updated_at, task.last_comment].filter((t): t is string => Boolean(t)).sort().at(-1)!;
-    planned.push({ taskId: task.id, key: task.key, title: task.title, status: task.status, closedAt, action: "keep", reason, workspaces: [], agents: 0 });
+    planned.push({ taskId: task.id, key: task.key, title: task.title, status: task.status, closedAt: closedAtOf(task), action: "keep", reason, workspaces: [], agents: 0 });
   }
   const untracked = await untrackedWorkspaces(deps, own, agents, dryRun, budget);
   const plan: ArchivePlan = {
@@ -582,8 +621,23 @@ export async function planAndArchive(deps: ArchivePassDeps): Promise<ArchivePlan
   return plan;
 }
 
-// A kept workspace of a task: one comment per workspace and reason (live only).
-function noteKept(deps: ArchivePassDeps, task: TaskRow, o: WorkspaceOutcome): void {
+function closedAtOf(task: TaskRow): string {
+  return [task.updated_at, task.last_comment].filter((t): t is string => Boolean(t)).sort().at(-1)!;
+}
+
+// The task's own «База:» line (PLG-89); a broken line is no base here — the relay asks about it.
+function ownBase(task: TaskRow): string[] {
+  try {
+    const base = taskBaseBranch(task.description);
+    return base ? [base] : [];
+  } catch {
+    return [];
+  }
+}
+
+// A kept workspace of a task: one comment per workspace and reason (live only). `heldBy` — a sub-task
+// on the board for its epic: it stays there anyway, the comment says what keeps the workspace.
+function noteKept(deps: ArchivePassDeps, task: TaskRow, o: WorkspaceOutcome, heldBy?: string): void {
   const key = `archive-kept:${task.id}:${o.workspaceId}:${o.reason}`;
   if (deps.state ? !deps.state.once(key) : false) return;
   const what = `рабочее место ${o.workspaceId}${o.kind ? ` (${o.kind}${o.branch ? `, ветка ${o.branch}` : ""})` : ""}`;
@@ -593,7 +647,9 @@ function noteKept(deps: ArchivePassDeps, task: TaskRow, o: WorkspaceOutcome): vo
     authorName: ARCHIVE_AUTHOR,
     presetName: null,
     threadId: null,
-    body: `Архив: не архивировано: ${what} — ${o.reason}. Задача останется на доске, пока рабочее место не уйдёт в архив (влейте ветку или уберите незакоммиченное; архив смотрит раз в ${deps.settings.intervalMinutes} мин).`,
+    body: heldBy
+      ? `Архив: не архивировано: ${what} — ${o.reason}. Задача на доске, пока на ней эпик (${heldBy}); рабочее место уйдёт в архив, когда ветка будет влита и чиста (архив смотрит раз в ${deps.settings.intervalMinutes} мин).`
+      : `Архив: не архивировано: ${what} — ${o.reason}. Задача останется на доске, пока рабочее место не уйдёт в архив (влейте ветку или уберите незакоммиченное; архив смотрит раз в ${deps.settings.intervalMinutes} мин).`,
   });
 }
 

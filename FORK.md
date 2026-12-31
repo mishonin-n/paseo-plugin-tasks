@@ -196,10 +196,12 @@ relay.json `archive` (design §17, §17.1; no section — off, `mode` `dry-run` 
 own (`startArchive`, started by `startRelay`, every `intervalMinutes`, 15) takes a Done/Canceled task untouched longer
 than `afterDays`, archives its agents and every workspace of it (threads, relay runs, child agents from `agent_parents`)
 and hides it with the fork column `tasks.archived_at`; workspaces of no task go after `untrackedAfterDays`, local ones
-only. A worktree goes only with its branch in a base (`relay_runs.base_branch`, `baseBranches`, `origin/HEAD`) and
-nothing uncommitted or untracked — Paseo removes its folder on archive; `paseo.workspaces.archive` is never forced.
+only. A worktree goes only with its branch in a base (`relay_runs.base_branch`, the task's «База:» line,
+`projectBases[<prefix>]`, `baseBranches`, `origin/HEAD`; never one matching `notBases`, e.g. a stand's `integration/dev-*`,
+PLG-290, §17.3) and nothing uncommitted or untracked — Paseo removes its folder on archive; `paseo.workspaces.archive` is never forced.
 Kept: waits (`task_blocks`, `relay_resume`, `relay_waits`, `waiting`), open relay runs, the chain's home, an epic with
-open sub-tasks, a sub-task while its epic is on the board, a workspace with a live agent or another task's agent, one
+open sub-tasks, a sub-task while its epic is on the board (the task only: its workspaces go by the same checks,
+PLG-290), a workspace with a live agent or another task's agent, one
 another task still needs. A kept workspace gets one comment «Архив: не архивировано: …». Each pass writes
 `archive-plan.json` beside relay.json; `paseo-tasks relay archive [--now] [--json]` prints it. `archiveTaskWorkspace` is
 the shared step, `archiveTaskNow` (one task, now) is what «влить и закрыть» calls (PLG-161). Code: `server/fork/archive.ts`, `server/fork/archived.ts` (the filter and
