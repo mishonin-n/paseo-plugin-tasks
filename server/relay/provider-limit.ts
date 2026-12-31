@@ -55,6 +55,22 @@ export interface ProviderLimit {
   why: string;
   // Out because ZeroSub has no free account of the provider, not (only) by a refusal (PLG-80).
   zerosub?: boolean;
+  // Out because relay.json `providers` switches it off (PLG-266): no window, no probe.
+  disabled?: boolean;
+}
+
+export const DISABLED_WHY = "выключен в relay.json";
+
+// Providers switched off in relay.json `providers` (PLG-266, owner 31.12) stand in the map as out, over
+// any refusal or probe: every role's choice passes their presets over the way it does a provider in its
+// limit (choose.ts avoidLimited), and with no other provider's preset the launch waits.
+export function withDisabledProviders(limits: Map<string, ProviderLimit>, disabled: readonly string[], now: number): Map<string, ProviderLimit> {
+  for (const key of disabled) {
+    const provider = providerKey(key);
+    const known = limits.get(provider);
+    limits.set(provider, { provider, refusedAt: known?.refusedAt ?? now, runId: known?.runId ?? "", state: "out", until: now, why: DISABLED_WHY, disabled: true });
+  }
+  return limits;
 }
 
 const failedAt = (run: RelayRun): number => Date.parse(run.endedAt ?? run.lastTurnAt ?? run.startedAt);

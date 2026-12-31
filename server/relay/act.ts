@@ -14,7 +14,7 @@ import { putNotice } from "./outbox";
 import { loadLiveAgents } from "./snapshot";
 import { describeWorkspace } from "../fork/workspace";
 import type { Preset } from "../types";
-import { labelName, type ChainConfig, type LabelKey, type RelayConfig } from "./config";
+import { disabledProviders, labelName, type ChainConfig, type LabelKey, type RelayConfig } from "./config";
 import type { Action, ChainSnapshot } from "./model";
 import { executorInstructions, handoffInstructions, handoffRunReason, handoffWakeText, leadInstructions, productInstructions, reviewerInstructions, urgentDirectorInstructions, urgentProductInstructions, urgentToDirector } from "./prompts";
 import { STATUS_LABELS } from "../../shared/constants";
@@ -276,6 +276,10 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
   const task = (id: string) => store.tasks.getTask(id);
   const presetByName = (name: string) => store.tasks.listPresets().find((p) => p.name === name);
   const today = dayKey(ctx.now, chainTimeZone(chain));
+  // Every relay launch: delegate's own quota fallback does not swap the preset for one of a provider
+  // switched off in relay.json (PLG-266); delegate by hand is not touched.
+  const delegate = (input: Record<string, unknown>) =>
+    domain.delegate({ ...input, forkSkipProviders: disabledProviders(chain) } as unknown as Parameters<TasksDomain["delegate"]>[0], paseo);
 
   switch (action.kind) {
     case "closeRun":
@@ -383,7 +387,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         resume: resume && resume.reason !== "retry" ? { reason: resume.reason, reportCommentId: resume.reportCommentId, note: resume.note, sameWorkspace } : null,
       });
       try {
-        started = await domain.delegate({ taskId: current.id, presetId: preset.id, extraInstructions: extra, ...(forkWorktreeSource ? { forkWorktreeSource } : {}) } as Parameters<TasksDomain["delegate"]>[0], paseo);
+        started = await delegate({ taskId: current.id, presetId: preset.id, extraInstructions: extra, ...(forkWorktreeSource ? { forkWorktreeSource } : {}) });
       } catch (error) {
         const message = (error as Error).message;
         state.closeRun(run.id, "failed", { detail: `запуск не удался: ${message}` });
@@ -477,7 +481,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         copyRepos: copyPath ? copy!.repos ?? null : null,
       });
       const delegateReviewer = (copyPath: string | null) =>
-        domain.delegate({ taskId: current.id, presetId: preset.id, extraInstructions: extra(copyPath), ...(copyPath ? { forkWorkspaceDirectory: copyPath } : {}) } as Parameters<TasksDomain["delegate"]>[0], paseo);
+        delegate({ taskId: current.id, presetId: preset.id, extraInstructions: extra(copyPath), ...(copyPath ? { forkWorkspaceDirectory: copyPath } : {}) });
       let started: { threadId: string; workspaceId: string | null };
       try {
         try {
@@ -547,7 +551,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       let started: { threadId: string; workspaceId: string | null };
       const homeStatus = store.tasks.getTask(home.id)?.status;
       try {
-        started = await domain.delegate({ taskId: home.id, presetId: preset.id, extraInstructions: extra }, paseo);
+        started = await delegate({ taskId: home.id, presetId: preset.id, extraInstructions: extra });
       } catch (error) {
         state.closeRun(run.id, "failed", { detail: `запуск не удался: ${(error as Error).message}` });
         throw error;
@@ -588,7 +592,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       const firstStatus = store.tasks.getTask(first.id)?.status;
       let started: { threadId: string; workspaceId: string | null };
       try {
-        started = await domain.delegate({ taskId: first.id, presetId: preset.id, extraInstructions: extra }, paseo);
+        started = await delegate({ taskId: first.id, presetId: preset.id, extraInstructions: extra });
       } catch (error) {
         state.closeRun(run.id, "failed", { detail: `запуск не удался: ${(error as Error).message}` });
         throw error;
@@ -647,7 +651,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       const extra = leadInstructions(promptInput);
       let started: { threadId: string; workspaceId: string | null };
       try {
-        started = await domain.delegate({ taskId: task.id, presetId: preset.id, extraInstructions: extra }, paseo);
+        started = await delegate({ taskId: task.id, presetId: preset.id, extraInstructions: extra });
       } catch (error) {
         state.closeRun(run.id, "failed", { detail: `запуск не удался: ${(error as Error).message}` });
         throw error;
@@ -694,10 +698,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       const status = store.tasks.getTask(task.id)?.status;
       let started: { threadId: string; workspaceId: string | null };
       try {
-        started = await domain.delegate(
-          { taskId: task.id, presetId: preset.id, extraInstructions: extra, ...(directory ? { forkWorkspaceDirectory: directory } : {}) } as Parameters<TasksDomain["delegate"]>[0],
-          paseo,
-        );
+        started = await delegate({ taskId: task.id, presetId: preset.id, extraInstructions: extra, ...(directory ? { forkWorkspaceDirectory: directory } : {}) });
       } catch (error) {
         state.closeRun(run.id, "failed", { detail: `запуск не удался: ${(error as Error).message}` });
         throw error;

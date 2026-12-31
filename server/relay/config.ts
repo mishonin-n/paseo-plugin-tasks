@@ -30,6 +30,19 @@ const executorSchema = z.object({
 const projectLimitsSchema = z.record(z.string().min(1), z.object({ executors: z.number().int().min(1) })).default({});
 
 /** How many may work in project `prefix` at once (relay.json projectLimits); null: no limit of its own. */
+// Providers the relay takes (PLG-266, owner 31.12): key — a preset's provider (`providerKey`: claude, codex,
+// zai), value — on or off. A provider not named, or no section, is on. An off provider stands in the
+// limit map as out (provider-limit.ts `withDisabledProviders`): its presets are passed over in every role.
+const providersSchema = z
+  .record(z.string().min(1), z.boolean())
+  .default({})
+  .transform((map) => Object.fromEntries(Object.entries(map).map(([key, on]) => [key.trim().toLowerCase(), on])));
+
+/** Providers switched off in relay.json `providers` (lower case, as `providerKey`). */
+export function disabledProviders(chain: Pick<ChainConfig, "providers">): string[] {
+  return Object.entries(chain.providers ?? {}).filter(([, on]) => !on).map(([key]) => key);
+}
+
 export function projectLimit(chain: Pick<ChainConfig, "projectLimits">, prefix: string): number | null {
   for (const [key, limit] of Object.entries(chain.projectLimits ?? {})) {
     if (key.trim().toUpperCase() === prefix.trim().toUpperCase()) return limit.executors;
@@ -76,6 +89,8 @@ const chainSchema = z.object({
   executors: z.record(z.string(), executorSchema),
   // Scarce review presets only for costly tasks (PLG-231, server/relay/review-cost.ts); null — no rule.
   costlyReview: costlyReviewSchema,
+  // Providers on and off (PLG-266).
+  providers: providersSchema,
   projectLimits: projectLimitsSchema,
   limits: z.object({
     launchesPerDay: z.number().int().min(0).default(20),
@@ -174,6 +189,8 @@ const boardSchema = z.object({
   presets: boardPresetsSchema,
   // Codex checks only the tasks where a mistake costs more (PLG-231, director 30.12): review-cost.ts.
   costlyReview: costlyReviewSchema,
+  // Which providers the relay takes (PLG-266, owner 31.12): { "codex": false } — no Codex preset in any role.
+  providers: providersSchema,
   // How many may work at once in a project, by project prefix (PLG-94).
   projectLimits: projectLimitsSchema,
   triageBatch: z.number().int().min(1).default(10),
@@ -276,6 +293,7 @@ function boardToRelay(board: z.infer<typeof boardSchema>): unknown {
       director: presets.director ? { preset: presets.director, fallbackPreset: presets.directorFallback, directory: board.directorDirectory } : null,
       executors,
       costlyReview: board.costlyReview,
+      providers: board.providers,
       projectLimits: board.projectLimits,
       limits: board.limits,
       timezone: board.timezone,

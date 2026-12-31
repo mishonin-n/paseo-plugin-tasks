@@ -1729,6 +1729,7 @@ export function createDomainHandlers(
             await readProviderUsage(paseo),
             Date.now(),
             await readZerosubRoomOf(Date.now()).catch(() => null),
+            (input as { forkSkipProviders?: string[] }).forkSkipProviders ?? [], // fork: relay providers off (PLG-266, FORK.md)
           );
       const preset = quotaChoice.preset;
       const modeId = await mapPermissionModeToModeId(paseo, preset.providerId, preset.permissionMode);

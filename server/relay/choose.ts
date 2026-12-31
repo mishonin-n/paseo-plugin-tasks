@@ -5,7 +5,7 @@
 // replaces only this function with role → provider by quota.
 import type { ChainConfig, ExecutorConfig } from "./config";
 import type { PresetView } from "./model";
-import { providerKey, roomNames, type AccountRoom, type ProviderLimit } from "./provider-limit";
+import { DISABLED_WHY, providerKey, roomNames, type AccountRoom, type ProviderLimit } from "./provider-limit";
 import { clock, localTimeZone } from "./time";
 
 export type LaunchRole = "executor" | "reviewer" | "handoff" | "product" | "director";
@@ -156,7 +156,9 @@ function avoidLimited(choice: PresetChoice, request: PresetRequest, ctx: ChooseC
     const zerosub = limit.why.startsWith("в ZeroSub") ? `: ${limit.why}` : "";
     return { ...choice, probe: limit.provider, why: `${choice.why}; проба ${limit.provider} после лимита провайдера (отказ в ${at(limit.refusedAt)})${zerosub}` };
   }
-  const reason = limit.zerosub
+  const reason = limit.disabled
+    ? `${limit.provider} ${DISABLED_WHY}`
+    : limit.zerosub
     ? `у ${limit.provider} в ZeroSub нет свободного аккаунта, жду его`
     : `у ${limit.provider} лимит провайдера (отказ в ${at(limit.refusedAt)}), ${limit.why === "проба идёт" ? "идёт проба" : `снова пробую после ${at(limit.until)}`}`;
   const pool = candidates(request, ctx).filter((name) => name !== choice.presetName && byName(name) && limitOf(name)?.state !== "out");
@@ -197,10 +199,15 @@ function candidates(request: PresetRequest, ctx: ChooseContext): string[] {
   return [...new Set(list)];
 }
 
-// The presets an ordinary task's check went without (costlyReview.only), for the hold's text.
+// The presets an ordinary task's check went without (costlyReview.only), for the hold's text; those of a
+// provider switched off in relay.json (PLG-266) would not run for a costly task either, so they are not named.
 function reviewKept(request: PresetRequest, ctx: ChooseContext): string[] {
   const cfg = request.prefix ? ctx.chain.executors[request.prefix] : undefined;
-  return cfg ? reviewList(cfg, request, ctx.chain).without : [];
+  const off = (name: string) => {
+    const provider = ctx.presets.find((p) => p.name === name)?.providerId;
+    return provider ? ctx.limits?.get(providerOf(provider))?.disabled === true : false;
+  };
+  return cfg ? reviewList(cfg, request, ctx.chain).without.filter((name) => !off(name)) : [];
 }
 
 export function nextReviewPreset(list: readonly string[], current: string | null): string | null {

@@ -3,7 +3,7 @@
 import { STATUS_LABELS, TASK_PRIORITIES, type TaskStatus } from "../../shared/constants";
 import { costlyReason } from "./review-cost";
 import { choosePreset, type PresetRequest } from "./choose";
-import { labelName, projectLimit, type LabelKey } from "./config";
+import { disabledProviders, labelName, projectLimit, type LabelKey } from "./config";
 import { agentLabel, continuationOf, continuationsOf, failedTurnSettlesAt, isAtWork, keptForContinuation, roleWho, turnOf, waitsForContinuation } from "./continuation";
 import { orphanOf, OWNER_STOP_STALE_MINUTES, OWNER_STOPPED, ownerStopped, pastText, sessionsText } from "./orphan";
 import { CLOSED_WITH_DAEMON, closedWithDaemon, isCutOff, isSpawnError, isSpawnFailed, SPAWN_FAILED, SPAWN_FAILURES_PER_DAY } from "./restart";
@@ -15,7 +15,7 @@ import type { EventType, RelayRun, ResumeRow, RunOutcome, RunRole } from "./stat
 
 export { nextReviewPreset, pickReviewPreset } from "./choose";
 export { isOwnerComment, ownerAnswers } from "./ladder";
-import { isLimitRefusal, providerKey, providerLimits, roomNames, PROVIDER_LIMIT_MINUTES } from "./provider-limit";
+import { DISABLED_WHY, isLimitRefusal, providerKey, providerLimits, roomNames, withDisabledProviders, PROVIDER_LIMIT_MINUTES } from "./provider-limit";
 import { chainTimeZone, clock, dayKey, inWorkHours, nextDayStart } from "./time";
 import { formatWaitTime, waitedLine } from "../fork/wait-until";
 
@@ -203,7 +203,8 @@ export function decide(s: ChainSnapshot): Action[] {
   // ZeroSub's free accounts (PLG-80): a refusal while it has one is not a closed provider.
   const room = s.accountRoom ?? null;
   const limitsBefore = providerLimits(recentRuns.filter((r) => !openRefusals.has(r.id)), now, undefined, room);
-  const limits = providerLimits(recentRuns, now, undefined, room);
+  // Providers switched off in relay.json (PLG-266) are out in every role, whatever their runs say.
+  const limits = withDisabledProviders(providerLimits(recentRuns, now, undefined, room), disabledProviders(chain), now);
   const limitReported = new Set<string>();
   const chooseCtx = { chain, presets: s.presets, limits, room, timeZone: tz };
   // A probe after the window is one launch: the rest of this pass treats the provider as out.
@@ -222,7 +223,10 @@ export function decide(s: ChainSnapshot): Action[] {
       const text = (run.lastError ?? run.detail ?? "").slice(0, 120);
       const free = room?.get(provider) ?? [];
       const after = limits.get(provider);
-      if (after?.state === "probe" && free.length > 0) {
+      if (after?.disabled) {
+        // An agent started before the switch (or by hand) hit the limit: no fresh launch goes there anyway.
+        journal(`Провайдер ${provider}: лимит провайдера (${text}); он ${DISABLED_WHY}, новых запусков на нём и так нет.`, `provider-limit:${provider}:${run.id}`, "note", task?.id);
+      } else if (after?.state === "probe" && free.length > 0) {
         // ZeroSub has marked the refused account and starts the next agent on another one.
         journal(`Провайдер ${provider}: лимит аккаунта (${text}). В ZeroSub свободен ${roomNames(free)} — следующий запуск сразу на ${provider}.`, `provider-limit:${provider}:${run.id}`, "note", task?.id);
       } else {
