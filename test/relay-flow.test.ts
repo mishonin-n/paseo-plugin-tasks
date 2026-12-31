@@ -2254,6 +2254,42 @@ describe("relay flow", () => {
     expect(relay!.state.listEvents({ type: "run" }).filter((e) => e.text.startsWith(`Ведущий эпика ${epic.key} закончил ход`))).toHaveLength(2);
   });
 
+  it("PLG-155: the feed gets its own lines for remarks to an epic plan and for the plan approved, beside the relay's comments", async () => {
+    const { project, make } = board();
+    preset("Product", "claude");
+    const epic = make("Feed lines");
+    const epicLabel = store.tasks.createLabel({ projectId: project.id, name: "epic", color: "purple" });
+    store.tasks.createLabel({ projectId: project.id, name: "approve", color: "gray" });
+    domain.updateTask({ taskId: epic.id, status: "in_review", description: "## План\n1. Шаг\nЗона владельца: нет", labelIds: [epicLabel.id], authorName: "agent (lead)" });
+    const inbox = { command: ["inbox", "{taskKey}", "{message}"], batch: false };
+    await writeConfig({ product: { preset: "Product" } }, { notify: { decision: inbox, digest: inbox }, skills: { executor: "relay-executor", reviewer: "relay-reviewer", handoff: "relay-handoff", lead: "ahq-product" } });
+    start();
+    await relay!.reconcileNow();
+    const statusLines = () => relay!.state.listEvents({ type: "status" }).filter((e) => e.taskKey === epic.key).map((e) => e.text);
+    const relayComments = (prefix: string) => store.tasks.listComments(epic.id).filter((c) => c.body.startsWith(prefix));
+
+    // Remarks: the comment to the lead and a line in the feed, once each.
+    await domain.createComment({ taskId: epic.id, body: "Директор: добавь шаг про архив", notify: false, kind: "agent", authorName: "agent (dir)", threadId: "dir" });
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(epic.id)!.status).toBe("in_progress");
+    expect(relayComments("Эстафета: правки к плану")).toHaveLength(1);
+    expect(statusLines().filter((t) => t.startsWith(`${epic.key}: правки к плану эпика (`) && t.endsWith("— ведущему."))).toHaveLength(1);
+
+    // The plan again, «Директор: да»: the comment and the line «план эпика одобрен», once each.
+    const lead = fake.created.find((c) => c.prompt.includes(`Ты — ведущий эпика ${epic.key}`))!;
+    expect(lead).toBeDefined();
+    domain.updateTask({ taskId: epic.id, status: "in_review", authorName: `agent (${lead.agentId})` });
+    await turnEnds(lead.agentId);
+    await relay!.reconcileNow();
+    await domain.createComment({ taskId: epic.id, body: "Директор: да", notify: false, kind: "agent", authorName: "agent (dir)", threadId: "dir" });
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(epic.id)!.status).toBe("in_progress");
+    expect(relayComments("Эстафета: план одобрен")).toHaveLength(1);
+    expect(statusLines().filter((t) => t.startsWith(`${epic.key}: план эпика одобрен (`))).toHaveLength(1);
+  });
+
   it("PLG-158: «Ведущему:» in a sub-task → «Вопрос из …» to the lead, its answer with --notify reaches the executor; a verdict goes to the same lead session", async () => {
     const { project, make } = board();
     preset("Product", "claude");

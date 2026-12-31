@@ -1488,6 +1488,8 @@ export function decide(s: ChainSnapshot): Action[] {
   // owner's zone in the plan (lines with «зона владельца») do not hold it (owner 28.12, AUT-3;
   // PLG-153): the hand-over names them, each waits for the owner in its own sub-task (below).
   // Approved or remarks → back In Progress for the lead, without approve.
+  // The feed line has its own once-key (`…-line:`): the comment comes first in the actions and would
+  // take a shared key, leaving no line (PLG-155).
   // Sessions of the relay's own runs: their «Владелец DD.MM: …» is no record of the owner's word.
   const relayThreads = new Set(recentRuns.map((r) => r.agentId).filter((id): id is string => Boolean(id)));
   for (const task of tasks) {
@@ -1504,11 +1506,11 @@ export function decide(s: ChainSnapshot): Action[] {
         ? `\nЖдут «да» владельца своими подзадачами — в плане зона владельца:\n${plan.ownerItems.map((i) => `- ${i}`).join("\n")}\nТакую подзадачу заведи со строкой в описании «Зона владельца: п. N — что решает владелец»: исполнителю её не выдадут до «да» владельца в ней, вопрос директору уйдёт сам. Остальные подзадачи режь как обычно.`
         : "";
       actions.push({ kind: "comment", taskId: task.id, onceKey: `epic-plan-approved:${task.id}:${since}`, body: `Эстафета: план одобрен (${plan.who}) ${new Date(now).toISOString().slice(0, 10)}${plan.commentId ? `, комментарий ${plan.commentId}` : ""}. Ведущему: строка в журнал решений, режь подзадачи по плану.${ownerPart}` });
-      journal(`${task.key}: план эпика одобрен (${plan.who})${items.length ? `; ждут «да» владельца своими подзадачами (${items.length}): ${items.join("; ")}` : ""}.`, `epic-plan-approved:${task.id}:${since}`, "status", task.id);
+      journal(`${task.key}: план эпика одобрен (${plan.who})${items.length ? `; ждут «да» владельца своими подзадачами (${items.length}): ${items.join("; ")}` : ""}.`, `epic-plan-approved-line:${task.id}:${since}`, "status", task.id);
     } else {
       setStatus(task, { status: "in_progress", remove: ["approve"] });
       actions.push({ kind: "comment", taskId: task.id, onceKey: `epic-plan-remarks:${plan.commentId}`, body: `Эстафета: правки к плану (${plan.who}, комментарий ${plan.commentId}). Ведущему: переделай план и верни эпик в In Review.` });
-      journal(`${task.key}: правки к плану эпика (${plan.who}) — ведущему.`, `epic-plan-remarks:${plan.commentId}`, "status", task.id);
+      journal(`${task.key}: правки к плану эпика (${plan.who}) — ведущему.`, `epic-plan-remarks-line:${plan.commentId}`, "status", task.id);
     }
   }
 
