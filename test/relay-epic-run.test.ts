@@ -203,6 +203,10 @@ describe("PLG-158: the epic after slicing — pure parts", () => {
     expect(text).toContain("Вопрос из PLG-158 (комментарий c-1): «сейчас или потом?»");
     expect(text).toContain('paseo-tasks comment PLG-158 --notify --body "Ведущий: …"');
     expect(text).toContain("Ты — ведущий эпика PLG-19");
+    // Cannot decide (PLG-176): the executor gets «пока …» to act on, not «жди ответа» — the answer takes ask-lead off.
+    expect(text).toContain("«Ведущий: вопрос ушёл выше — пока <что делать без ответа: временное решение или „эту часть отложи, остальное сдай“>» с `--notify`");
+    expect(text).toContain("исполнитель продолжит по «пока», а не будет ждать");
+    expect(text).not.toContain("жди ответа");
     const short = leadInstructions({ ...base, phase: "run", continued: true, items: [{ kind: "verdict", taskId: "t", key: "PLG-157", at: iso(MIN), commentId: "c-2", verdict: "accepted", detail: null }] });
     expect(short).not.toContain("Ты — ведущий эпика");
     expect(short).toContain("Вердикт проверяющего по PLG-157: принято (Done), комментарий c-2. Строка в журнал решений");
@@ -243,6 +247,21 @@ describe("PLG-158: a question to the lead", () => {
     // Delivered by --notify: the executor took a turn after it — nothing to hand over.
     const took = decide(snap({ tasks: [epic(), asking([answer])], taskRuns: new Map([[EPIC, [sliced()]]]), openRuns: [execRun({ lastTurnAt: iso(MIN) })], live: new Map([["exec", agent("exec")]]) }));
     expect(of(took, "send")).toHaveLength(0);
+  });
+
+  it("PLG-176: «Ведущий: вопрос ушёл выше — пока …» is the answer: ask-lead off, handed over, no «отчёт и закончи» later", () => {
+    const answer = comment({ kind: "user", authorName: "cli", body: "Ведущий: вопрос ушёл выше — пока сделай без «Проверки эпика», эту часть отложи, остальное сдай.", createdAt: iso(4 * MIN) });
+    const ask = leadAsk(asking([answer]), new Set(), "ask-lead");
+    expect(ask?.answer?.id).toBe(answer.id);
+    const actions = decide(snap({ tasks: [epic(), asking([answer])], taskRuns: new Map([[EPIC, [sliced()]], ["t-PLG-158", [execRun()]]]), openRuns: [execRun()], live: new Map([["exec", agent("exec")]]) }));
+    expect(of(actions, "setStatus")).toContainEqual(expect.objectContaining({ taskId: "t-PLG-158", removeLabels: ["ask-lead"] }));
+    expect(of(actions, "send")).toEqual([expect.objectContaining({ agentId: "exec", onceKey: `lead-answer-send:${answer.id}` })]);
+    expect(of(actions, "send")[0]!.text).toContain("пока сделай без «Проверки эпика»");
+    expect(leads(actions)).toHaveLength(0);
+    // Past askLeadHoldMinutes since the question the answer stands: no «отчёт и закончи» for it.
+    const old = asking([], { comments: [comment({ body: "Ведущему: сейчас или потом?", threadId: "exec", createdAt: iso(40 * MIN) }), { ...answer, createdAt: iso(35 * MIN) }] });
+    const later = decide(snap({ tasks: [epic(), old], taskRuns: new Map([[EPIC, [sliced()]]]), openRuns: [execRun({ lastTurnAt: iso(34 * MIN) })], live: new Map([["exec", agent("exec")]]) }));
+    expect(of(later, "send").map((a) => a.text)).not.toContain(askLeadHoldText(30));
   });
 
   it("no answer longer than askLeadHoldMinutes → «отчёт и закончи»; after that turn → Todo + ask-lead, resume, the session archived", () => {
