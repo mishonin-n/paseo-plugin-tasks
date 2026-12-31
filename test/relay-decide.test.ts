@@ -1623,8 +1623,8 @@ describe("relay: a provider out of quota is not tried on every task (PLG-36)", (
   });
 
   it("a check refused by the provider's limit → the next fresh check of another task in the window goes straight to another provider, the reason in the launch", () => {
-    // The refusal is seen in this pass: the open run of PLG-5 failed seconds ago.
-    const open = run({ role: "reviewer", taskId: "t-PLG-5", startedAt: iso(10_000), lastTurn: "failed", lastTurnAt: iso(2000), lastError: LIMIT });
+    // The refusal is seen in this pass: the open run of PLG-5 failed 20 s ago (past FAILED_TURN_SETTLE_MS, no new turn in its agent).
+    const open = run({ role: "reviewer", taskId: "t-PLG-5", startedAt: iso(30_000), lastTurn: "failed", lastTurnAt: iso(20_000), lastError: LIMIT });
     const now = decide(snap({ cfg: cfg(), tasks: [inReview("PLG-5"), inReview("PLG-6")], openRuns: [open], taskRuns: history(exec("PLG-5"), exec("PLG-6")) }));
     expect(of(now, "closeRun")[0]).toMatchObject({ runId: open.id, outcome: "failed" });
     const launched = reviewers(now);
@@ -1668,7 +1668,7 @@ describe("relay: a provider out of quota is not tried on every task (PLG-36)", (
   });
 
   it("a series of refusals of one provider inside the window → one error in the feed, not one per task", () => {
-    const failing = (key: string) => run({ role: "reviewer", taskId: `t-${key}`, startedAt: iso(10_000), lastTurn: "failed", lastTurnAt: iso(2000), lastError: LIMIT });
+    const failing = (key: string) => run({ role: "reviewer", taskId: `t-${key}`, startedAt: iso(30_000), lastTurn: "failed", lastTurnAt: iso(20_000), lastError: LIMIT });
     // Two checks launched before the first refusal fail in the same pass.
     const both = decide(snap({ cfg: cfg(), tasks: [inReview("PLG-5"), inReview("PLG-6")], openRuns: [failing("PLG-5"), failing("PLG-6")] }));
     expect(errors(both)).toHaveLength(1);
@@ -1679,7 +1679,7 @@ describe("relay: a provider out of quota is not tried on every task (PLG-36)", (
     expect(errors(next)).toHaveLength(0);
     expect(of(next, "journal").find((j) => j.text.includes("PLG-7: проверка не удалась"))?.event).toBe("note");
     // Other failures of a check stay errors.
-    const other = run({ role: "reviewer", taskId: "t-PLG-5", startedAt: iso(10_000), lastTurn: "failed", lastTurnAt: iso(2000), lastError: "ошибка хода" });
+    const other = run({ role: "reviewer", taskId: "t-PLG-5", startedAt: iso(30_000), lastTurn: "failed", lastTurnAt: iso(20_000), lastError: "ошибка хода" });
     expect(errors(decide(snap({ cfg: cfg(), tasks: [inReview("PLG-5")], openRuns: [other] }))).map((j) => j.text)).toEqual(["PLG-5: проверка не удалась (ошибка хода)."]);
   });
 });

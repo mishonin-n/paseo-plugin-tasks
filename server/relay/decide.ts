@@ -330,6 +330,22 @@ export function decide(s: ChainSnapshot): Action[] {
     return true;
   };
 
+  // A failed turn is the end of a run only when no turn followed it (PLG-212, PLG-234): ZeroSub carries a
+  // session stopped on its account's limit on in the same agent, a new turn on another account 1–3 s later.
+  // "none": the turn did not fail; "again": the agent is at work again — the run goes on as any run at work
+  // (the account's limit is still said, once per run); "settling": a pass between the failure and the new
+  // turn (the agent idle, in error or gone from the live list for a moment) under FAILED_TURN_SETTLE_MS —
+  // the run keeps its place; "failed": no turn followed, the run ends as before.
+  const turnFailure = (run: RelayRun, agent: LiveAgent | undefined, task: TaskView | undefined): "none" | "again" | "settling" | "failed" => {
+    if (run.lastTurn !== "failed" && agent?.status !== "error") return "none";
+    if (agent && isAtWork(agent)) {
+      limitRefusal(run, task);
+      return "again";
+    }
+    const settlesAt = failedTurnSettlesAt(run);
+    return settlesAt !== null && now < settlesAt ? "settling" : "failed";
+  };
+
   // ── Executor runs ────────────────────────────────────────────────────
   const onExecutor = (run: RelayRun) => {
     const task = byId.get(run.taskId);
@@ -440,12 +456,9 @@ export function decide(s: ChainSnapshot): Action[] {
     // A failed turn is the end of the run only when no turn followed it (PLG-212): ZeroSub carries a
     // session stopped on its account's limit on in the same agent, a new turn 1–3 s later. The agent at
     // work again keeps its run, slot and task In Progress; a pass between the two waits FAILED_TURN_SETTLE_MS.
-    const turnFailed = run.lastTurn === "failed" || agent?.status === "error";
-    if (turnFailed && agent && isAtWork(agent)) {
-      limitRefusal(run, task); // the account's limit is still said, once per run
-    } else if (turnFailed) {
-      const settlesAt = failedTurnSettlesAt(run);
-      if (settlesAt !== null && now < settlesAt) return holdSlot(run, task);
+    const failure = turnFailure(run, agent, task);
+    if (failure === "settling") return holdSlot(run, task);
+    if (failure === "failed") {
       const error = run.lastError ?? "ошибка хода";
       if (isSpawnError(error) && !isLimitRefusal(run) && spawnFailuresToday(task.id) < SPAWN_FAILURES_PER_DAY) {
         // The agent's process did not start or its launcher went away (PLG-246, restart.ts): the session
@@ -650,7 +663,10 @@ export function decide(s: ChainSnapshot): Action[] {
       adoptContinuation(run, task, carried);
       return;
     }
-    if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
+    // ZeroSub carried the check on in the same agent (PLG-234): the same check, no retry beside it.
+    const failure = turnFailure(run, agent, task);
+    if (failure === "settling") return holdSlot(run, task);
+    if (failure === "failed") return fail(run.lastError ?? "ошибка хода");
     if (!agent && closedWithDaemon(run, agent, s)) {
       // Closed with the daemon (PLG-140): no failed check — the queue starts the check again; the run
       // counts neither for «twice failed» nor against the day.
@@ -755,7 +771,13 @@ export function decide(s: ChainSnapshot): Action[] {
       handoffOpen = true;
       return;
     }
-    if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
+    // ZeroSub carried the turn on in the same agent (PLG-234): its «Первой:» is the handoff's, no retry.
+    const failure = turnFailure(run, agent, home);
+    if (failure === "settling") {
+      handoffOpen = true;
+      return;
+    }
+    if (failure === "failed") return fail(run.lastError ?? "ошибка хода");
     if (!agent) return fail("сессия передающего закрыта без ответа");
     if (agent.pendingPermissionIds.length > 0) notifyPermissions(home, agent);
     if (now - Date.parse(run.startedAt) > chain.handoffTimeoutMinutes * MINUTE && agent.pendingPermissionIds.length === 0) {
@@ -859,7 +881,13 @@ export function decide(s: ChainSnapshot): Action[] {
       productOpen.add(prefix);
       return;
     }
-    if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
+    // ZeroSub carried the turn on in the same agent (PLG-234): the same product's turn.
+    const failure = turnFailure(run, agent, task);
+    if (failure === "settling") {
+      productOpen.add(prefix);
+      return;
+    }
+    if (failure === "failed") return fail(run.lastError ?? "ошибка хода");
     if (!agent) return fail("сессия продакта закрыта без ответа");
     if (task && agent.pendingPermissionIds.length > 0) notifyPermissions(task, agent);
     if (now - Date.parse(run.startedAt) > 2 * chain.handoffTimeoutMinutes * MINUTE && agent.pendingPermissionIds.length === 0) {
@@ -893,7 +921,13 @@ export function decide(s: ChainSnapshot): Action[] {
       urgentOpen.add(run.id);
       return;
     }
-    if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
+    // ZeroSub carried the turn on in the same agent (PLG-234): the same turn on the urgent task.
+    const failure = turnFailure(run, agent, task);
+    if (failure === "settling") {
+      urgentOpen.add(run.id);
+      return;
+    }
+    if (failure === "failed") return fail(run.lastError ?? "ошибка хода");
     if (!agent) return fail("сессия закрыта без ответа");
     if (task && agent.pendingPermissionIds.length > 0) notifyPermissions(task, agent);
     if (now - Date.parse(run.startedAt) > 2 * chain.handoffTimeoutMinutes * MINUTE && agent.pendingPermissionIds.length === 0) {
@@ -930,7 +964,13 @@ export function decide(s: ChainSnapshot): Action[] {
       leadOpen.add(run.taskId);
       return;
     }
-    if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
+    // ZeroSub carried the turn on in the same agent (PLG-234): the same step of the epic.
+    const failure = turnFailure(run, agent, task);
+    if (failure === "settling") {
+      leadOpen.add(run.taskId);
+      return;
+    }
+    if (failure === "failed") return fail(run.lastError ?? "ошибка хода");
     if (!agent) return fail("сессия ведущего закрыта до конца хода");
     if (task && agent.pendingPermissionIds.length > 0) notifyPermissions(task, agent);
     // A plan takes reading and thinking: twice the product's time (2 × handoffTimeoutMinutes there, 4 × here).

@@ -303,7 +303,8 @@ describe("relay flow", () => {
     const plan = join(tempDir, "goals.md");
     await writeFile(plan, "# Цели\n");
     await writeConfig({ planFile: plan });
-    start();
+    let clock = Date.now();
+    start({ now: () => clock });
 
     await relay!.reconcileNow();
     const first = fake.created.find((c) => c.prompt.includes("Ты передающий"))!;
@@ -311,6 +312,7 @@ describe("relay flow", () => {
     expect(first.prompt).not.toContain("Повтор:");
 
     await turnEnds(first.agentId, null, "failed");
+    clock = Date.now() + FAILED_TURN_SETTLE_MS + 1_000; // no turn followed the failure (PLG-234)
     await relay!.reconcileNow(); // closes the failed handoff and starts its retry
     const retry = fake.created.filter((c) => c.prompt.includes("Ты передающий")).at(-1)!;
     expect(retry.agentId).not.toBe(first.agentId);
@@ -323,7 +325,8 @@ describe("relay flow", () => {
     const asked = make("Question", "on_hold");
     make("Ready");
     await writeConfig();
-    start();
+    let clock = Date.now();
+    start({ now: () => clock });
 
     await relay!.reconcileNow(); // sets the owner cursor
     expect(fake.created.filter((c) => c.prompt.includes("Ты передающий"))).toHaveLength(0);
@@ -336,6 +339,7 @@ describe("relay flow", () => {
     expect(first.prompt).toContain("Делай вариант А");
 
     await turnEnds(first.agentId, null, "failed");
+    clock = Date.now() + FAILED_TURN_SETTLE_MS + 1_000; // no turn followed the failure (PLG-234)
     await relay!.reconcileNow(); // closes the failed handoff and starts its retry
     const retry = fake.created.filter((c) => c.prompt.includes("Ты передающий")).at(-1)!;
     expect(retry.agentId).not.toBe(first.agentId);
@@ -689,6 +693,92 @@ describe("relay flow", () => {
     }
   });
 
+  // PLG-234: the same for the reviewer and the handoff (29.12 13:38:48Z: the reviewer of PLG-199 closed «проверяющий —
+  // failed (You've hit your 5-hour limit…)» — a retry of the check would start beside the carried-on turn).
+  const failedLines = (key: string) => relay!.state.listEvents({}).filter((e) => e.text.startsWith(`${key}: `) && e.text.includes("— failed"));
+  const checksOf = () => fake.created.filter((c) => c.prompt.includes("Ты проверяющий"));
+
+  it("PLG-234: the reviewer's turn failed on the account's limit and the same agent began a new turn 1 s later — the check goes on, no retry, no «проверяющий — failed»; its verdict closes the task", async () => {
+    const { make } = board();
+    const work = make("Work", "in_review");
+    await writeConfig();
+    let clock = Date.now();
+    start({ now: () => clock });
+    await relay!.reconcileNow();
+    const check = checksOf()[0]!;
+    await turnEnds(check.agentId, null, "failed", FIVE_HOUR);
+    clock = Date.now() + 1_000;
+    await turnStarts(check.agentId); // ZeroSub: the same session on another account
+    clock = Date.now() + 6_000;
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(checksOf()).toHaveLength(1);
+    expect(failedLines(work.key)).toEqual([]);
+    expect(relay!.state.listEvents({}).some((e) => e.text.includes("проверка не удалась"))).toBe(false);
+    expect(relay!.state.listOpenRuns().map((r) => [r.role, r.agentId])).toEqual([["reviewer", check.agentId]]);
+    expect(fake.archivedAgents).not.toContain(check.agentId);
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_review");
+    // Long after, the new turn still at work: the same.
+    clock = Date.now() + 10 * 60_000;
+    await relay!.reconcileNow();
+    expect(checksOf()).toHaveLength(1);
+    expect(failedLines(work.key)).toEqual([]);
+    // Its verdict: the usual way.
+    await agentSays(check.agentId, work.id, "Проверил.\nВердикт: принято");
+    await turnEnds(check.agentId);
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(work.id)?.status).toBe("done");
+    expect(relay!.state.listRunsForTask(work.id).filter((r) => r.role === "reviewer").map((r) => [r.agentId, r.outcome])).toEqual([[check.agentId, "accepted"]]);
+    expect(failedLines(work.key)).toEqual([]);
+  });
+
+  it("PLG-234: the reviewer's session really stopped (no new turn) — within the wait nothing, after it the check failed and its retry, as before", async () => {
+    const { make } = board();
+    const work = make("Work", "in_review");
+    await writeConfig();
+    let clock = Date.now();
+    start({ now: () => clock });
+    await relay!.reconcileNow();
+    const check = checksOf()[0]!;
+    await turnEnds(check.agentId, null, "failed", "process exited with code 1");
+    clock = Date.now() + 4_000;
+    await relay!.reconcileNow();
+    expect(failedLines(work.key)).toEqual([]);
+    expect(checksOf()).toHaveLength(1);
+    clock = Date.now() + FAILED_TURN_SETTLE_MS + 1_000;
+    await relay!.reconcileNow(); // closes the check as failed
+    await relay!.reconcileNow(); // its retry
+    expect(relay!.state.listRunsForTask(work.id).filter((r) => r.role === "reviewer").map((r) => r.outcome)).toEqual(["failed", null]);
+    expect(failedLines(work.key)).toHaveLength(1);
+    expect(checksOf()).toHaveLength(2);
+  });
+
+  it("PLG-234: the handoff's turn failed on the account's limit and the same agent began a new turn — no retry of the handoff, its «Первой:» is the choice", async () => {
+    board();
+    const plan = join(tempDir, "goals.md");
+    await writeFile(plan, "# Цели\n");
+    await writeConfig({ planFile: plan });
+    let clock = Date.now();
+    start({ now: () => clock });
+    await relay!.reconcileNow();
+    const handoffs = () => fake.created.filter((c) => c.prompt.includes("Ты передающий"));
+    const first = handoffs()[0]!;
+    await turnEnds(first.agentId, null, "failed", FIVE_HOUR);
+    clock = Date.now() + 1_000;
+    await turnStarts(first.agentId);
+    clock = Date.now() + 6_000;
+    await relay!.reconcileNow();
+    clock = Date.now() + 10 * 60_000;
+    await relay!.reconcileNow();
+    expect(handoffs()).toHaveLength(1);
+    expect(relay!.state.listOpenRuns().map((r) => [r.role, r.agentId])).toEqual([["handoff", first.agentId]]);
+    expect(relay!.state.listEvents({}).some((e) => e.text.includes("Передающий не справился") || e.text.includes("передающий — failed"))).toBe(false);
+    await turnEnds(first.agentId, "Посмотрел доску.\nПервой: нет — работы нет");
+    await relay!.reconcileNow();
+    expect(relay!.state.listRunsOfAgent(first.agentId).map((r) => r.outcome)).toEqual(["choice"]);
+    expect(handoffs()).toHaveLength(1);
+  });
+
   it("a restart between agent creation and setRunAgent: the agent is adopted, no second one (review blocker 1)", async () => {
     const { make } = board();
     const work = make("Work", "in_review");
@@ -737,12 +827,14 @@ describe("relay flow", () => {
     const b = make("B", "in_review");
     preset("Review Claude", "claude");
     await writeConfig({ concurrency: 3, executors: { PLG: { preset: "Dev", reviewPresets: ["Review Codex", "Review Claude"] } } }, { maxAgents: 5 });
-    start();
+    let clock = Date.now();
+    start({ now: () => clock });
     await relay!.reconcileNow();
     const first = fake.created.filter((c) => c.provider.startsWith("codex"));
     expect(first).toHaveLength(2);
     const limit = "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 6:10 AM.";
     for (const c of first) await turnEnds(c.agentId, null, "failed", limit);
+    clock = Date.now() + FAILED_TURN_SETTLE_MS + 1_000; // no turn followed the failure (PLG-234)
     await relay!.reconcileNow(); // both checks closed as failed
     const c = make("C", "in_review");
     await relay!.reconcileNow(); // retries of A and B, and C — none on Codex
@@ -759,10 +851,12 @@ describe("relay flow", () => {
     const { make } = board();
     const work = make("Work", "in_review");
     await writeConfig({ limits: { runsPerTaskPerDay: 1 } });
-    start();
+    let clock = Date.now();
+    start({ now: () => clock });
     await relay!.reconcileNow();
     const check = fake.created.find((c) => c.prompt.includes("Ты проверяющий"))!;
     await turnEnds(check.agentId, null, "failed", "ветка исполнителя изменилась");
+    clock = Date.now() + FAILED_TURN_SETTLE_MS + 1_000; // no turn followed the failure (PLG-234)
     await relay!.reconcileNow(); // the check closed as failed: one real run of one
     await relay!.reconcileNow();
     await relay!.reconcileNow();
@@ -1214,6 +1308,7 @@ describe("relay flow", () => {
   it("PLG-95: the pass came before the continuation — the failed check keeps its agent and copy for ZeroSub, the continuation then gets the run and keeps the copy", async () => {
     const { work, reviewer, copyDir, failedRun } = await reviewedInCopy();
     await turnEnds(reviewer.agentId, null, "failed", CODEX_OUT);
+    shift = FAILED_TURN_SETTLE_MS + 1_000; // no turn followed in the same agent (PLG-234)
     await relay!.reconcileNow(); // only the failure is seen
     expect(relay!.state.getRun(failedRun.id)).toMatchObject({ outcome: "failed" });
     expect(fake.archivedAgents).not.toContain(reviewer.agentId);
@@ -1253,6 +1348,7 @@ describe("relay flow", () => {
     const { reviewer, copyDir } = await reviewedInCopy();
     await turnEnds(reviewer.agentId, null, "failed", CODEX_OUT);
     fake.agents.get(reviewer.agentId)!.status = "error";
+    shift = FAILED_TURN_SETTLE_MS + 1_000; // no turn followed in the same agent (PLG-234)
     await relay!.reconcileNow();
     await relay!.reconcileNow();
     expect(existsSync(copyDir)).toBe(true);
