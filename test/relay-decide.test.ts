@@ -9,7 +9,7 @@ import { formatWaitTime, localTimeZone } from "../server/fork/wait-until";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "../server/relay/model";
 import { executorInstructions, HANDOFF_PLAN_REASON, handoffInstructions, handoffRunOf, handoffRunReason, handoffWakeText, isOwnerYes, ownerAnswerFor, ownerReplyText, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "../server/relay/prompts";
 import type { RelayRun, ResumeRow } from "../server/relay/state";
-import { dayKey, inWorkHours } from "../server/relay/time";
+import { dayKey, inWorkHours, nextDayStart } from "../server/relay/time";
 
 const NOW = Date.parse("2026-12-26T10:00:00.000Z");
 const iso = (msAgo: number) => new Date(NOW - msAgo).toISOString();
@@ -2018,7 +2018,43 @@ describe("relay: todoMin does not count Todo tasks the queue will not start toda
     const tasks = [...todo(), backlog()];
     const actions = decide(snap({ tasks, runsToday: usedUp(todo()), cfg: config({ limits: { launchesPerDay: 9 } }) }));
     expect(of(actions, "launchHandoff")).toHaveLength(0);
-    expect(of(actions, "journal").map((j) => j.text)).toContain("Пауза: лимит запусков 9 в сутки исчерпан.");
+    const shown = localTimeZone();
+    const zone = shown === "UTC" ? "" : " (сутки по UTC)";
+    expect(of(actions, "journal").map((j) => j.text)).toContain(
+      `Пауза: лимит запусков за сутки исчерпан — 9 из 9 (launchesPerDay; исполнители 9). Новые запуски — с ${formatWaitTime("2026-12-27T00:00:00.000Z", shown)}${zone}, работающие доделывают ход.`,
+    );
+  });
+
+  // PLG-215, 29.12: the limit 400 was used up at 21:43, raised to 600 in the evening; a second time
+  // the same day was not in the feed (the key was one a day). Who took the launches is named.
+  it("launchesPerDay: the pause line names who took the launches, a limit raised and used up again the same day is in the feed again", () => {
+    const runs = [
+      run({ role: "executor", taskId: "t-PLG-9", endedAt: iso(50 * MIN) }),
+      run({ role: "reviewer", taskId: "t-PLG-9", endedAt: iso(40 * MIN) }),
+      run({ role: "reviewer", taskId: "t-PLG-8", endedAt: iso(40 * MIN) }),
+      run({ role: "handoff", taskId: "t-PLG-172", endedAt: iso(30 * MIN) }),
+      run({ role: "product", taskId: "t-PLG-8", endedAt: iso(20 * MIN) }),
+    ];
+    const at = (limit: number) => of(decide(snap({ tasks: [task("PLG-5")], runsToday: runs, cfg: config({ limits: { launchesPerDay: limit } }) })), "journal").find((j) => j.event === "pause");
+    const first = at(5);
+    expect(first?.text).toContain("— 5 из 5 (launchesPerDay; исполнители 1, проверяющие 2, передающий 1, продакты и ведущие эпиков 1)");
+    expect(first?.onceKey).toBe(`pause:launches:factory:${dayKey(NOW)}:5`);
+    // The same limit in the next pass: the same key, one line a day.
+    expect(at(5)?.onceKey).toBe(first?.onceKey);
+    // Raised to 6: one launch more, then a limit of 6 used up — a new line.
+    const raised = decide(snap({ tasks: [task("PLG-5")], runsToday: runs, cfg: config({ limits: { launchesPerDay: 6 } }) }));
+    expect(of(raised, "launchExecutor")).toHaveLength(1);
+    const again = at(4);
+    expect(again?.onceKey).not.toBe(first?.onceKey);
+    expect(again?.text).toContain("— 5 из 4 (launchesPerDay;");
+  });
+
+  it("nextDayStart: the first minute of the next day in the zone", () => {
+    expect(new Date(nextDayStart(Date.parse("2026-12-29T16:43:28.722Z"))).toISOString()).toBe("2026-12-30T00:00:00.000Z");
+    expect(new Date(nextDayStart(Date.parse("2026-12-29T16:43:28.722Z"), "Asia/Almaty")).toISOString()).toBe("2026-12-29T19:00:00.000Z");
+    expect(new Date(nextDayStart(Date.parse("2026-12-29T23:59:59.000Z"))).toISOString()).toBe("2026-12-30T00:00:00.000Z");
+    // A zone that moves its clocks: Berlin on 29.03.2026 has 23 hours.
+    expect(new Date(nextDayStart(Date.parse("2026-03-29T10:00:00.000Z"), "Europe/Berlin")).toISOString()).toBe("2026-03-29T22:00:00.000Z");
   });
 
   it("the prompt and the launch line name the held tasks", () => {
