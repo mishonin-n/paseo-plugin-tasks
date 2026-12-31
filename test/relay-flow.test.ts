@@ -2160,7 +2160,9 @@ describe("relay flow", () => {
     const old = domain.createTask({ projectId: project.id, title: "Old", status: "backlog", parentTaskId: approved.id });
     if (!old.ok) throw new Error("sub-task");
     await domain.createComment({ taskId: approved.id, body: "Владелец 28.12: «да» на план.", notify: false, kind: "agent", authorName: "agent (dir)", threadId: "dir" });
-    for (const epic of [approved, unapproved]) domain.updateTask({ taskId: epic.id, status: "in_progress", labelIds: [epicLabel.id], authorName: "agent (dir)" });
+    domain.updateTask({ taskId: approved.id, status: "in_progress", labelIds: [epicLabel.id], authorName: "agent (dir)" });
+    // Moved with approve left on: taking it off would be an approval by itself (PLG-153).
+    domain.updateTask({ taskId: unapproved.id, status: "in_progress", authorName: "agent (dir)" });
     // The plan's notice of 27.12 was sent and never answered in words (the director moved the epic instead):
     // it does not hold the notice about the standing epic.
     initOutbox(store.db);
@@ -2193,6 +2195,48 @@ describe("relay flow", () => {
     expect(fake.created.filter((c) => c.prompt.includes("Ты — ведущий эпика"))).toHaveLength(1);
     // (The idle handoff of this board has its own notice; only the epics' count here.)
     expect(notices.filter((n) => n[1] === approved.key || n[1] === unapproved.key)).toHaveLength(1);
+  });
+
+  it("PLG-153: a sub-task with «Зона владельца: п. N — …» waits for the owner's «да», the other sub-task runs; one notice to the director; his «да» in it → an executor", async () => {
+    const { project, make } = board();
+    preset("Product", "claude");
+    const epic = make("Board alive");
+    const epicLabel = store.tasks.createLabel({ projectId: project.id, name: "epic", color: "purple" });
+    domain.updateTask({ taskId: epic.id, status: "in_progress", description: "## План\n1. Лимит\n5. Разовая чистка (зона владельца)\nЗона владельца: да — п. 5, чистка по списку dry-run", labelIds: [epicLabel.id], authorName: "agent (pm)" });
+    const held = domain.createTask({ projectId: project.id, title: "Чистка", status: "todo", parentTaskId: epic.id, description: "Зачем: разовая чистка.\nЗона владельца: п. 5 — разовая чистка рабочих копий по списку dry-run\n## Готово, когда\n- удалено по списку" });
+    const free = domain.createTask({ projectId: project.id, title: "Лимит", status: "todo", parentTaskId: epic.id, description: "## Готово, когда\n- лимит" });
+    if (!held.ok || !free.ok) throw new Error("sub-task");
+    const inbox = { command: ["inbox", "{taskKey}", "{message}"], batch: false };
+    await writeConfig({ product: { preset: "Product" }, concurrency: 2, todoMin: 0 }, { notify: { decision: inbox, digest: inbox }, skills: { executor: "relay-executor", reviewer: "relay-reviewer", handoff: "relay-handoff", lead: "ahq-product" } });
+    start();
+    // The relay's lead sliced the epic an hour ago.
+    const sliced = relay!.state.insertRun({ chainId: "factory", role: "product", taskId: epic.id, agentId: "lead-old", reason: leadRunReason("PLG", epic.id, "slice"), startedAt: new Date(Date.now() - 3600_000).toISOString() });
+    relay!.state.closeRun(sliced.id, "reported", { endedAt: new Date(Date.now() - 3500_000).toISOString() });
+    await relay!.reconcileNow();
+    const execs = () => fake.created.filter((c) => c.prompt.includes(`Задача ${held.task.key},`));
+    expect(fake.created.some((c) => c.prompt.includes(`Задача ${free.task.key},`))).toBe(true);
+    expect(execs()).toHaveLength(0);
+    expect(notices.filter((n) => n[1] === held.task.key)).toEqual([["inbox", held.task.key, expect.stringContaining(`зона владельца: п. 5 — разовая чистка рабочих копий по списку dry-run (подзадача эпика ${epic.key})`)]]);
+    expect(relay!.state.listEvents({ type: "note" }).some((e) => e.taskKey === held.task.key && e.text.includes("исполнителю не выдаётся до «да» владельца"))).toBe(true);
+    // Next pass: still held, no second notice.
+    await relay!.reconcileNow();
+    expect(execs()).toHaveLength(0);
+    expect(notices.filter((n) => n[1] === held.task.key)).toHaveLength(1);
+    // Not even queued: the shared-folder wait never named it.
+    expect(relay!.state.listEvents({ type: "note" }).some((e) => e.taskKey === held.task.key && e.text.includes("ждёт, пока закончит"))).toBe(false);
+
+    // The owner answers in the sub-task (the app; the bot's button lands the same way).
+    await domain.createComment({ taskId: held.task.id, body: "да", notify: false, kind: "user", authorName: "You" });
+    await relay!.reconcileNow();
+    // Let go; the project's shared folder is busy with the other executor until its turn ends.
+    expect(relay!.state.listEvents({ type: "note" }).some((e) => e.taskKey === held.task.key && e.text.includes("ждёт, пока закончит другой исполнитель"))).toBe(true);
+    const freeExec = fake.created.find((c) => c.prompt.includes(`Задача ${free.task.key},`))!;
+    await agentSays(freeExec.agentId, free.task.id, "Готово к проверке.\nПредлагаю следующим: нет");
+    domain.updateTask({ taskId: free.task.id, status: "in_review", authorName: `agent (${freeExec.agentId})` });
+    await turnEnds(freeExec.agentId);
+    await relay!.reconcileNow();
+    expect(execs()).toHaveLength(1);
+    expect(relay!.state.listEvents({ type: "status" }).some((e) => e.taskKey === held.task.key && e.text.includes("«да» владельца по зоне владельца"))).toBe(true);
   });
 
   it("PLG-49 check 1: a task created straight in On Hold with question → answer, question taken off separately → Todo after reconcile", async () => {

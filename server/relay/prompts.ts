@@ -425,6 +425,33 @@ export function planOwnerZone(description: string): string[] {
     .filter((line) => ownerZoneMentioned(line) && !JOURNAL_LINE.test(line) && !OWNER_ANSWERED.test(line));
 }
 
+// The line that holds a sub-task for the owner (PLG-153, design §16.2): a standalone line of the
+// description «Зона владельца: п. N — что решает владелец» (also «Зона владельца: да — п. N …»,
+// bold allowed). Returns the item («п. 5 — список на удаление»), the «да —» dropped. Not a hold:
+// «Зона владельца: нет …», «не …», a line saying the owner has answered («одобрено владельцем
+// 29.12»), an empty one, «Зона владельца, через директора — …» (no colon right after the words),
+// lines in fenced code. The first holding line counts.
+export function ownerZoneHeldLine(description: string | null | undefined): string | null {
+  let fence: string | null = null;
+  for (const line of (description ?? "").split(/\r?\n/)) {
+    const marker = line.trim().match(/^(`{3,}|~{3,})/);
+    if (marker) {
+      if (!fence) fence = marker[1]![0]!;
+      else if (marker[1]![0] === fence) fence = null;
+      continue;
+    }
+    if (fence) continue;
+    const match = OWNER_ZONE_LINE.exec(line);
+    if (!match) continue;
+    const item = match[1]!.replace(/^да(?![а-яё])[\s*_]*(?:[—–:-][\s*_]*)?/i, "").trim();
+    if (!item || /^(?:нет|не)(?![а-яё])/i.test(item) || OWNER_ANSWERED.test(item)) continue;
+    return item;
+  }
+  return null;
+}
+
+const OWNER_ZONE_LINE = /^[\s>*_-]*зона\s+владельца[*_\s]*:[\s*_]*(.*?)[\s*_]*$/i;
+
 const HEADING = /^[\s>]*(#{1,6})\s+[*_]*(.*?)[*_\s]*$/;
 const PLAN_HEADING = /^план(?![а-яё])/i;
 const NOT_PLAN_HEADING = /^(?:журнал(?![а-яё])|что\s+решить)/i;
@@ -603,14 +630,15 @@ export function leadInstructions(input: LeadPromptInput): string {
   if (input.phase === "plan") {
     step = [
       "Шаг: план. Прочитай эпик целиком (описание и комментарии: если там правки к плану — переделай план по ним; если там ответ на прежний «Вопрос:» — пиши план с ним).",
-      `В описание эпика (\`paseo-tasks update ${input.key} --description-file …\`, прежний текст сохрани) — разделы «План» (подзадачи, порядок, «Готово, когда» каждой, нужна ли финальная проверка) и «Журнал решений». Пункты зоны владельца (ahq-owner-zones) пометь в разделе «План» словами «зона владельца»; нет таких или владелец уже ответил на них — строка «Зона владельца: нет» (ответ владельца — отдельной строкой, без этих слов). Журнал решений код не читает. Техническую сторону сверяй по навыку \`ahq-architect\`.`,
-      `Затем \`paseo-tasks update ${input.key} --status in_review\`: код поставит approve и передаст план директору (владельцу — через директора, если в плане его зона). Подзадачи до одобрения не заводи.`,
+      `В описание эпика (\`paseo-tasks update ${input.key} --description-file …\`, прежний текст сохрани) — разделы «План» (подзадачи, порядок, «Готово, когда» каждой, нужна ли финальная проверка) и «Журнал решений». Пункты зоны владельца (ahq-owner-zones) пометь в разделе «План» словами «зона владельца» и последней строкой плана — «Зона владельца: да — п. N, что решает владелец»: план они не держат, каждый ждёт «да» владельца своей подзадачей; нет таких или владелец уже ответил на них — строка «Зона владельца: нет» (ответ владельца — отдельной строкой, без этих слов). Журнал решений код не читает. Техническую сторону сверяй по навыку \`ahq-architect\`.`,
+      `Затем \`paseo-tasks update ${input.key} --status in_review\`: код поставит approve и передаст план директору — план утверждает он, и с пунктами зоны владельца. Подзадачи до одобрения не заводи.`,
       `Без решения выше план не написать — комментарий в эпике, который начинается с «Вопрос:», и \`paseo-tasks update ${input.key} --add-label question\`; статус не меняй. Ответ вернёт тебя на этот шаг.`,
     ];
   } else if (input.phase === "slice") {
     step = [
       "Шаг: нарезка. План одобрен (комментарий «Эстафета: план одобрен» в эпике).",
       `Строка в журнал решений, затем подзадачи по плану: \`paseo-tasks create --parent ${input.key} --project ${input.prefix} --label task\` (или bug), в описании каждой — «## Готово, когда» из плана. Первые шаги — \`--status todo\`, ждущие другую подзадачу — \`create\` и сразу \`paseo-tasks block НОВАЯ --by KEY --reason "…"\`.`,
+      "Подзадача с пунктом зоны владельца — обычная, в Todo, а в её описании отдельной строкой «Зона владельца: п. N — что решает владелец» (одной фразой): исполнителю её не выдадут до «да» владельца в ней, вопрос директору уйдёт сам; остальные подзадачи идут сразу. Владелец ответил не «да» — поправь подзадачу (строка «Зона владельца: нет — …» выпустит её в очередь) или отмени.",
       `Подзадачи, уже заведённые у эпика (раздел подзадач в \`paseo-tasks show ${input.key}\`), заново не заводи — дорежь только недостающие: ты мог вернуться в нарезку после ответа на свой «Вопрос:».`,
       "Раздел «План» не меняй: новый план — новое одобрение. Эпик оставь In Progress.",
       `Без решения выше нарезать нельзя — комментарий в эпике, который начинается с «Вопрос:», и \`paseo-tasks update ${input.key} --add-label question\`; статус не меняй. Ответ на прежний «Вопрос:» — в комментариях эпика, учти его.`,

@@ -134,6 +134,11 @@ lead's «Вопрос:» (+ question) asked during its turn on the step starts t
 An epic In Progress with no open sub-task, no lead and no agent at work for 30 minutes (PLG-154) gets the
 relay's «план одобрен» hand-over and a slicing lead when its plan is approved, else one `decision`; the snapshot
 carries `parentId` and the description of an epic In Progress for it.
+The owner's zone does not hold an epic's plan (PLG-153, owner 28.12, design §16.2): the director's «да» approves it
+(`planDecision` returns `ownerItems`, the hand-over names them); a Todo sub-task with the line «Зона владельца: п. N —
+…» in its description (`ownerZoneHeldLine` in `server/relay/prompts.ts`, `ownerZoneHold` in `ladder.ts`) is off the
+queue and todoMin until the owner's «да» in it, with one `decision` to the director; the snapshot carries the
+description of a Todo sub-task and its comments when the line is there.
 Pause, resume and status live in `server/relay/control.ts` (pause state in `relay_chain_state`,
 relay.json `paused` is only the default). It watches task changes by wrapping methods of the `domain` object at start-up
 (`watchDomain`), so `server/domain.ts` is not edited.

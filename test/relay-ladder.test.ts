@@ -2,11 +2,11 @@
 // acceptance go to the director, not the owner; notification routes by channel.
 import { describe, expect, it } from "vitest";
 import { notifyRoute, parseRelayConfig, type ChainConfig, type RelayConfig } from "../server/relay/config";
-import { decide } from "../server/relay/decide";
-import { openQuestion, productRunOf, productRunReason, QUESTION_LABEL_ONLY, questionRemoved, questionSince, questionText } from "../server/relay/ladder";
+import { buildQueue, decide } from "../server/relay/decide";
+import { openQuestion, ownerZoneHold, productRunOf, productRunReason, QUESTION_LABEL_ONLY, questionRemoved, questionSince, questionText } from "../server/relay/ladder";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "../server/relay/model";
 import { flushOutbox, initOutbox, putNotice } from "../server/relay/outbox";
-import { ladderAnswer, ladderHandoff, planOwnerZone } from "../server/relay/prompts";
+import { isOwnerYes, ladderAnswer, ladderHandoff, ownerZoneHeldLine, planOwnerZone } from "../server/relay/prompts";
 import type { RelayRun } from "../server/relay/state";
 import { openTasksDatabase } from "../server/sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -507,7 +507,7 @@ describe("ladder: questions and acceptance go to the director", () => {
   });
 });
 
-describe("ladder: epic plan — the director's «да» approves without the owner's zone", () => {
+describe("ladder: epic plan — the director's «да» approves, the owner's zone or not (PLG-153)", () => {
   const PLAN = "## План\n1. PLG-7 API\n2. PLG-8 экран\nЗона владельца: нет\n## Журнал решений";
   const ZONE = "## План\n1. PLG-7 API\n2. Выкладка в Play (зона владельца: публичное)\n## Журнал решений";
   const epic = (description: string, comments: CommentView[] = [], labels = ["epic", "approve"]) =>
@@ -527,15 +527,22 @@ describe("ladder: epic plan — the director's «да» approves without the own
     expect(of(actions, "comment")[0]!.body).toContain("план одобрен (директор)");
   });
 
-  it("«Директор: да» over the owner's zone → not approved, the owner decides; his «да» approves", () => {
-    const d = director("Директор: да", iso(5 * MIN));
-    const actions = decide(snap({ tasks: [epic(ZONE, [d])] }));
-    expect(of(actions, "setStatus").filter((a) => a.taskId === "t-PLG-9")).toHaveLength(0);
-    expect(of(actions, "comment")[0]!.body).toContain("Выкладка в Play");
-    expect(notices(actions)).toContain("нужен «да» владельца");
-    const after = decide(snap({ tasks: [epic(ZONE, [d, owner("да", iso(MIN))])] }));
-    expect(of(after, "setStatus")[0]).toMatchObject({ status: "in_progress", removeLabels: ["approve"] });
-    expect(of(after, "comment")[0]!.body).toContain("план одобрен (владелец)");
+  it("«Директор: да» over the owner's zone → approved, In Progress for the lead; the hand-over and the feed name the item (PLG-153)", () => {
+    const LINE = "## План\n1. PLG-7 API\n2. PLG-8 экран\n5. Разовая чистка рабочих копий по списку dry-run\nЗона владельца: да — п. 5, разовая чистка по списку dry-run\n## Журнал решений";
+    for (const description of [ZONE, LINE]) {
+      const actions = decide(snap({ tasks: [epic(description, [director("Директор: да", iso(5 * MIN))])] }));
+      expect(of(actions, "setStatus").find((a) => a.taskId === "t-PLG-9")).toMatchObject({ status: "in_progress", removeLabels: ["approve"] });
+      const body = of(actions, "comment")[0]!.body;
+      expect(body).toMatch(/^Эстафета: план одобрен \(директор\)/);
+      expect(body).toContain("Ждут «да» владельца своими подзадачами");
+      expect(body).toContain("«Зона владельца: п. N — что решает владелец»");
+      expect(of(actions, "journal").find((j) => j.taskId === "t-PLG-9" && j.event === "status")?.text).toMatch(/^PLG-9: план эпика одобрен \(директор\); ждут «да» владельца своими подзадачами \(1\): /);
+      // No notice: nobody above has to approve the plan.
+      expect(of(actions, "notify")).toHaveLength(0);
+    }
+    expect(of(decide(snap({ tasks: [epic(LINE, [director("Директор: да", iso(5 * MIN))])] })), "journal").some((j) => j.text.includes("п. 5, разовая чистка"))).toBe(true);
+    // Without the owner's zone the hand-over has no such part.
+    expect(of(decide(snap({ tasks: [epic(PLAN, [director("Директор: да")])] })), "comment")[0]!.body).not.toContain("Ждут «да» владельца");
   });
 
   it("remarks go back to the lead; approve taken off by the owner approves", () => {
@@ -544,6 +551,101 @@ describe("ladder: epic plan — the director's «да» approves without the own
     expect(of(remarks, "comment")[0]!.body).toContain("правки к плану (директор");
     const removed = epic(ZONE, [sys("Labels changed to epic, approve by Эстафета", iso(29 * MIN)), sys("Labels changed to epic by You", iso(MIN))], ["epic"]);
     expect(of(decide(snap({ tasks: [removed] })), "setStatus")[0]).toMatchObject({ status: "in_progress" });
+    // By the director too, with the owner's zone in the plan (PLG-153); by the relay itself — not.
+    const byDirector = epic(ZONE, [sys("Labels changed to epic, approve by Эстафета", iso(29 * MIN)), sys("Labels changed to epic by agent (dir)", iso(MIN))], ["epic"]);
+    expect(of(decide(snap({ tasks: [byDirector] })), "setStatus")[0]).toMatchObject({ status: "in_progress" });
+    const byRelay = epic(ZONE, [sys("Labels changed to epic, approve by Эстафета", iso(29 * MIN)), sys("Labels changed to epic by Эстафета", iso(MIN))], ["epic"]);
+    expect(of(decide(snap({ tasks: [byRelay] })), "setStatus").filter((a) => a.status === "in_progress")).toHaveLength(0);
+  });
+});
+
+// PLG-153 (owner 28.12, AUT-3): an item of the owner's zone waits for his «да» in its own sub-task;
+// the rest of the epic goes on.
+describe("ladder: a sub-task with an item of the owner's zone (PLG-153)", () => {
+  const LINE = "Зона владельца: п. 5 — разовая чистка рабочих копий по списку dry-run";
+  const epicTask = () => task("PLG-19", { status: "in_progress", labels: ["epic"], description: "## План\n5. Чистка (зона владельца)" });
+  const sub = (key: string, description: string, comments: CommentView[] = [], patch: Partial<TaskView> = {}) =>
+    task(key, { status: "todo", labels: ["task"], parentId: "t-PLG-19", description, createdAt: iso(50 * MIN), comments, ...patch });
+  const queued = (tasks: TaskView[]) => buildQueue(snap({ tasks: [epicTask(), ...tasks] })).map((i) => i.task.key);
+
+  it("the line: «п. N — …», «да — п. N …», bold; not «нет», not answered, not «Зона владельца, …», not in fenced code", () => {
+    expect(ownerZoneHeldLine(`Зачем: чистка.\n\n${LINE}\n## Готово, когда\n- список`)).toBe("п. 5 — разовая чистка рабочих копий по списку dry-run");
+    expect(ownerZoneHeldLine("**Зона владельца:** да — п. 5, чистка")).toBe("п. 5, чистка");
+    expect(ownerZoneHeldLine("- Зона владельца: п. 2 — текст /privacy")).toBe("п. 2 — текст /privacy");
+    for (const none of [
+      "Зона владельца: нет",
+      "Зона владельца: нет — правила одобрены владельцем 28.12",
+      "Зона владельца: не затронута",
+      "Зона владельца: п. 5 — одобрено владельцем 29.12",
+      "Зона владельца:",
+      "Зона владельца, через директора — до соответствующего шага: цена (DST-23), тексты /privacy",
+      "Текст /privacy — зона владельца: ждёт «да» владельца",
+      "```\nЗона владельца: п. 5 — пример\n```",
+      "",
+    ]) {
+      expect(ownerZoneHeldLine(none), none).toBeNull();
+    }
+  });
+
+  it("held: off the queue and todoMin, one decision to the director «зона владельца: п. N — …»; the other sub-tasks go on", () => {
+    const held = sub("PLG-60", `Зачем: чистка.\n${LINE}`);
+    const free = sub("PLG-61", "Зачем: лимит.\nЗона владельца: нет");
+    expect(queued([held, free])).toEqual(["PLG-61"]);
+    const actions = decide(snap({ tasks: [epicTask(), held, free] }));
+    expect(of(actions, "launchExecutor").map((a) => a.taskId)).not.toContain("t-PLG-60");
+    const notice = of(actions, "notify").filter((n) => n.taskKey === "PLG-60");
+    expect(notice).toEqual([
+      expect.objectContaining({
+        channel: "decision",
+        onceKey: "notify:owner-zone:t-PLG-60",
+        message: expect.stringContaining("зона владельца: п. 5 — разовая чистка рабочих копий по списку dry-run (подзадача эпика PLG-19). До «да» владельца исполнителю не выдаётся"),
+      }),
+    ]);
+    expect(of(actions, "notify").some((n) => n.taskKey === "PLG-61")).toBe(false);
+    expect(of(actions, "journal").find((j) => j.taskId === "t-PLG-60")).toMatchObject({ event: "note", onceKey: "owner-zone-held:t-PLG-60" });
+    // Not a sub-task: the line holds nothing (the ladder and the labels do that).
+    expect(queued([task("PLG-62", { status: "todo", description: LINE })])).toEqual(["PLG-62"]);
+    // In Backlog: no notice yet (the queue does not take it anyway).
+    expect(of(decide(snap({ tasks: [epicTask(), sub("PLG-63", LINE, [], { status: "backlog" })] })), "notify").filter((n) => n.taskKey === "PLG-63")).toHaveLength(0);
+  });
+
+  it("the owner's «да» in it — the bot's button, the app, a recorded «Владелец DD.MM: «…»» — lets it go; a line in the feed", () => {
+    const yeses = [
+      comment({ kind: "agent", authorName: "agent (telegram)", body: "**Владелец ответил в Telegram**\n> 29.12 10:05: да", createdAt: iso(10 * MIN) }),
+      comment({ kind: "user", authorName: "You", body: "да, чистим", createdAt: iso(10 * MIN) }),
+      comment({ kind: "agent", authorName: "agent (dir)", threadId: "dir", body: "Владелец 29.12: «да» на список dry-run.", createdAt: iso(10 * MIN) }),
+    ];
+    for (const yes of yeses) {
+      const t = sub("PLG-60", LINE, [yes]);
+      expect(queued([t]), yes.body).toEqual(["PLG-60"]);
+      const actions = decide(snap({ tasks: [epicTask(), t] }));
+      expect(of(actions, "notify").filter((n) => n.taskKey === "PLG-60")).toHaveLength(0);
+      expect(of(actions, "journal").find((j) => j.taskId === "t-PLG-60" && j.event === "status")?.text).toBe("PLG-60: «да» владельца по зоне владельца (п. 5 — разовая чистка рабочих копий по списку dry-run) — подзадача в очереди.");
+    }
+    // A batched answer in another task: «PLG-60: да».
+    const batch = task("PLG-1", { status: "backlog", title: "Home", comments: [comment({ kind: "user", authorName: "You", body: "PLG-60: да\nPLG-70: нет", createdAt: iso(10 * MIN) })] });
+    expect(buildQueue(snap({ tasks: [epicTask(), batch, sub("PLG-60", LINE)] })).map((i) => i.task.key)).toEqual(["PLG-60"]);
+  });
+
+  it("not the owner's «да»: the director's or the lead's «да», the relay's own session, the owner's «нет» → still held", () => {
+    expect(queued([sub("PLG-60", LINE, [comment({ kind: "agent", authorName: "agent (dir)", threadId: "dir", body: "Директор: да", createdAt: iso(10 * MIN) })])])).toEqual([]);
+    // «Владелец DD.MM: …» from a session of the relay's own run is no record (PLG-132).
+    const runAgent = run({ role: "executor", taskId: "t-PLG-60", agentId: "exec-1", startedAt: iso(30 * MIN), endedAt: iso(20 * MIN), outcome: "reported" });
+    const fromRun = sub("PLG-60", LINE, [comment({ kind: "agent", authorName: "agent (exec)", threadId: "exec-1", body: "Владелец 29.12: «да».", createdAt: iso(25 * MIN) })]);
+    expect(ownerZoneHold([fromRun], fromRun, isOwnerYes, new Set(["exec-1"]))?.held).toBe(true);
+    expect(buildQueue(snap({ tasks: [epicTask(), fromRun], taskRuns: new Map([["t-PLG-60", [runAgent]]]) })).map((i) => i.task.key)).toEqual([]);
+    // The owner's «нет»: held, one more notice to the director with his words.
+    const no = comment({ kind: "user", authorName: "You", body: "нет, сначала покажи список целиком", createdAt: iso(10 * MIN) });
+    const t = sub("PLG-60", LINE, [no]);
+    expect(queued([t])).toEqual([]);
+    const actions = decide(snap({ tasks: [epicTask(), t] }));
+    expect(of(actions, "notify").filter((n) => n.taskKey === "PLG-60")).toEqual([
+      expect.objectContaining({ channel: "decision", onceKey: `notify:owner-zone-no:${no.id}`, message: expect.stringContaining("владелец ответил по зоне владельца (п. 5 — разовая чистка рабочих копий по списку dry-run) не «да»: «нет, сначала покажи список целиком»") }),
+    ]);
+    // …then his «да» later: goes.
+    expect(queued([sub("PLG-60", LINE, [no, comment({ kind: "user", authorName: "You", body: "да", createdAt: iso(5 * MIN) })])])).toEqual(["PLG-60"]);
+    // The line rewritten «Зона владельца: нет — одобрено владельцем 29.12»: goes.
+    expect(queued([sub("PLG-60", "Зона владельца: нет — одобрено владельцем 29.12", [no])])).toEqual(["PLG-60"]);
   });
 });
 

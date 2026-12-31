@@ -7,7 +7,7 @@ import { agentLabel, continuationOf, continuationsOf, failedTurnSettlesAt, isAtW
 import { orphanOf, OWNER_STOP_STALE_MINUTES, OWNER_STOPPED, ownerStopped, pastText, sessionsText } from "./orphan";
 import { CLOSED_WITH_DAEMON, closedWithDaemon, isCutOff, isSpawnError, isSpawnFailed, SPAWN_FAILED, SPAWN_FAILURES_PER_DAY } from "./restart";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "./model";
-import { chatIncoming, isOwnerComment, isQuestionComment, ladderHandoffs, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, LEAD_STEP, leadQuestion, PLAN_OWNER_ZONE_LINE, leadRunOf, ownerAnswers, planDecision, openQuestion, productRunOf, questionKeptBy, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type UrgentStage } from "./ladder";
+import { chatIncoming, isOwnerComment, isQuestionComment, ladderHandoffs, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, LEAD_STEP, leadQuestion, leadRunOf, ownerAnswers, ownerZoneHold, planDecision, openQuestion, productRunOf, questionKeptBy, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type OwnerZoneHold, type UrgentStage } from "./ladder";
 import { handoffRunOf, isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST, askLeadHoldText, leadAnswerText, ASK_LEAD_NO_EPIC } from "./prompts";
 import { allClosedAt, epicInbox, leadAsk, wakes, type LeadItem } from "./epic-run";
 import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
@@ -130,9 +130,12 @@ export function decide(s: ChainSnapshot): Action[] {
   const has = (task: TaskView, key: LabelKey) => task.labels.includes(label(key));
   const blockedInTodo = (task: TaskView) => isBlocked(task, has);
   const openBlockers = (task: TaskView) => task.blocks?.open ?? [];
+  // Sub-tasks with an item of the owner's zone (PLG-153): off the queue until his «да».
+  const ownerZone = ownerZoneHolds(s);
+  const ownerHeld = (task: TaskView) => ownerZone.get(task.id)?.held === true;
   // A Todo task an executor may take: counted for todoMin, fit to be named first.
   const isReadyTodo = (task: TaskView) =>
-    task.status === "todo" && !has(task, "question") && !has(task, "owner") && !has(task, "epic") && !blockedInTodo(task);
+    task.status === "todo" && !has(task, "question") && !has(task, "owner") && !has(task, "epic") && !blockedInTodo(task) && !ownerHeld(task);
   const journal = (text: string, onceKey?: string, event?: EventType, taskId?: string, actor?: string) =>
     actions.push({ kind: "journal", text, onceKey, event, taskId, actor });
 
@@ -1412,9 +1415,10 @@ export function decide(s: ChainSnapshot): Action[] {
 
   // ── Epic plan (§16.2; PLG-49) ────────────────────────────────────────
   // The lead puts the epic In Review with its plan: the code sets approve and the director gets one
-  // notice. The director's «да» approves when the plan has no items of the owner's zone (lines with
-  // «зона владельца»), the owner's «да» always; other words are remarks. Approved or remarks → back
-  // In Progress for the lead, without approve.
+  // notice. The director's «да» approves (the owner's too); other words are remarks. Items of the
+  // owner's zone in the plan (lines with «зона владельца») do not hold it (owner 28.12, AUT-3;
+  // PLG-153): the hand-over names them, each waits for the owner in its own sub-task (below).
+  // Approved or remarks → back In Progress for the lead, without approve.
   // Sessions of the relay's own runs: their «Владелец DD.MM: …» is no record of the owner's word.
   const relayThreads = new Set(recentRuns.map((r) => r.agentId).filter((id): id is string => Boolean(id)));
   for (const task of tasks) {
@@ -1423,33 +1427,40 @@ export function decide(s: ChainSnapshot): Action[] {
     const plan = planDecision(config, s.tasks, task, since, label("approve"), isOwnerYes, relayThreads);
     if (plan.kind === "wait") {
       if (!has(task, "approve")) setStatus(task, { add: ["approve"] });
-      decision(task, `план эпика ждёт одобрения — решает директор (владелец, если в плане его зона). «Директор: да» в эпике — одобрен, «Директор: …» — правки ведущему.`, `notify:epic-plan:${task.id}:${since}`);
-    } else if (plan.kind === "owner-zone") {
-      // The same refusal again in a row (PLG-132): no hand-over to the lead since an earlier
-      // refusal on this epic — the director has had the notice and the comment already. One line in
-      // the feed with the reason; no new comment, no new notice.
-      const answeredAt = task.comments.find((c) => c.id === plan.commentId)?.createdAt ?? "";
-      const handoverAt = task.comments.filter((c) => c.kind === "system" && c.authorName === RELAY_AUTHOR_NAME && (LEAD_APPROVED_LINE.test(c.body) || LEAD_REMARKS_LINE.test(c.body))).at(-1)?.createdAt ?? "";
-      const earlier = task.comments.find((c) => c.kind === "system" && c.authorName === RELAY_AUTHOR_NAME && PLAN_OWNER_ZONE_LINE.test(c.body) && c.createdAt > handoverAt && c.createdAt < answeredAt);
-      if (earlier) {
-        journal(
-          `${task.key}: «да» директора снова не одобряет план — в описании остались пункты зоны владельца (${plan.items.length}): ${plan.items.map((i) => `«${i.length > 160 ? `${i.slice(0, 160)}…` : i}»`).join("; ")}. Нужен «да» владельца (через бота или строкой «Владелец ДД.ММ: да» от того, кому он сказал) или правка этих строк; директору повторно не пишу.`,
-          `epic-plan-owner-repeat:${earlier.id}`,
-          "note",
-          task.id,
-        );
-        continue;
-      }
-      actions.push({ kind: "comment", taskId: task.id, onceKey: `epic-plan-owner:${plan.commentId}`, body: `Эстафета: «да» директора не одобряет план — в нём пункты зоны владельца:\n${plan.items.map((i) => `- ${i}`).join("\n")}\nНужен «да» владельца; директор несёт его в пачке.` });
-      decision(task, `директор одобрил план, но в нём зона владельца (${plan.items.length}) — нужен «да» владельца.`, `notify:epic-plan-owner:${plan.commentId}`);
+      decision(task, `план эпика ждёт одобрения — решает директор (пункты зоны владельца ждут его «да» своими подзадачами, план не держат). «Директор: да» в эпике — одобрен, «Директор: …» — правки ведущему.`, `notify:epic-plan:${task.id}:${since}`);
     } else if (plan.kind === "approved") {
       setStatus(task, { status: "in_progress", remove: ["approve"] });
-      actions.push({ kind: "comment", taskId: task.id, onceKey: `epic-plan-approved:${task.id}:${since}`, body: `Эстафета: план одобрен (${plan.who}) ${new Date(now).toISOString().slice(0, 10)}${plan.commentId ? `, комментарий ${plan.commentId}` : ""}. Ведущему: строка в журнал решений, режь подзадачи по плану.` });
-      journal(`${task.key}: план эпика одобрен (${plan.who}).`, `epic-plan-approved:${task.id}:${since}`, "status", task.id);
+      const items = plan.ownerItems.map((i) => `«${i.length > 160 ? `${i.slice(0, 160)}…` : i}»`);
+      const ownerPart = plan.ownerItems.length
+        ? `\nЖдут «да» владельца своими подзадачами — в плане зона владельца:\n${plan.ownerItems.map((i) => `- ${i}`).join("\n")}\nТакую подзадачу заведи со строкой в описании «Зона владельца: п. N — что решает владелец»: исполнителю её не выдадут до «да» владельца в ней, вопрос директору уйдёт сам. Остальные подзадачи режь как обычно.`
+        : "";
+      actions.push({ kind: "comment", taskId: task.id, onceKey: `epic-plan-approved:${task.id}:${since}`, body: `Эстафета: план одобрен (${plan.who}) ${new Date(now).toISOString().slice(0, 10)}${plan.commentId ? `, комментарий ${plan.commentId}` : ""}. Ведущему: строка в журнал решений, режь подзадачи по плану.${ownerPart}` });
+      journal(`${task.key}: план эпика одобрен (${plan.who})${items.length ? `; ждут «да» владельца своими подзадачами (${items.length}): ${items.join("; ")}` : ""}.`, `epic-plan-approved:${task.id}:${since}`, "status", task.id);
     } else {
       setStatus(task, { status: "in_progress", remove: ["approve"] });
       actions.push({ kind: "comment", taskId: task.id, onceKey: `epic-plan-remarks:${plan.commentId}`, body: `Эстафета: правки к плану (${plan.who}, комментарий ${plan.commentId}). Ведущему: переделай план и верни эпик в In Review.` });
       journal(`${task.key}: правки к плану эпика (${plan.who}) — ведущему.`, `epic-plan-remarks:${plan.commentId}`, "status", task.id);
+    }
+  }
+
+  // ── An item of the owner's zone in a sub-task (PLG-153, design §16.2) ─
+  // A Todo sub-task with the line «Зона владельца: п. N — …» is off the queue and todoMin until the
+  // owner's «да» in it. The director gets one notice per sub-task («зона владельца: п. N — …») and
+  // carries it to the owner in the batch; the owner's other words — one more notice, still held.
+  for (const task of tasks) {
+    const hold = ownerZone.get(task.id);
+    if (!hold || touched.has(task.id) || !inChain(task) || has(task, "epic")) continue;
+    const epic = s.tasks.find((t) => t.id === task.parentId);
+    const of = epic ? ` (подзадача эпика ${epic.key})` : "";
+    if (!hold.answer) {
+      journal(`${task.key}: зона владельца — ${hold.item}${of}; исполнителю не выдаётся до «да» владельца, вопрос директору.`, `owner-zone-held:${task.id}`, "note", task.id);
+      decision(task, `зона владельца: ${hold.item}${of}. До «да» владельца исполнителю не выдаётся, остальные подзадачи идут. Ответ владельца — в ${task.key}: кнопка бота или строка «Владелец ДД.ММ: «…»».`, `notify:owner-zone:${task.id}`);
+    } else if (hold.held) {
+      const said = hold.answer.text.length > 160 ? `${hold.answer.text.slice(0, 160)}…` : hold.answer.text;
+      journal(`${task.key}: владелец ответил по зоне владельца не «да» — «${said}»; подзадача вне очереди, директору.`, `owner-zone-no:${hold.answer.comment.id}`, "note", task.id);
+      decision(task, `владелец ответил по зоне владельца (${hold.item}) не «да»: «${said}». Подзадача вне очереди: поправь её с ведущим (строка «Зона владельца: нет — …» в описании выпустит её в очередь) или отмени.`, `notify:owner-zone-no:${hold.answer.comment.id}`);
+    } else {
+      journal(`${task.key}: «да» владельца по зоне владельца (${hold.item}) — подзадача в очереди.`, `owner-zone-yes:${hold.answer.comment.id}`, "status", task.id);
     }
   }
 
@@ -1622,7 +1633,7 @@ export function decide(s: ChainSnapshot): Action[] {
     const why =
       plan.kind === "approved"
         ? `план одобрен (${plan.who}) и ${sliced ? "нарезан, все подзадачи закрыты" : "передан ведущему, а подзадач нет"} — посмотри эпик: итог, дорезать или закрыть`
-        : `эпик в работе без одобренного плана и без подзадач${plan.kind === "owner-zone" ? " — в плане зона владельца, его «да» не видно" : plan.kind === "remarks" ? ` — последнее слово по плану — правки (${plan.who})` : ""}. Одобрить: «Директор: да» в эпике (без зоны владельца) или строка «Владелец ДД.ММ: да»; иначе верни эпик в Todo`;
+        : `эпик в работе без одобренного плана и без подзадач${plan.kind === "remarks" ? ` — последнее слово по плану — правки (${plan.who})` : ""}. Одобрить: «Директор: да» в эпике (пункты зоны владельца план не держат — ждут его «да» своими подзадачами) или строка «Владелец ДД.ММ: да»; иначе верни эпик в Todo`;
     journal(`${task.key}: эпик In Progress ${idleFor} без ведущего и открытых подзадач — ${plan.kind !== "approved" ? "одобренного плана не видно" : sliced ? "план одобрен и нарезан, подзадачи закрыты" : "план одобрен и передан ведущему, подзадач нет"}; директору.`, `epic-idle:${stint}`, "note", task.id);
     decision(task, `${why}.`, `notify:epic-idle:${stint}`);
   }
@@ -2135,6 +2146,21 @@ function isBlocked(task: TaskView, has: (task: TaskView, key: LabelKey) => boole
   return task.status === "todo" && (has(task, "waiting") || has(task, "rethink") || has(task, "ask-lead") || (task.blocks?.open.length ?? 0) > 0);
 }
 
+// Todo sub-tasks with an item of the owner's zone (PLG-153): the line «Зона владельца: п. N — …» and
+// the owner's answer in them (ladder.ts ownerZoneHold). Sessions of the relay's own runs are no record
+// of his word.
+function ownerZoneHolds(s: ChainSnapshot): Map<string, OwnerZoneHold> {
+  const runs = [...[...s.taskRuns.values()].flat(), ...s.openRuns];
+  const relayThreads = new Set(runs.map((r) => r.agentId).filter((id): id is string => Boolean(id)));
+  const out = new Map<string, OwnerZoneHold>();
+  for (const task of s.tasks) {
+    if (task.status !== "todo") continue;
+    const hold = ownerZoneHold(s.tasks, task, isOwnerYes, relayThreads);
+    if (hold) out.set(task.id, hold);
+  }
+  return out;
+}
+
 // A task whose wait for other tasks ended (all Done, or taken off by hand) after its last executor
 // started (PLG-157): first among ordinary tasks, with the continuations (§13 group 3). Its time, or null.
 function unblockedAt(s: ChainSnapshot, task: TaskView): string | null {
@@ -2255,6 +2281,7 @@ export function buildQueue(
   };
   const items: QueueItem[] = [];
   const unblockedSince = new Map<string, string>();
+  const ownerZone = ownerZoneHolds(s);
   for (const task of s.tasks) {
     if (task.id === s.home?.id || options.exclude?.has(task.id) || unsorted.has(task.id)) continue;
     if (!chain.projects.some((p) => p.toUpperCase() === task.prefix.toUpperCase())) continue;
@@ -2270,7 +2297,7 @@ export function buildQueue(
       items.push({ task, kind: "reviewer", group: 2, resume: null });
       continue;
     }
-    if (task.status !== "todo" || has(task, "question") || has(task, "owner") || isBlocked(task, has)) continue;
+    if (task.status !== "todo" || has(task, "question") || has(task, "owner") || isBlocked(task, has) || ownerZone.get(task.id)?.held) continue;
     const executorLimit = executorDayLimit(s, task.id);
     if (executorLimit) {
       options.deferred?.push({ task, kind: "executor", reason: executorLimit });

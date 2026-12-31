@@ -224,7 +224,7 @@ describe("epic plan: PLG-50 on 28.12 (PLG-132)", () => {
   });
 
   it("the owner's «утверждаю» recorded by the session he said it to approves a plan with his zone", () => {
-    const d = director("Директор: да", at("14:06:02"));
+    const d = sys("Labels changed to approve, epic by Эстафета", at("14:06:02"));
     const record = comment({ body: "Владелец 28.12: «утверждаю» — переписанный план утверждён. Принял: продакту нарезать подзадачи.", authorName: "где-то был чат по процессу", threadId: "owner-chat", createdAt: at("14:07:29") });
     const actions = decide(snap({ tasks: [epic(ZONE, [d, record])] }));
     expect(of(actions, "setStatus")[0]).toMatchObject({ status: "in_progress", removeLabels: ["approve"] });
@@ -233,41 +233,31 @@ describe("epic plan: PLG-50 on 28.12 (PLG-132)", () => {
     const lead = run({ role: "product", taskId: "t-PLG-50", agentId: "owner-chat", reason: "lead:PLG:t-PLG-50:plan", startedAt: at("12:45:40"), endedAt: at("12:48:27"), outcome: "reported" });
     const refused = decide(snap({ tasks: [epic(ZONE, [d, record])], taskRuns: new Map([["t-PLG-50", [lead]]]) }));
     expect(of(refused, "setStatus").filter((a) => a.taskId === "t-PLG-50")).toHaveLength(0);
-    expect(of(refused, "comment")[0]!.body).toContain("«да» директора не одобряет план");
+    expect(of(refused, "comment")).toHaveLength(0);
+    expect(notices(refused)).toContain("план эпика ждёт одобрения");
     // His remark recorded the same way goes back to the lead.
     const remark = comment({ body: "Владелец 28.12: порядок наоборот", threadId: "owner-chat", createdAt: at("14:07:29") });
     expect(of(decide(snap({ tasks: [epic(ZONE, [d, remark])] })), "comment")[0]!.body).toContain("правки к плану (владелец");
   });
 
-  it("refused a second time in a row → one line in the feed, no comment and no notice to the director", () => {
-    const first = [director("Директор: да", at("14:06:02")), relay("Эстафета: «да» директора не одобряет план — в нём пункты зоны владельца:\n- …", at("14:06:06"))];
+  // PLG-153: the two rounds of 28.12 (the director's «да» refused over the owner's zone) do not happen:
+  // his first «да» approves; the zone's item waits in its own sub-task.
+  it("PLG-153: the director's first «да» over the owner's zone approves; no refusal, no notice about the owner", () => {
     const once = decide(snap({ tasks: [epic(ZONE, [director("Директор: да", at("14:06:02"))])] }));
+    expect(of(once, "setStatus")[0]).toMatchObject({ taskId: "t-PLG-50", status: "in_progress", removeLabels: ["approve"] });
     expect(of(once, "comment")).toHaveLength(1);
-    expect(notices(once)).toContain("нужен «да» владельца");
-
-    const actions = decide(snap({ tasks: [epic(ZONE, [...first, ...second(), director("Директор: да", at("14:11:44"))])] }));
-    expect(of(actions, "comment")).toHaveLength(0);
-    expect(of(actions, "notify")).toHaveLength(0);
-    expect(of(actions, "setStatus").filter((a) => a.taskId === "t-PLG-50")).toHaveLength(0);
-    const lines = of(actions, "journal").filter((j) => j.text.includes("снова не одобряет план"));
-    expect(lines).toEqual([expect.objectContaining({ taskId: "t-PLG-50", event: "note", onceKey: `epic-plan-owner-repeat:${first[1]!.id}` })]);
-    expect(lines[0]!.text).toContain("Выкладка в Play (зона владельца: публичное)");
-    // A third «да» keeps the same key: still one line.
-    const third = decide(snap({ tasks: [epic(ZONE, [...first, ...second(), director("Директор: да", at("14:11:44")), director("Директор: да!", at("14:13:00"))])] }));
-    expect(of(third, "journal").filter((j) => j.text.includes("снова не одобряет план")).map((j) => j.onceKey)).toEqual([`epic-plan-owner-repeat:${first[1]!.id}`]);
-  });
-
-  it("after a hand-over to the lead (remarks) a refusal is a first one again", () => {
+    expect(of(once, "comment")[0]!.body).toContain("план одобрен (директор)");
+    expect(of(once, "comment")[0]!.body).toContain("2. Выкладка в Play (зона владельца: публичное)");
+    expect(of(once, "notify")).toHaveLength(0);
+    // The second round (remarks → a new plan In Review): its own «да» approves it again.
     const history = [
-      director("Директор: да", at("13:00:00")),
-      relay("Эстафета: «да» директора не одобряет план — в нём пункты зоны владельца:\n- …", at("13:00:05")),
       director("Директор: порядок наоборот", at("13:10:00")),
       relay("Эстафета: правки к плану (директор, комментарий x). Ведущему: переделай план и верни эпик в In Review.", at("13:10:05")),
       ...second(),
       director("Директор: да", at("14:11:44")),
     ];
     const actions = decide(snap({ tasks: [epic(ZONE, history)] }));
-    expect(of(actions, "comment")[0]!.body).toContain("«да» директора не одобряет план");
-    expect(notices(actions)).toContain("нужен «да» владельца");
+    expect(of(actions, "comment")[0]!.body).toContain("план одобрен (директор)");
+    expect(of(actions, "journal").some((j) => j.text.includes("снова не одобряет план"))).toBe(false);
   });
 });
