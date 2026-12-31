@@ -1,6 +1,7 @@
 // Fork tests (FORK.md): the archive of closed tasks and their workspaces (PLG-159, design §17, §20 п. 50–58).
 // Real SQLite store, a fake Paseo daemon and real git repositories for worktrees.
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +18,7 @@ type Agent = { id: string; status: string; workspaceId: string | null; updatedAt
 type Ws = { kind: string; dir: string; archived: boolean; activityAt: string | null; pinnedAt?: string | null; branch?: string };
 
 const DAY = 86_400_000;
+const isDir = (path: string) => existsSync(path);
 const NOW = Date.parse("2026-12-29T09:00:00.000Z");
 const OLD = new Date(NOW - 10 * DAY).toISOString();
 
@@ -280,6 +282,100 @@ describe("PLG-159: archive of closed tasks and their workspaces", () => {
     store.db.prepare("UPDATE relay_runs SET ended_at = ?, base_branch = ? WHERE id = ?").run(OLD, "integration/android", run.id);
     await pass({ mode: "live" });
     expect(fake.archivedWorkspaces).toEqual([workspaceId]);
+  });
+
+  it("PLG-290: a project's shared branch (projectBases) and the task's «База:» line count; a stand's integration/dev-* never does, not even as the relay's record", async () => {
+    const root = await repo();
+    git(root, "branch", "integration/android", "main");
+    git(root, "branch", "integration/dev-x", "main");
+    git(root, "branch", "release/2", "main");
+    const accepted = await worktree(root, "dst-53", false);
+    const standOnly = await worktree(root, "dst-1-task", false);
+    const ownBase = await worktree(root, "dst-9", false);
+    const mergeInto = (target: string, branch: string) => {
+      git(root, "checkout", "-q", target);
+      git(root, "merge", "-q", "--no-ff", "-m", `merge ${branch}`, branch);
+      git(root, "checkout", "-q", "main");
+    };
+    mergeInto("integration/android", "dst-53");
+    mergeInto("integration/dev-x", "dst-1-task");
+    mergeInto("release/2", "dst-9");
+    const a = card("done");
+    const b = card("done");
+    const c = card("done");
+    domain.updateTask({ taskId: c.id, description: "Сделать.\n\nБаза: release/2\n" });
+    age(c.id);
+    const wa = session(a.id, { kind: "worktree", dir: accepted, branch: "dst-53" });
+    const wb = session(b.id, { kind: "worktree", dir: standOnly, branch: "dst-1-task" });
+    const wc = session(c.id, { kind: "worktree", dir: ownBase, branch: "dst-9" });
+    // The relay once recorded the stand as the base of b: still no base.
+    const run = state.insertRun({ chainId: "factory", role: "executor", taskId: b.id, workspaceId: wb.workspaceId });
+    store.db.prepare("UPDATE relay_runs SET ended_at = ?, base_branch = ? WHERE id = ?").run(OLD, "integration/dev-x", run.id);
+    // Before: master/main only — none goes (the pass of 01.01).
+    const before = await pass({ mode: "dry-run" });
+    expect(before.tasks.find((t) => t.key === a.key)?.reason).toContain("ветка dst-53 не влита в main");
+    const plan = await pass({ mode: "live", projectBases: { PLG: ["integration/android"] }, notBases: ["integration/dev-*"] });
+    expect(fake.archivedWorkspaces.sort()).toEqual([wa.workspaceId, wc.workspaceId].sort());
+    expect(archivedAt(a.id)).not.toBeNull();
+    expect(archivedAt(c.id)).not.toBeNull();
+    const kept = plan.tasks.find((t) => t.key === b.key)!;
+    expect(kept.action).toBe("partly");
+    expect(kept.reason).toContain("ветка dst-1-task не влита в integration/android, main;");
+    expect(kept.reason).not.toContain("не влита в integration/dev-x");
+    expect(kept.reason).toContain("есть только в стенде: integration/dev-x");
+    expect(archivedAt(b.id)).toBeNull();
+    // Nothing unmerged was removed: the folder and the branch are there.
+    expect(git(standOnly, "rev-parse", "--abbrev-ref", "HEAD").trim()).toBe("dst-1-task");
+  });
+
+  it("PLG-290 §17.3: a closed sub-task of an epic on the board — its merged clean workspace goes, an unmerged one stays; the task stays on the board until the epic", async () => {
+    const root = await repo();
+    const merged = await worktree(root, "dst-44", true);
+    const open = await worktree(root, "dst-45", false);
+    const epic = card("in_progress", OLD, { title: "Эпик DST-18" });
+    const subMerged = card("done", OLD, { parentTaskId: epic.id });
+    const subOpen = card("done", OLD, { parentTaskId: epic.id });
+    const wm = session(subMerged.id, { kind: "worktree", dir: merged, branch: "dst-44" });
+    const wo = session(subOpen.id, { kind: "worktree", dir: open, branch: "dst-45" });
+    const dry = await pass({ mode: "dry-run" });
+    expect(dry.tasks.find((t) => t.key === subMerged.key)).toMatchObject({ action: "keep", reason: `подзадача открытого эпика ${epic.key}` });
+    expect(dry.tasks.find((t) => t.key === subMerged.key)!.workspaces).toEqual([expect.objectContaining({ workspaceId: wm.workspaceId, outcome: "ready" })]);
+    expect(dry.totals.workspaces).toBe(1);
+    expect(fake.archivedWorkspaces).toEqual([]);
+    const plan = await pass({ mode: "live" });
+    expect(fake.archivedWorkspaces).toEqual([wm.workspaceId]);
+    expect(fake.archivedAgents).toEqual([wm.agentId]);
+    expect(plan.totals).toMatchObject({ workspaces: 1, hide: 0 });
+    // The task itself stays on the board: the epic counts it.
+    expect(archivedAt(subMerged.id)).toBeNull();
+    expect(board_()).toEqual(expect.arrayContaining([subMerged.key, subOpen.key]));
+    const kept = plan.tasks.find((t) => t.key === subOpen.key)!;
+    expect(kept.action).toBe("keep");
+    expect(kept.reason).toContain(`подзадача открытого эпика ${epic.key}; ${wo.workspaceId}: ветка dst-45 не влита в main`);
+    const notes = store.tasks.listComments(subOpen.id).filter((c) => c.body.startsWith("Архив: не архивировано"));
+    expect(notes).toHaveLength(1);
+    expect(notes[0]!.body).toContain("Задача на доске, пока на ней эпик");
+    expect(isDir(open)).toBe(true);
+    // The epic closed with all its sub-tasks: they go together.
+    domain.updateTask({ taskId: epic.id, status: "done" });
+    age(epic.id);
+    git(root, "merge", "-q", "--no-ff", "-m", "merge", "dst-45");
+    await pass({ mode: "live" });
+    for (const t of [epic, subMerged, subOpen]) expect(archivedAt(t.id)).not.toBeNull();
+    expect(fake.archivedWorkspaces).toEqual([wm.workspaceId, wo.workspaceId]);
+  });
+
+  it("settings: projectBases and notBases are read; a pattern is a whole short name, origin/ or not", async () => {
+    const { branchPattern } = await import("../server/fork/archive");
+    const on = archiveSettings(parse({ archive: { projectBases: { DST: ["integration/android"] }, notBases: ["integration/dev-*"] } }));
+    expect(on.status === "ok" && on.settings).toMatchObject({ projectBases: { DST: ["integration/android"] }, notBases: ["integration/dev-*"] });
+    expect(archiveSettings(parse({ archive: { projectBases: { DST: "integration/android" } } })).status).toBe("invalid");
+    const stand = branchPattern(["integration/dev-*"]);
+    expect(stand("integration/dev-dst-1")).toBe(true);
+    expect(stand("origin/integration/dev-dst-63-dst-52")).toBe(true);
+    expect(stand("integration/android")).toBe(false);
+    expect(stand("x/integration/dev-1")).toBe(false);
+    expect(branchPattern(["a.b"])("axb")).toBe(false);
   });
 
   it("52: waiting tasks (task_blocks, relay_resume, waiting), the chain's home, an epic with open sub-tasks and its sub-tasks — not touched", async () => {
