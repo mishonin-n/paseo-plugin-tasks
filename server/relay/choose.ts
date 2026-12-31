@@ -6,7 +6,7 @@
 import type { ChainConfig } from "./config";
 import type { PresetView } from "./model";
 import { providerKey, roomNames, type AccountRoom, type ProviderLimit } from "./provider-limit";
-import { clock } from "./time";
+import { clock, localTimeZone } from "./time";
 
 export type LaunchRole = "executor" | "reviewer" | "handoff" | "product" | "director";
 
@@ -131,7 +131,7 @@ function avoidLimited(choice: PresetChoice, request: PresetRequest, ctx: ChooseC
   };
   const limit = limitOf(choice.presetName);
   if (!limit) return choice;
-  const at = (ms: number) => clock(ms, ctx.timeZone ?? "UTC");
+  const at = (ms: number) => clock(ms, ctx.timeZone ?? localTimeZone());
   if (limit.state === "probe") {
     const zerosub = limit.why.startsWith("в ZeroSub") ? `: ${limit.why}` : "";
     return { ...choice, probe: limit.provider, why: `${choice.why}; проба ${limit.provider} после лимита провайдера (отказ в ${at(limit.refusedAt)})${zerosub}` };

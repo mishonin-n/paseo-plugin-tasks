@@ -15,8 +15,8 @@ import type { EventType, RelayRun, ResumeRow, RunOutcome, RunRole } from "./stat
 export { nextReviewPreset, pickReviewPreset } from "./choose";
 export { isOwnerComment, ownerAnswers } from "./ladder";
 import { isLimitRefusal, providerKey, providerLimits, roomNames, PROVIDER_LIMIT_MINUTES } from "./provider-limit";
-import { clock, dayKey, inWorkHours, nextDayStart } from "./time";
-import { formatWaitTime, localTimeZone, waitedLine } from "../fork/wait-until";
+import { chainTimeZone, clock, dayKey, inWorkHours, nextDayStart } from "./time";
+import { formatWaitTime, waitedLine } from "../fork/wait-until";
 
 const WORKING = new Set(["running", "initializing"]);
 // Urgent that no launch could take this long (pause, launches, agents): an error in the feed for the
@@ -121,7 +121,7 @@ const priorityRank = (priority: string) => {
 export function decide(s: ChainSnapshot): Action[] {
   const { chain, config, now } = s;
   const actions: Action[] = [];
-  const tz = chain.workHours?.timezone ?? "UTC";
+  const tz = chainTimeZone(chain);
   const today = dayKey(now, tz);
   // Executor runs of a task today whose process did not start (PLG-246): past SPAWN_FAILURES_PER_DAY a failure as any other.
   const spawnFailuresToday = (taskId: string) =>
@@ -1152,7 +1152,7 @@ export function decide(s: ChainSnapshot): Action[] {
   // relay_waits. Until the time the label keeps it off the queue and todoMin. At the time the label
   // goes, with a comment and a line in the feed; an executor that stopped to wait is carried on in
   // its workspace. The label taken off by hand ends the wait too; a closed task drops it.
-  const waitTz = chain.workHours?.timezone ?? localTimeZone();
+  const waitTz = tz;
   for (const task of s.tasks) {
     const wait = task.wait;
     if (!wait) continue;
@@ -1857,7 +1857,7 @@ export function decide(s: ChainSnapshot): Action[] {
   }
 
   // ── Handoff ──────────────────────────────────────────────────────────
-  const hours = inWorkHours(now, chain.workHours);
+  const hours = inWorkHours(now, chain.workHours, tz);
   // A retry of a handoff woken by the plan or by owner replies still carries them (PLG-70, PLG-137):
   // the first launch moved planMtimeSeen and ownerSeen.
   const retryWake = handoffRunOf(handoffRetryOf);
@@ -2175,7 +2175,7 @@ export function decide(s: ChainSnapshot): Action[] {
   if (blocked.has("launches")) {
     // PLG-215: the line says what the limit counts and when launches go on; the key carries the
     // limit, so a limit raised the same day and used up again is in the feed once more.
-    journal(launchesPauseText(s, chain.limits.launchesPerDay - launchesLeft, waitTz), `pause:launches:${chain.id}:${today}:${chain.limits.launchesPerDay}`, "pause");
+    journal(launchesPauseText(s, chain.limits.launchesPerDay - launchesLeft), `pause:launches:${chain.id}:${today}:${chain.limits.launchesPerDay}`, "pause");
   }
   if (blocked.has("maxAgents")) {
     journal(`Пауза: на доске уже ${config.maxAgents} агентов (maxAgents).`, `pause:max:${chain.id}:${today}`, "pause");
@@ -2286,7 +2286,7 @@ export function wasNoWork(run: RelayRun): boolean {
 
 // Runs of a role on a task today that count against runsPerTaskPerDay.
 function dayRuns(s: ChainSnapshot, taskId: string, role: "executor" | "reviewer"): RelayRun[] {
-  const tz = s.chain.workHours?.timezone ?? "UTC";
+  const tz = chainTimeZone(s.chain);
   const today = dayKey(s.now, tz);
   return s.runsToday.filter((r) => r.taskId === taskId && r.role === role && dayKey(r.startedAt, tz) === today && !wasNoWork(r));
 }
@@ -2422,8 +2422,8 @@ function readBaseline(raw: string | null): RefillBaseline | null {
 
 // The feed line of a used-up launchesPerDay (PLG-215): every launch of the chain since the start of
 // its day counts — executors, reviewers, the handoff, products and epic leads (role product), the
-// director; who took how many, and when the day ends (the day is counted in the chain's zone, the
-// time is shown in the zone of the feed's other times).
+// director; who took how many, and when the day ends — the day and the time in the chain's one zone
+// (time.ts chainTimeZone, PLG-237), the zone of the feed's other times.
 const LAUNCH_ROLES: Array<[RunRole, string]> = [
   ["executor", "исполнители"],
   ["reviewer", "проверяющие"],
@@ -2432,13 +2432,12 @@ const LAUNCH_ROLES: Array<[RunRole, string]> = [
   ["director", "директор"],
 ];
 
-export function launchesPauseText(s: ChainSnapshot, used: number, shownTz: string): string {
+export function launchesPauseText(s: ChainSnapshot, used: number): string {
   const { chain } = s;
-  const tz = chain.workHours?.timezone ?? "UTC";
+  const tz = chainTimeZone(chain);
   const count = (role: RunRole) => s.runsToday.filter((r) => r.role === role).length;
   const parts = LAUNCH_ROLES.map(([role, name]) => [name, count(role)] as const).filter(([, n]) => n > 0).map(([name, n]) => `${name} ${n}`);
   const thisPass = used - s.runsToday.length;
   if (thisPass > 0) parts.push(`в этом проходе ${thisPass}`);
-  const zone = tz === shownTz ? "" : ` (сутки по ${tz})`;
-  return `Пауза: лимит запусков за сутки исчерпан — ${used} из ${chain.limits.launchesPerDay} (launchesPerDay${parts.length ? `; ${parts.join(", ")}` : ""}). Новые запуски — с ${formatWaitTime(nextDayStart(s.now, tz), shownTz)}${zone}, работающие доделывают ход.`;
+  return `Пауза: лимит запусков за сутки исчерпан — ${used} из ${chain.limits.launchesPerDay} (launchesPerDay${parts.length ? `; ${parts.join(", ")}` : ""}). Новые запуски — с ${formatWaitTime(nextDayStart(s.now, tz), tz)}, работающие доделывают ход.`;
 }

@@ -190,6 +190,12 @@ describe("update --wait-until / --no-wait (PLG-35)", () => {
     await writeFile(join(tempDir, "relay.json"), JSON.stringify({ version: 1, chains: [{ ...chain("all", "AAA", "Europe/Berlin"), projects: ["*"], executors: { "*": { preset: "Dev" } } }, chain("second", "BBB", "Asia/Almaty")] }));
     expect(waitTimeZone(tempDir, "BBB")).toBe("Asia/Almaty");
     expect(waitTimeZone(tempDir, "ZZZ")).toBe("Europe/Berlin");
+    // PLG-237: relay.json `timezone` wins over the work hours' zone; `workHours: null` and no `timezone` —
+    // the machine's zone, as the relay counts its days, not UTC.
+    await writeFile(join(tempDir, "relay.json"), JSON.stringify({ version: 1, chains: [{ ...chain("second", "BBB", "Europe/Berlin"), timezone: "Asia/Almaty" }] }));
+    expect(waitTimeZone(tempDir, "BBB")).toBe("Asia/Almaty");
+    await writeFile(join(tempDir, "relay.json"), JSON.stringify({ version: 1, chains: [{ ...chain("second", "BBB", "UTC"), workHours: null }] }));
+    expect(waitTimeZone(tempDir, "BBB")).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone);
   });
 
   it("--no-wait takes the wait and the label off, the status stays", async () => {

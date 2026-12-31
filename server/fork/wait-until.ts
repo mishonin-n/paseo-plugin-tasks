@@ -11,6 +11,7 @@ import type { TaskStatus } from "../../shared/constants";
 import { ALL_PROJECTS } from "../relay/board";
 import { labelName, readRelayConfig, type ChainConfig } from "../relay/config";
 import { createRelayState, type WaitRow } from "../relay/state";
+import { chainTimeZone, localTimeZone } from "../relay/time";
 import { formatWaitTime, zoneParts } from "../../shared/wait-time";
 
 export { formatWaitTime };
@@ -37,13 +38,12 @@ const MINUTE = 60_000;
 
 // ── Time ────────────────────────────────────────────────────────────────
 
-// The zone wait times are read and shown in: the work hours of the relay chain that serves the
-// task's project (a chain naming the project before one with "*"), else this machine's zone (the
-// company's — UTC+5 on the owner's machine; company/settings.md). The relay reads the same zone for the
-// chain it runs (decide.ts), so the time a task was given is the time it is woken at.
-export function localTimeZone(): string {
-  return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-}
+// The zone wait times are read and shown in: the zone of the relay chain that serves the task's
+// project (a chain naming the project before one with "*"; relay.json `timezone`, else its work hours'
+// zone — time.ts chainTimeZone), else this machine's zone (the company's — UTC+5 on the owner's
+// machine; company/settings.md). The relay reads the same zone for the chain it runs (decide.ts), so
+// the time a task was given is the time it is woken at.
+export { localTimeZone };
 
 export function chainOfProject<C extends Pick<ChainConfig, "enabled" | "projects">>(chains: readonly C[], prefix: string): C | undefined {
   const on = chains.filter((c) => c.enabled);
@@ -58,7 +58,7 @@ export function waitTimeZone(dataDir?: string, prefix?: string): string {
     if (loaded.status === "ok") {
       const chains = loaded.config.chains;
       const chain = prefix === undefined ? (chains.find((c) => c.enabled) ?? chains[0]) : chainOfProject(chains, prefix);
-      if (chain?.workHours?.timezone) return chain.workHours.timezone;
+      if (chain) return chainTimeZone(chain);
     }
   }
   return localTimeZone();

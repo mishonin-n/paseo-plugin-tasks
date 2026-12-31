@@ -2,9 +2,14 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
+import { isTimeZone } from "./time";
 
+// An IANA zone name; a typo stops the relay with an error instead of days counted in a wrong zone.
+const timeZoneSchema = z.string().min(1).refine(isTimeZone, { message: "unknown time zone (an IANA name such as Asia/Almaty)" });
+
+// Without `timezone` the window is in the chain's zone (`timezone`, else this machine's; PLG-237).
 const workHoursSchema = z.object({
-  timezone: z.string().default("UTC"),
+  timezone: timeZoneSchema.optional(),
   days: z.array(z.number().int().min(1).max(7)).default([1, 2, 3, 4, 5, 6, 7]),
   from: z.string().regex(/^\d{2}:\d{2}$/),
   to: z.string().regex(/^\d{2}:\d{2}$/),
@@ -74,6 +79,9 @@ const chainSchema = z.object({
     runsPerTaskPerDay: z.number().int().min(1).default(3),
     maxReworks: z.number().int().min(0).default(2),
   }).default({ launchesPerDay: 20, runsPerTaskPerDay: 3, maxReworks: 2 }),
+  // The zone of calendar days (daily limits) and of times in feed lines (PLG-237); null — the work
+  // hours' zone, else this machine's (time.ts chainTimeZone).
+  timezone: timeZoneSchema.nullable().default(null),
   workHours: workHoursSchema.nullable().default(null),
   reportGraceMinutes: z.number().min(0).default(2),
   handoffTimeoutMinutes: z.number().min(1).default(15),
@@ -169,6 +177,9 @@ const boardSchema = z.object({
     runsPerTaskPerDay: z.number().int().min(1).default(3),
     maxReworks: z.number().int().min(0).default(2),
   }).default({ launchesPerDay: 40, runsPerTaskPerDay: 3, maxReworks: 2 }),
+  // The zone of calendar days (daily limits) and of times in feed lines (PLG-237); null — the work
+  // hours' zone, else this machine's (time.ts chainTimeZone).
+  timezone: timeZoneSchema.nullable().default(null),
   workHours: workHoursSchema.nullable().default(null),
   reportGraceMinutes: z.number().min(0).default(2),
   handoffTimeoutMinutes: z.number().min(1).default(15),
@@ -261,6 +272,7 @@ function boardToRelay(board: z.infer<typeof boardSchema>): unknown {
       executors,
       projectLimits: board.projectLimits,
       limits: board.limits,
+      timezone: board.timezone,
       workHours: board.workHours,
       reportGraceMinutes: board.reportGraceMinutes,
       handoffTimeoutMinutes: board.handoffTimeoutMinutes,

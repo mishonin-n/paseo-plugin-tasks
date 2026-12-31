@@ -20,7 +20,7 @@ import { executorInstructions, handoffInstructions, handoffRunReason, handoffWak
 import { STATUS_LABELS } from "../../shared/constants";
 import { RELAY_ACTOR, type EventType, type RelayRun, type RelayState } from "./state";
 import { buildQueue, executorDayLimit } from "./decide";
-import { dayKey } from "./time";
+import { chainTimeZone, dayKey } from "./time";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -211,7 +211,7 @@ function eventText(action: Action, snapshot: ChainSnapshot, state: RelayState): 
 
 export async function act(actions: readonly Action[], ctx: ActContext): Promise<void> {
   const { store, state, chain, snapshot } = ctx;
-  const tz = chain.workHours?.timezone ?? "UTC";
+  const tz = chainTimeZone(chain);
   const today = dayKey(ctx.now, tz);
   const home = snapshot.home;
   const log = ctx.log ?? ((message: string) => console.info(`Tasks relay [${chain.id}]: ${message}`));
@@ -275,7 +275,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
   const { store, domain, paseo, state, config, chain, snapshot } = ctx;
   const task = (id: string) => store.tasks.getTask(id);
   const presetByName = (name: string) => store.tasks.listPresets().find((p) => p.name === name);
-  const today = dayKey(ctx.now, chain.workHours?.timezone ?? "UTC");
+  const today = dayKey(ctx.now, chainTimeZone(chain));
 
   switch (action.kind) {
     case "closeRun":
