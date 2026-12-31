@@ -70,6 +70,20 @@ export function isOwnerYes(body: string): boolean {
   return new RegExp(String.raw`^[\s«"“„]*(да|ок|ok|okay|принято|принимаю|одобряю|одобрено|согласен|утверждаю|утверждено|апрув|approve|approved|\+|👍)${END}`, "i").test(body);
 }
 
+// The decision in a dispute (PLG-194): the executor and the reviewer did not agree within
+// maxReworks returns, the relay asked the director for «принять как есть», «вернуть — что сделать»
+// or to cancel. The answer's text (after «Директор:») → "accept" («принять как есть», «принимаю»,
+// «да» — not «принять как есть нельзя»), "cancel" («отменить», «отмена»), else "return": the
+// answer is what to do, and the executor takes it as remarks.
+export type DisputeDecision = "accept" | "return" | "cancel";
+
+export function disputeDecision(text: string): DisputeDecision {
+  const accept = new RegExp(String.raw`^[\s«"“„]*(?:принять|принимаю|принято|принята|да)(?:\s+как\s+есть)?${END}`, "i").exec(text);
+  if (accept && !/^[\s,»"]*(?:нельзя|не(?![а-яё]))/i.test(text.slice(accept[0].length))) return "accept";
+  if (new RegExp(String.raw`^[\s«"“„]*(?:отменить|отменяю|отмена|отменяем)${END}`, "i").test(text)) return "cancel";
+  return "return";
+}
+
 // The owner's own words: a Telegram reply arrives as the bridge's comment with the
 // message quoted ("> 26.12 02:05: да"); an app comment is the text itself.
 export function ownerReplyText(body: string): string {
@@ -122,6 +136,8 @@ export interface ExecutorPromptInput {
 const RESUME_REASONS: Record<string, string> = {
   rework: "проверяющий вернул задачу на доработку",
   "owner-rework": "владелец вернул задачу с замечаниями",
+  // PLG-194: the executor and the reviewer did not agree within maxReworks returns; the director said «вернуть».
+  "dispute-rework": "исполнитель и проверяющий не сошлись за положенные круги, и решение выше — вернуть на доработку; что сделать — в комментарии-решении, оно важнее замечаний проверяющего",
   waiting: "дождались блокирующих задач",
   // PLG-35: the task waited in Todo until a time (`--wait-until`); the time came or the wait was taken off.
   "wait-until": "дождались срока ожидания",

@@ -6,7 +6,7 @@ import { buildQueue, decide } from "../server/relay/decide";
 import { openQuestion, ownerZoneHold, productRunOf, productRunReason, QUESTION_LABEL_ONLY, questionRemoved, questionSince, questionText } from "../server/relay/ladder";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "../server/relay/model";
 import { flushOutbox, initOutbox, putNotice } from "../server/relay/outbox";
-import { isOwnerYes, ladderAnswer, ladderHandoff, ownerZoneHeldLine, planOwnerZone } from "../server/relay/prompts";
+import { disputeDecision, isOwnerYes, ladderAnswer, ladderHandoff, ownerZoneHeldLine, planOwnerZone } from "../server/relay/prompts";
 import type { RelayRun } from "../server/relay/state";
 import { openTasksDatabase } from "../server/sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -504,6 +504,91 @@ describe("ladder: questions and acceptance go to the director", () => {
       comments: [sys("Status changed to On Hold by Эстафета", iso(9 * MIN)), sys("Labels changed to question by Эстафета", iso(9 * MIN)), director("Директор: принять как есть нельзя, вернуть — покрыть пустой ввод")],
     });
     expect(of(decide(snap({ tasks: [next] })), "setStatus")[0]).toMatchObject({ status: "todo", removeLabels: ["question"] });
+  });
+});
+
+describe("ladder: the director decides a dispute after maxReworks returns (PLG-194)", () => {
+  // Three rounds: executor → reviewer «вернуть», the third return over maxReworks 2 held the task On Hold + question.
+  const rounds = () =>
+    [1, 2, 3].flatMap((n) => [
+      run({ role: "executor", taskId: "t-PLG-5", workspaceId: "w-exec", startedAt: iso((60 - n * 10) * MIN), endedAt: iso((56 - n * 10) * MIN), outcome: "reported", reportCommentId: `c-rep-${n}` }),
+      run({ role: "reviewer", taskId: "t-PLG-5", startedAt: iso((55 - n * 10) * MIN), endedAt: iso((51 - n * 10) * MIN), outcome: "returned", reportCommentId: `c-ret-${n}` }),
+    ]);
+  const disputed = (answer: CommentView, patch: Partial<TaskView> = {}) =>
+    task("PLG-5", {
+      status: "on_hold",
+      labels: ["question", "task"],
+      threads: [{ threadId: "a-exec", workspaceId: "w-exec" }] as TaskView["threads"],
+      comments: [
+        sys("Status changed to On Hold by Эстафета", iso(20 * MIN)),
+        sys("Labels changed to question, task by Эстафета", iso(20 * MIN)),
+        comment({ kind: "system", authorName: "Эстафета", body: "Эстафета: проверяющий вернул задачу 3-й раз, а возвратов не больше 2. Третий круг не запускаю — решение за директором", createdAt: iso(20 * MIN) }),
+        answer,
+      ],
+      ...patch,
+    });
+  const decideOn = (t: TaskView, runs = rounds()) => decide(snap({ tasks: [t], taskRuns: new Map([["t-PLG-5", runs]]) }));
+  const statusEvents = (actions: Action[]) => of(actions, "journal").filter((j) => j.event === "status").map((j) => j.text);
+
+  it("«Директор: принять как есть — …» → Done, question and rework off, «спор решён: принято как есть (директор)» (PLG-104 29.12)", () => {
+    const actions = decideOn(disputed(director("Директор: принять как есть — сделано то, ради чего задача; пятый пункт — отдельной задачей.")));
+    expect(of(actions, "setStatus")).toEqual([expect.objectContaining({ taskId: "t-PLG-5", status: "done", removeLabels: ["question", "rework"] })]);
+    expect(statusEvents(actions)).toEqual(["PLG-5: спор решён: принято как есть (директор) — задача в Done."]);
+    expect(of(actions, "putResume")).toHaveLength(0);
+    // No executor is launched on the accepted work in the same pass.
+    expect(kinds(actions)).not.toContain("launchExecutor");
+    // The other words of acceptance; dated and bold forms of the role.
+    for (const body of ["Директор: принимаю как есть.", "**Директор 29.12:** принять как есть", "Директор: да, принять"]) {
+      expect(of(decideOn(disputed(director(body))), "setStatus")[0], body).toMatchObject({ status: "done" });
+    }
+  });
+
+  it("«Директор: вернуть — …» → Todo with rework, the director's comment is the remarks of the continuation", () => {
+    const answer = director("Директор: вернуть — покрыть пустой ввод тестом");
+    const actions = decideOn(disputed(answer));
+    expect(of(actions, "setStatus")).toEqual([expect.objectContaining({ taskId: "t-PLG-5", status: "todo", addLabels: ["rework"], removeLabels: ["question"] })]);
+    expect(of(actions, "putResume")[0]?.resume).toMatchObject({ taskId: "t-PLG-5", reason: "dispute-rework", note: answer.id, reportCommentId: "c-rep-3", workspaceId: "w-exec" });
+    expect(statusEvents(actions)).toEqual(["PLG-5: спор решён: вернуть на доработку (директор) — задача в Todo с rework."]);
+    // «принять как есть нельзя, вернуть …» is a return, not an acceptance.
+    expect(of(decideOn(disputed(director("Директор: принять как есть нельзя, вернуть — покрыть пустой ввод"))), "setStatus")[0]).toMatchObject({ status: "todo", addLabels: ["rework"] });
+    // The product's return counts as well.
+    expect(of(decideOn(disputed(director("Продакт: вернуть — сначала тест"))), "setStatus")[0]).toMatchObject({ status: "todo", addLabels: ["rework"] });
+  });
+
+  it("«Директор: отменить» → Canceled; the product cannot accept the result — the task keeps waiting", () => {
+    expect(of(decideOn(disputed(director("Директор: отменить — уже не нужна"))), "setStatus")[0]).toMatchObject({ status: "canceled", removeLabels: ["question", "rework"] });
+    const product = decideOn(disputed(director("Продакт: принять как есть")));
+    expect(of(product, "setStatus")).toHaveLength(0);
+    expect(of(product, "journal").some((j) => j.event === "note" && j.text.includes("решает директор"))).toBe(true);
+  });
+
+  it("an ordinary question answered «Директор: …» works as before: Todo, question off, no rework", () => {
+    // A «Вопрос:» from the executor after the director's return: the last run is the executor's.
+    const later = [...rounds(), run({ role: "executor", taskId: "t-PLG-5", startedAt: iso(25 * MIN), endedAt: iso(21 * MIN), outcome: "question" as RelayRun["outcome"] })];
+    const question = task("PLG-5", {
+      status: "on_hold",
+      labels: ["question"],
+      comments: [comment({ body: "Вопрос: продакту — вариант A или Б?", createdAt: iso(21 * MIN) }), sys("Status changed to On Hold by agent (x)", iso(20 * MIN)), sys("Labels changed to question by agent (x)", iso(20 * MIN)), director("Директор: принять вариант A")],
+    });
+    for (const runs of [later, []]) {
+      const actions = decideOn(question, runs);
+      expect(of(actions, "setStatus")).toEqual([expect.objectContaining({ taskId: "t-PLG-5", status: "todo", removeLabels: ["question"] })]);
+      expect(of(actions, "setStatus")[0]?.addLabels).toBeUndefined();
+      expect(statusEvents(actions)[0]).toContain("ответ (директор) на вопрос");
+    }
+    // Returns within maxReworks are no dispute either.
+    expect(of(decideOn(question, rounds().slice(0, 4)), "setStatus")[0]).toMatchObject({ status: "todo", removeLabels: ["question"] });
+  });
+
+  it("disputeDecision reads the three answers", () => {
+    expect(disputeDecision("принять как есть — сделано")).toBe("accept");
+    expect(disputeDecision("«Принять как есть»")).toBe("accept");
+    expect(disputeDecision("принять как есть нельзя")).toBe("return");
+    expect(disputeDecision("принять как есть не могу, вернуть")).toBe("return");
+    expect(disputeDecision("вернуть — что сделать")).toBe("return");
+    expect(disputeDecision("покрыть тестом пустой ввод")).toBe("return");
+    expect(disputeDecision("отменить")).toBe("cancel");
+    expect(disputeDecision("отменяю, уже сделано в PLG-7")).toBe("cancel");
   });
 });
 
