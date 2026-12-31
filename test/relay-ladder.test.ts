@@ -888,3 +888,61 @@ describe("ladder: the question label without a «Вопрос:» line still asks
     expect(openQuestion(cfg, [passed], passed, "question")!.comment.body).toBe(NOT_REPRODUCED);
   });
 });
+
+// PLG-238: DST-82 30.12 — the director made the task with question, wrote «Директор: в пачку владельцу 30.12 …
+// Вопрос уже наверху, продакту поднимать его второй раз не нужно» and put it On Hold; 8 s later the relay gave
+// it to the product as a question by label (the director's comment taken for the question).
+describe("ladder: a question the director carried to the owner's batch does not wake the product (PLG-238, DST-82)", () => {
+  const withProduct = () => config({ product: { preset: "Product" } });
+  const BATCH = "Директор: в пачку владельцу 30.12 — тексты «Конфиденциальность», «Удаление аккаунта» и ответ FAQ о данных, «да / поправь». Вопрос уже наверху, продакту поднимать его второй раз не нужно.";
+  const dst82 = (comments: CommentView[] = []) =>
+    task("PLG-82", {
+      status: "on_hold",
+      labels: ["question", "task"],
+      comments: [director(BATCH, iso(20 * MIN)), sys("Status changed to On Hold by agent (dir)", iso(20 * MIN - 200)), ...comments],
+    });
+
+  it("question from creation, the director's «в пачку владельцу …», On Hold → no product, no notice, stays On Hold", () => {
+    const t = dst82();
+    const actions = decide(snap({ cfg: withProduct(), tasks: [t] }));
+    expect(of(actions, "launchProduct")).toHaveLength(0);
+    expect(of(actions, "notify")).toHaveLength(0);
+    expect(of(actions, "setStatus").filter((a) => a.taskId === t.id)).toHaveLength(0);
+    expect(of(actions, "launchExecutor")).toHaveLength(0);
+    expect(openQuestion(config(), [t], t, "question")).toBeNull();
+  });
+
+  it("a «Вопрос:» line the director then carried to the batch (or «… question остаётся до ответа владельца») → no product either", () => {
+    for (const body of [BATCH, "Директор: это зона владельца — несу владельцу в пачке 30.12.", "Директор: принял. Метка question остаётся до ответа владельца."]) {
+      const t = task("PLG-83", {
+        status: "on_hold",
+        labels: ["question", "task"],
+        comments: [
+          comment({ authorName: "agent (exec)", threadId: "exec", body: "Вопрос: владельцу — публиковать тексты как есть?", createdAt: iso(30 * MIN) }),
+          sys("Status changed to On Hold by agent (exec)", iso(30 * MIN - 100)),
+          sys("Labels changed to question, task by agent (exec)", iso(30 * MIN - 100)),
+          director(body, iso(20 * MIN)),
+        ],
+      });
+      const actions = decide(snap({ cfg: withProduct(), tasks: [t] }));
+      expect(of(actions, "launchProduct"), body).toHaveLength(0);
+      expect(of(actions, "notify"), body).toHaveLength(0);
+    }
+  });
+
+  it("a new «Вопрос:» after the batch line goes to the product again; the owner's answer does not wake it", () => {
+    const again = dst82([comment({ authorName: "agent (exec)", threadId: "exec", body: "Вопрос: продакту — какой текст ставить на время, пока владелец не ответил?", createdAt: iso(5 * MIN) })]);
+    expect(of(decide(snap({ cfg: withProduct(), tasks: [again] })), "launchProduct")).toEqual([expect.objectContaining({ taskIds: [again.id] })]);
+    const answered = dst82([owner("да", iso(5 * MIN))]);
+    expect(of(decide(snap({ cfg: withProduct(), tasks: [answered] })), "launchProduct")).toHaveLength(0);
+  });
+
+  it("a director's handoff down to the product («Директор: передаю продакту …») still wakes the product", () => {
+    const t = task("PLG-84", {
+      status: "on_hold",
+      labels: ["question", "task"],
+      comments: [director("Директор: передаю продакту — решай сам, это обратимо.", iso(20 * MIN)), sys("Status changed to On Hold by agent (dir)", iso(20 * MIN - 200))],
+    });
+    expect(of(decide(snap({ cfg: withProduct(), tasks: [t] })), "launchProduct")).toEqual([expect.objectContaining({ taskIds: [t.id] })]);
+  });
+});

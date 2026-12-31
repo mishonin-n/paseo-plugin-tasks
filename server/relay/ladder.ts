@@ -116,6 +116,15 @@ export function ladderHandoffs(task: TaskView, since: string, roles: readonly st
   return task.comments.filter((c) => c.createdAt > since && c.kind !== "system" && !isOwnerComment(c) && ladderHandoff(c.body, roles) !== null);
 }
 
+// Handoffs of the roles above the product (relay.json `ladder.accept`, the director) after `since` that
+// carry the question to the owner — «Директор: в пачку владельцу …», «… к владельцу …», «question остаётся
+// до ответа владельца» (PLG-238): the question waits at the owner's step, the product is not woken for it.
+// A handoff down («Директор: передаю продакту …») names neither the owner nor the batch and still asks.
+const TO_OWNER = /(?<![а-яё])(?:владельц|пачк)/i;
+export function ownerHandoffs(config: RelayConfig, task: TaskView, since: string): CommentView[] {
+  return ladderHandoffs(task, since, config.ladder.accept).filter((c) => TO_OWNER.test(c.body));
+}
+
 // The role that wrote `comment` changed the labels after it and left question on (PLG-125, AUT-11:
 // the director took urgent off and kept question): its comment is no answer, the question is open.
 export function questionKeptBy(task: TaskView, comment: CommentView, questionLabel: string): boolean {
@@ -227,6 +236,8 @@ export function questionRemoved(task: TaskView, questionLabel: string, seen = fa
 // question, the product would be launched again and never passed up (PLG-103 review). Comments of
 // the relay's role sessions (product, director, reviewer, handoff) are never the question either.
 // A new question after that is a «Вопрос:» line, or an answer and a new hold.
+// Null too while the director's handoff to the owner (ownerHandoffs) is newer than the last answer and the
+// last «Вопрос:» line: the question is at the owner's step (PLG-238); his answer or a new «Вопрос:» asks again.
 export type OpenQuestion = { comment: CommentView; by: "line" | "comment" | "label" };
 export type QuestionRun = { role: string; reason: string | null; taskId: string; agentId: string | null; startedAt: string };
 
@@ -234,6 +245,9 @@ export function openQuestion(config: RelayConfig, tasks: readonly TaskView[], ta
   const answers = upperAnswers(config, tasks, task, "", "answer");
   const lastAnswer = answers.at(-1)?.comment.createdAt ?? "";
   const line = task.comments.filter(isQuestionComment).at(-1);
+  // Carried to the owner after it (PLG-238, DST-82 30.12): the question is at the owner's step, not the product's.
+  const carried = ownerHandoffs(config, task, [lastAnswer, line?.createdAt ?? ""].sort().at(-1)!).at(-1);
+  if (carried) return null;
   if (line && line.createdAt > lastAnswer) return { comment: line, by: "line" };
   // The relay put the label itself and routed the case (the third return → the director): not a question for the product.
   if (questionLabelAuthor(task, questionLabel) === RELAY_AUTHOR_NAME) return null;
