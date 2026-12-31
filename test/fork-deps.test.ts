@@ -244,7 +244,7 @@ describe("block / unblock / blocks (PLG-157)", () => {
   });
 
   it("lastEpisode / episodeOutcome: a wait goes on while a row is open; canceled outweighs Done; closed alone is «closed»", () => {
-    const row = (id: number, createdAt: string, resolvedAt: string | null, resolution: BlockRow["resolution"]): BlockRow => ({ id, taskId: "t", blockerId: `b${id}`, blockerKey: `K-${id}`, reason: null, createdByThreadId: null, createdAt, resolvedAt, resolution });
+    const row = (id: number, createdAt: string, resolvedAt: string | null, resolution: BlockRow["resolution"]): BlockRow => ({ id, taskId: "t", blockerId: `b${id}`, blockerKey: `K-${id}`, reason: null, createdByThreadId: null, createdAt, resolvedAt, resolution, ownerNote: null });
     const rows = [row(1, "01", "02", "done"), row(2, "03", "05", "canceled"), row(3, "04", "06", "done")];
     expect(lastEpisode(rows).map((r) => r.id)).toEqual([2, 3]);
     expect(episodeOutcome(lastEpisode(rows))).toEqual({ resolution: "canceled", at: "06" });
@@ -273,6 +273,109 @@ describe("block / unblock / blocks (PLG-157)", () => {
     domain.updateTask({ taskId: other.id, status: "canceled" });
     expect(open()).toEqual([]);
     expect(blocksTable(store.db).historyOf(other.id).map((r) => r.resolution)).toEqual(["closed"]);
+  });
+
+  const label = (projectId: string, name: string) =>
+    store.tasks.listLabels(projectId).find((l) => l.name === name) ?? store.tasks.createLabel({ projectId, name, color: "gray" });
+  const addLabel = (taskId: string, name: string) => {
+    const task = get(taskId);
+    const ids = new Set(store.tasks.listTaskLabels(taskId).map((l) => l.labelId));
+    ids.add(label(task.projectId, name).id);
+    const result = domain.updateTask({ taskId, labelIds: [...ids] });
+    if (!result.ok) throw new Error("label");
+  };
+  const ownerLine = (source: string, why: string, waiting: string, via = "") =>
+    `${source} ждёт владельца или решения (${why}) — ожидание перейдёт на ${waiting}${via ? ` через ${via}` : ""}.`;
+
+  it("PLG-264: block on a task that waits for the owner (owner, approve, question, On Hold) is taken, with the line in the output and the comment", async () => {
+    const plg = project();
+    const owner = make(plg.id, "Ждёт 10 минут владельца", "todo");
+    addLabel(owner.id, "owner");
+    const approve = make(plg.id, "Приёмка владельца", "in_review");
+    addLabel(approve.id, "approve");
+    addLabel(approve.id, "question");
+    const hold = make(plg.id, "Ждёт третьих лиц", "on_hold");
+    const plain = make(plg.id, "Обычная", "todo");
+
+    const work = make(plg.id, "Сборка-кандидат", "in_progress");
+    const result = await cli("block", work.key, "--by", owner.key, "--reason", "нужен её код");
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(get(work.id).status).toBe("todo");
+    expect(result.stdout).toContain(ownerLine(owner.key, "метка `owner`", work.key));
+    const said = comments(work.id).at(-1)!;
+    expect(said.startsWith(`Ждёт ${owner.key}: нужен её код.`)).toBe(true);
+    expect(said).toContain(ownerLine(owner.key, "метка `owner`", work.key));
+    expect(said).toContain("Ожидание владельца по `block` не передаётся");
+
+    const many = make(plg.id, "Ещё", "todo");
+    const json = JSON.parse((await cli("block", many.key, "--by", approve.key, "--by", hold.key, "--by", plain.key, "--reason", "r", "--json")).stdout);
+    expect(json.ownerWaits.map((w: { key: string; why: string }) => [w.key, w.why])).toEqual([
+      [approve.key, "метки `approve`, `question`"],
+      [hold.key, "статус On Hold"],
+    ]);
+    const manyComment = comments(many.id).at(-1)!;
+    expect(manyComment).toContain(ownerLine(approve.key, "метки `approve`, `question`", many.key));
+    expect(manyComment).toContain(ownerLine(hold.key, "статус On Hold", many.key));
+    expect(manyComment).not.toContain(`${plain.key} ждёт владельца`);
+
+    // Down the chain: C waits for B, B for the owner's task — C hears it through B.
+    const chain = make(plg.id, "Дальше по цепочке", "todo");
+    const through = await cli("block", chain.key, "--by", work.key, "--reason", "r");
+    expect(through.stdout).toContain(ownerLine(owner.key, "метка `owner`", chain.key, work.key));
+
+    // No owner wait — no line; the settle after the block does not say it again.
+    const quiet = make(plg.id, "Тихая", "todo");
+    expect((await cli("block", quiet.key, "--by", plain.key, "--reason", "r")).stdout).not.toContain("ждёт владельца");
+    expect(comments(work.id).filter((c) => c.includes("ждёт владельца"))).toHaveLength(1);
+
+    // blocks shows the blockers' status and labels, and where the owner wait comes from.
+    const shown = await cli("blocks", many.key);
+    expect(shown.stdout).toContain(`  ${approve.key} (In Review; метки approve, question) — r\n    ждёт владельца или решения (метки \`approve\`, \`question\`)`);
+    expect(shown.stdout).toContain(`  ${hold.key} (On Hold) — r\n    ждёт владельца или решения (статус On Hold)`);
+    expect(shown.stdout).toContain(`  ${plain.key} (Todo) — r`);
+    expect((await cli("blocks", chain.key)).stdout).toContain(`  ${work.key} (Todo; метки waiting) — r\n    ждёт владельца или решения через ${owner.key} (метка \`owner\`)`);
+    const shownJson = JSON.parse((await cli("blocks", many.key, "--json")).stdout);
+    expect(shownJson.waitsFor.map((w: { key: string; status: string; labels: string[] }) => [w.key, w.status, w.labels.sort()])).toEqual([
+      [approve.key, "in_review", ["approve", "question"]],
+      [hold.key, "on_hold", []],
+      [plain.key, "todo", []],
+    ]);
+  });
+
+  it("PLG-264: a label owner / approve / question or On Hold that appears on a task already waited for — a comment in the waiting tasks, once", async () => {
+    const plg = project();
+    const release = make(plg.id, "Выпуск", "in_progress");
+    const candidate = make(plg.id, "Кандидат", "todo");
+    const next = make(plg.id, "Следующая", "todo");
+    await cli("block", candidate.key, "--by", release.key, "--reason", "нужна сборка");
+    await cli("block", next.key, "--by", candidate.key, "--reason", "нужен кандидат");
+    const before = [candidate, next].map((t) => comments(t.id).length);
+
+    addLabel(release.id, "question");
+    expect(comments(candidate.id).at(-1)).toContain(ownerLine(release.key, "метка `question`", candidate.key));
+    expect(comments(next.id).at(-1)).toContain(ownerLine(release.key, "метка `question`", next.key, candidate.key));
+    expect([candidate, next].map((t) => comments(t.id).length)).toEqual(before.map((n) => n + 1));
+
+    // Another change of the same task: nothing new — no second comment.
+    domain.updateTask({ taskId: release.id, title: "Выпуск 1.0" });
+    expect([candidate, next].map((t) => comments(t.id).length)).toEqual(before.map((n) => n + 1));
+
+    // On Hold on top is a new reason — said again; the wait over and on again — said again.
+    domain.updateTask({ taskId: release.id, status: "on_hold" });
+    expect(comments(candidate.id).at(-1)).toContain(ownerLine(release.key, "метка `question`; статус On Hold", candidate.key));
+    const labels = store.tasks.listTaskLabels(release.id).map((l) => l.labelId).filter((id) => id !== label(plg.id, "question").id);
+    const quiet = comments(candidate.id).length;
+    // The owner wait over: silent (no comment), the row forgets it.
+    domain.updateTask({ taskId: release.id, status: "in_progress", labelIds: labels });
+    expect(comments(candidate.id)).toHaveLength(quiet);
+    expect(open().map((r) => r.ownerNote)).toEqual([null, null]);
+    addLabel(release.id, "owner");
+    expect(comments(candidate.id)).toHaveLength(quiet + 1);
+    expect(comments(candidate.id).at(-1)).toContain(ownerLine(release.key, "метка `owner`", candidate.key));
+
+    // The owner's task Done: the wait ends as usual.
+    domain.updateTask({ taskId: release.id, status: "done" });
+    expect(comments(candidate.id).at(-1)).toContain("Дождалась");
   });
 
   it("MCP: tasks_block, tasks_unblock, tasks_blocks become the CLI's commands", () => {

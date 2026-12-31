@@ -32,6 +32,8 @@ export interface BlockRow {
   createdAt: string;
   resolvedAt: string | null;
   resolution: BlockResolution | null;
+  // The owner wait this row was last warned of (PLG-264, `ownerWaitNote`): «id|why», null — none.
+  ownerNote: string | null;
 }
 
 // From these a task goes to Todo to wait; On Hold waits for people, In Review for its check.
@@ -59,6 +61,9 @@ export function ensureBlocksTable(db: PluginDatabase): void {
   )`);
   db.exec("CREATE UNIQUE INDEX IF NOT EXISTS task_blocks_open_pair ON task_blocks(task_id, blocker_id) WHERE resolved_at IS NULL");
   db.exec("CREATE INDEX IF NOT EXISTS task_blocks_blocker ON task_blocks(blocker_id)");
+  // PLG-264: a column added to the fork's own table (installed boards have the table without it).
+  const columns = db.prepare("PRAGMA table_info(task_blocks)").all() as { name: string }[];
+  if (!columns.some((c) => c.name === "owner_note")) db.exec("ALTER TABLE task_blocks ADD COLUMN owner_note TEXT");
   ready.add(db);
 }
 
@@ -72,6 +77,7 @@ interface RawRow {
   created_at: string;
   resolved_at: string | null;
   resolution: string | null;
+  owner_note?: string | null;
 }
 
 const toRow = (r: RawRow): BlockRow => ({
@@ -84,6 +90,7 @@ const toRow = (r: RawRow): BlockRow => ({
   createdAt: r.created_at,
   resolvedAt: r.resolved_at,
   resolution: r.resolution as BlockResolution | null,
+  ownerNote: r.owner_note ?? null,
 });
 
 export interface BlocksTable {
@@ -92,8 +99,9 @@ export interface BlocksTable {
   waitersOf(blockerId: string): BlockRow[];
   // Every row of the task, oldest first (resolved ones too).
   historyOf(taskId: string): BlockRow[];
-  add(row: { taskId: string; blockerId: string; blockerKey: string; reason: string | null; createdByThreadId: string | null; createdAt: string }): boolean;
+  add(row: { taskId: string; blockerId: string; blockerKey: string; reason: string | null; createdByThreadId: string | null; createdAt: string; ownerNote?: string | null }): boolean;
   resolve(id: number, resolution: BlockResolution, at: string): void;
+  setOwnerNote(id: number, note: string | null): void;
 }
 
 export function blocksTable(db: PluginDatabase): BlocksTable {
@@ -107,10 +115,13 @@ export function blocksTable(db: PluginDatabase): BlocksTable {
     add(row) {
       const result = db
         .prepare(
-          "INSERT OR IGNORE INTO task_blocks (task_id, blocker_id, blocker_key, reason, created_by_thread_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+          "INSERT OR IGNORE INTO task_blocks (task_id, blocker_id, blocker_key, reason, created_by_thread_id, created_at, owner_note) VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
-        .run(row.taskId, row.blockerId, row.blockerKey, row.reason, row.createdByThreadId, row.createdAt);
+        .run(row.taskId, row.blockerId, row.blockerKey, row.reason, row.createdByThreadId, row.createdAt, row.ownerNote ?? null);
       return result.changes > 0;
+    },
+    setOwnerNote(id, note) {
+      db.prepare("UPDATE task_blocks SET owner_note = ? WHERE id = ?").run(note, id);
     },
     resolve(id, resolution, at) {
       db.prepare("UPDATE task_blocks SET resolved_at = ?, resolution = ? WHERE id = ? AND resolved_at IS NULL").run(at, resolution, id);
@@ -257,18 +268,93 @@ export function cyclePath(table: BlocksTable, taskId: string, blockerId: string)
   return null;
 }
 
+// ── Owner wait down the chain (PLG-264) ─────────────────────────────────
+// A blocker that itself waits for the owner or a decision (label owner, approve or question, or status
+// On Hold) passes that wait on to every task that waits for it — skills ahq-owner-zones, ahq-product,
+// ahq-director (31.12): «ожидание владельца по `block` не передаётся». Not refused: `block` says it in
+// its output and comment, the settle says it in the waiting tasks when the label or On Hold appears later.
+
+const OWNER_WAIT_LABELS: readonly LabelKey[] = ["owner", "approve", "question"];
+
+export interface OwnerWait {
+  // The task that waits for the owner: the blocker itself or one it waits for, down the open rows.
+  source: { taskId: string; key: string };
+  // «метка `owner`», «метки `approve`, `question`; статус On Hold».
+  why: string;
+  // Keys between the waiting task and the source, the blocker first; empty when the blocker is the source.
+  via: string[];
+}
+
+/** Why the task itself waits for the owner or a decision; null when it does not. */
+export function ownerWaitWhy(store: TasksApiStore, taskId: string): string | null {
+  const task = store.tasks.getTask(taskId);
+  if (!task || CLOSED.includes(task.status)) return null;
+  const loaded = readRelayConfig(store.dataDir);
+  const names = OWNER_WAIT_LABELS.map((key) => (loaded.status === "ok" ? labelName(loaded.config, key) : key));
+  const have = new Set(store.tasks.listLabelsForTask(taskId).map((l) => l.name.toLowerCase()));
+  const labels = names.filter((name) => have.has(name.toLowerCase()));
+  const parts = [
+    ...(labels.length > 0 ? [`${labels.length > 1 ? "метки" : "метка"} ${labels.map((l) => `\`${l}\``).join(", ")}`] : []),
+    ...(task.status === "on_hold" ? [`статус ${STATUS_LABELS.on_hold}`] : []),
+  ];
+  return parts.length > 0 ? parts.join("; ") : null;
+}
+
+/**
+ * The owner wait a task gets by waiting for `blockerId`: the blocker's own, else the nearest one down its
+ * open rows (A waits for B, B for C, C has `owner` → C, via B). Null when none is on the way.
+ */
+export function ownerWaitThrough(store: TasksApiStore, table: BlocksTable, blockerId: string, whyOf: (taskId: string) => string | null = (id) => ownerWaitWhy(store, id)): OwnerWait | null {
+  const next = new Map<string, string[]>();
+  for (const row of table.listOpen()) next.set(row.taskId, [...(next.get(row.taskId) ?? []), row.blockerId]);
+  const from = new Map<string, string>();
+  const seen = new Set<string>([blockerId]);
+  const queue = [blockerId];
+  while (queue.length > 0) {
+    const at = queue.shift()!;
+    const why = whyOf(at);
+    if (why) {
+      const path = [at];
+      while (from.has(path[0]!)) path.unshift(from.get(path[0]!)!);
+      const keyOf = (id: string) => store.tasks.getTask(id)?.key ?? id;
+      return { source: { taskId: at, key: keyOf(at) }, why, via: path.slice(0, -1).map(keyOf) };
+    }
+    for (const to of next.get(at) ?? []) {
+      if (seen.has(to)) continue;
+      seen.add(to);
+      from.set(to, at);
+      queue.push(to);
+    }
+  }
+  return null;
+}
+
+/** What a row remembers of the owner wait it was warned of: a new one (another source or reason) warns again. */
+export const ownerWaitNote = (wait: OwnerWait | null): string | null => (wait ? `${wait.source.taskId}|${wait.why}` : null);
+
+/** «DST-47 ждёт владельца или решения (метка `owner`) — ожидание перейдёт на DST-57.» and what to do instead. */
+export function ownerWaitLine(wait: OwnerWait, waitingKey: string): string {
+  const via = wait.via.length > 0 ? ` через ${wait.via.join(", ")}` : "";
+  return (
+    `${wait.source.key} ждёт владельца или решения (${wait.why}) — ожидание перейдёт на ${waitingKey}${via}. ` +
+    `Ожидание владельца по \`block\` не передаётся (ahq-owner-zones): жди её, только если ${waitingKey} нужен сам ответ владельца; ` +
+    `нужен её код — строка \`База: <её ветка>\` без \`block\`; нужна приёмка владельца — перенеси этот пункт в задачу, где он и так обязателен.`
+  );
+}
+
 // ── Settle ──────────────────────────────────────────────────────────────
 
 export interface SettleChange {
   taskId: string;
-  kind: "waited" | "rethink" | "priority" | "closed";
+  kind: "waited" | "rethink" | "priority" | "closed" | "owner";
   text: string;
 }
 
 /**
  * Closes the rows whose blocker is Done, Canceled or gone; takes `waiting` off a task whose last blocker
  * is Done («Дождалась …»), turns it into `rethink` when a blocker was canceled or deleted; raises a
- * blocker's priority to the waiting task's. Idempotent: a second call with nothing new does nothing.
+ * blocker's priority to the waiting task's; says in a waiting task that its blocker (or one down the
+ * chain) now waits for the owner (PLG-264). Idempotent: a second call with nothing new does nothing.
  */
 export function settleBlocks(store: TasksApiStore, domain: TasksDomain, now = Date.now()): SettleChange[] {
   const table = blocksTable(store.db);
@@ -351,6 +437,31 @@ export function settleBlocks(store: TasksApiStore, domain: TasksDomain, now = Da
     }
     if (!raised) break;
   }
+
+  // An owner wait that appeared down the chain (PLG-264): said once per row and wait, in the waiting task.
+  const whyCache = new Map<string, string | null>();
+  const whyOf = (id: string) => {
+    if (!whyCache.has(id)) whyCache.set(id, ownerWaitWhy(store, id));
+    return whyCache.get(id)!;
+  };
+  const warn = new Map<string, OwnerWait[]>();
+  for (const row of table.listOpen()) {
+    const wait = ownerWaitThrough(store, table, row.blockerId, whyOf);
+    const note = ownerWaitNote(wait);
+    if (note === row.ownerNote) continue;
+    table.setOwnerNote(row.id, note);
+    if (!wait) continue;
+    const list = warn.get(row.taskId) ?? [];
+    if (!list.some((w) => ownerWaitNote(w) === note)) list.push(wait);
+    warn.set(row.taskId, list);
+  }
+  for (const [taskId, waits] of warn) {
+    const task = store.tasks.getTask(taskId);
+    if (!task) continue;
+    const text = waits.map((w) => ownerWaitLine(w, task.key)).join("\n\n");
+    comment(store, taskId, text);
+    changes.push({ taskId, kind: "owner", text });
+  }
   return changes;
 }
 
@@ -403,9 +514,11 @@ export const BLOCKS_HELP = `  block <key> --by <key> [--by <key> …] --reason "
                                       The task waits for other tasks: Todo with \`waiting\` (from Backlog or In Progress;
                                       On Hold, In Review, Done refused), out of the relay's queue and todoMin until all of
                                       them are Done («Дождалась …», then first in the queue). A blocker Canceled or deleted
-                                      → \`rethink\`. A cycle or a closed blocker is refused without changes
+                                      → \`rethink\`. A cycle or a closed blocker is refused without changes. A blocker that
+                                      waits for the owner (label owner, approve, question or On Hold, itself or down its
+                                      chain) is taken, with a warning in the output and the comment («… ждёт владельца»)
   unblock <key> [--by <key> …]         Take the wait off now (all blockers without --by)
-  blocks <key>                         What the task waits for and who waits for it`;
+  blocks <key>                         What the task waits for (status, labels, owner wait) and who waits for it`;
 
 export const BLOCKS_COMMANDS = ["block", "unblock", "blocks"] as const;
 
@@ -437,9 +550,19 @@ export function runBlocksCli(cmd0: string, target: string | undefined, ctx: Bloc
   const out = (payload: unknown, text: string): CliRunResult => ({ exitCode: 0, stdout: ctx.wantJson ? JSON.stringify(payload) : text });
 
   if (cmd0 === "blocks") {
+    // PLG-264: the blockers' labels and status, and the owner wait the task gets through each of them.
     const waitsFor = table.openFor(task.id).map((r) => {
       const b = ctx.store.tasks.getTask(r.blockerId);
-      return { key: b?.key ?? r.blockerKey, status: b?.status ?? null, reason: r.reason, since: r.createdAt };
+      const labels = b ? ctx.store.tasks.listLabelsForTask(b.id).map((l) => l.name) : [];
+      const wait = b ? ownerWaitThrough(ctx.store, table, b.id) : null;
+      return {
+        key: b?.key ?? r.blockerKey,
+        status: b?.status ?? null,
+        labels,
+        reason: r.reason,
+        since: r.createdAt,
+        ownerWait: wait ? { key: wait.source.key, why: wait.why, via: wait.via } : null,
+      };
     });
     const waitedBy = table.waitersOf(task.id).map((r) => {
       const w = ctx.store.tasks.getTask(r.taskId);
@@ -447,7 +570,13 @@ export function runBlocksCli(cmd0: string, target: string | undefined, ctx: Bloc
     });
     const lines = [
       waitsFor.length > 0 ? `${task.key} ждёт:` : `${task.key} не ждёт других задач.`,
-      ...waitsFor.map((w) => `  ${w.key} (${statusName(w.status)})${w.reason ? ` — ${w.reason}` : ""}`),
+      ...waitsFor.map((w) => {
+        const labels = w.labels.length > 0 ? `; метки ${w.labels.join(", ")}` : "";
+        const owner = w.ownerWait
+          ? `\n    ждёт владельца или решения${w.ownerWait.key === w.key ? "" : ` через ${[...w.ownerWait.via.slice(1), w.ownerWait.key].join(", ")}`} (${w.ownerWait.why})`
+          : "";
+        return `  ${w.key} (${statusName(w.status)}${labels})${w.reason ? ` — ${w.reason}` : ""}${owner}`;
+      }),
       ...(waitedBy.length > 0 ? [`Её ждут:`, ...waitedBy.map((w) => `  ${w.key} (${statusName(w.status)})${w.reason ? ` — ${w.reason}` : ""}`)] : []),
     ];
     return out({ key: task.key, waitsFor, waitedBy }, lines.join("\n"));
@@ -498,22 +627,37 @@ export function runBlocksCli(cmd0: string, target: string | undefined, ctx: Bloc
     }
     blockers.push(blocker);
   }
+  // PLG-264: a blocker that waits for the owner (itself or down its chain) — said, not refused.
+  const ownerWaits = blockers.map((blocker) => ownerWaitThrough(ctx.store, table, blocker.id));
   const updated = ctx.store.transaction(() => {
     const labels = new Set(ctx.store.tasks.listTaskLabels(task.id).map((l) => l.labelId));
     labels.add(labelId(ctx.store, task.projectId, "waiting"));
     const result = ctx.domain.updateTask({ taskId: task.id, ...(task.status !== "todo" ? { status: "todo" as const } : {}), labelIds: [...labels], authorName });
     if (!result.ok) throw new Error(result.error.message);
-    for (const blocker of blockers) {
-      table.add({ taskId: task.id, blockerId: blocker.id, blockerKey: blocker.key, reason, createdByThreadId: ctx.invokingThreadId ?? null, createdAt: at });
-    }
+    blockers.forEach((blocker, index) => {
+      table.add({ taskId: task.id, blockerId: blocker.id, blockerKey: blocker.key, reason, createdByThreadId: ctx.invokingThreadId ?? null, createdAt: at, ownerNote: ownerWaitNote(ownerWaits[index] ?? null) });
+    });
     return result.task;
   });
   const keys = blockers.map((b) => b.key);
-  const text = `Ждёт ${keys.join(", ")}: ${reason}. Снимет код, когда ${keys.length > 1 ? "все будут" : "она будет"} Done; снять раньше — \`paseo-tasks unblock ${task.key}\`.`;
+  const warned = ownerWaits.filter((w, i): w is OwnerWait => w !== null && ownerWaits.findIndex((o) => ownerWaitNote(o) === ownerWaitNote(w)) === i);
+  const warnings = warned.map((w) => ownerWaitLine(w, task.key));
+  const text = [
+    `Ждёт ${keys.join(", ")}: ${reason}. Снимет код, когда ${keys.length > 1 ? "все будут" : "она будет"} Done; снять раньше — \`paseo-tasks unblock ${task.key}\`.`,
+    ...warnings,
+  ].join("\n\n");
   comment(ctx.store, task.id, text, authorName);
   settleBlocks(ctx.store, ctx.domain, now);
   const after = ctx.store.tasks.getTask(task.id);
-  return out({ key: task.key, task: after ? { ...updated, priority: after.priority } : updated, waitsFor: table.openFor(task.id).map((r) => r.blockerKey) }, `${task.key}: ${text}`);
+  return out(
+    {
+      key: task.key,
+      task: after ? { ...updated, priority: after.priority } : updated,
+      waitsFor: table.openFor(task.id).map((r) => r.blockerKey),
+      ownerWaits: warned.map((w) => ({ key: w.source.key, why: w.why, via: w.via, text: ownerWaitLine(w, task.key) })),
+    },
+    `${task.key}: ${text}`,
+  );
 }
 
 // ── MCP (server/bridge.ts) ──────────────────────────────────────────────
@@ -524,7 +668,7 @@ export const BLOCKS_MCP_TOOLS = [
   {
     name: "tasks_block",
     description:
-      "The task waits for other tasks: it goes to Todo with label waiting, out of the relay's queue until all blockers are Done; then the code takes the label off («Дождалась …») and the task is first in the queue. A blocker Canceled or deleted → label rethink. Refused (no changes) for a cycle, a closed blocker, or the task On Hold / In Review / Done.",
+      "The task waits for other tasks: it goes to Todo with label waiting, out of the relay's queue until all blockers are Done; then the code takes the label off («Дождалась …») and the task is first in the queue. A blocker Canceled or deleted → label rethink. Refused (no changes) for a cycle, a closed blocker, or the task On Hold / In Review / Done. A blocker that waits for the owner or a decision (label owner, approve, question or On Hold, itself or down its chain) is taken with a warning (ownerWaits): the owner wait passes on to this task — block on it only if the task needs the owner's answer itself.",
     inputSchema: {
       type: "object",
       properties: {
@@ -548,7 +692,7 @@ export const BLOCKS_MCP_TOOLS = [
   },
   {
     name: "tasks_blocks",
-    description: "What the task waits for (open blockers with their status and reason) and which tasks wait for it.",
+    description: "What the task waits for (open blockers with their status, labels, reason and the owner wait through each) and which tasks wait for it.",
     inputSchema: { type: "object", properties: { key: KEY }, required: ["key"], additionalProperties: false },
   },
 ] as const;

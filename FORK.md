@@ -322,6 +322,14 @@ deps.ts, the open-row check in `wait-until.ts` `--no-wait` and in the decider's 
 `shared/blocks-contract.ts`, registered by `startRelay`). Tests: `test/fork-deps.test.ts` and the PLG-157 cases in
 `test/relay-decide.test.ts`, `test/relay-flow.test.ts`.
 
+An owner wait is not passed on silently (PLG-264, skills ahq-owner-zones / ahq-product / ahq-director 31.12): a
+blocker with label `owner`, `approve` or `question` or status On Hold — itself or down its open rows
+(`ownerWaitThrough`) — is still taken by `block`, but its output, JSON (`ownerWaits`) and the comment «Ждёт KEY» get
+«KEY ждёт владельца или решения (метка …) — ожидание перейдёт на ЖДУЩУЮ [через …]». The settle says the same in the
+waiting tasks when such a label or On Hold appears later; column `owner_note` of `task_blocks` (added by
+`ensureBlocksTable` with `ALTER TABLE` when missing) remembers what a row was warned of, so it is said once per wait
+and reason. `blocks KEY` shows each blocker's status, labels and the owner wait through it.
+
 **Merge points in upstream files**, each marked `// fork: task blocks (FORK.md)`:
 
 - `server/cli-runner.ts`: the import of `./fork/deps`; `${BLOCKS_HELP}` in the help after `${WAIT_HELP}`; one dispatch
