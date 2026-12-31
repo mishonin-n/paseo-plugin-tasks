@@ -11,8 +11,6 @@ import type { PluginDatabase } from "../sqlite";
 export const NOTIFY_QUEUED = 3;
 const BATCH_MS = 15 * 60_000;
 const DIGEST_EVERY_MS = 24 * 3600_000;
-// A held entry (a hanging permission) counts only while the decider still emits it.
-const SEEN_FRESH_MS = 20 * 60_000;
 
 export type Channel = "decision" | "digest";
 
@@ -66,6 +64,10 @@ export interface FlushDeps {
   db: PluginDatabase;
   chainId: string;
   now: number;
+  // When the decider's pass that just put its notices ran (its `now`). A held entry (a hanging permission)
+  // counts only while the decider still emits it: one this pass did not put again is gone — the request was
+  // answered (PLG-151: DST-66 answered at 23:03 went to the director at 23:11 within the old 20-minute grace).
+  passAt: number;
   send: (taskKey: string, text: string, channel: Channel) => Promise<"sent" | "queued">;
   // Is the channel's route batched (15-minute batches, daily digest)? Default: yes.
   batched?: (channel: Channel) => boolean;
@@ -147,8 +149,7 @@ export async function flushOutbox(deps: FlushDeps): Promise<number | null> {
   const due: Row[] = [];
   for (const row of pending("digest")) {
     if (row.hold_minutes) {
-      const fresh = now - Date.parse(row.seen_at) <= SEEN_FRESH_MS;
-      if (!fresh) {
+      if (Date.parse(row.seen_at) < deps.passAt) {
         mark([row.key], "gone");
         continue;
       }
