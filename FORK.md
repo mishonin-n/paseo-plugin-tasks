@@ -23,7 +23,10 @@ Its tables (`relay_runs`, `relay_chain_state`, `relay_once`, `relay_resume`, and
 there. Every relay launch takes its preset from `server/relay/choose.ts` (`choosePreset`), the
 one place to change when presets become per role with provider by quota (design §19a). It also
 remembers a provider's "usage limit" refusal for 30 minutes and sends fresh launches to another
-provider's preset meanwhile (`server/relay/provider-limit.ts`, PLG-36). A waiting permission request is
+provider's preset meanwhile (`server/relay/provider-limit.ts`, PLG-36). A provider switched off in relay.json
+`providers` (PLG-266, design §4.1) is out there for good (`withDisabledProviders`), and every relay `delegate` gets
+`forkSkipProviders` so its quota fallback does not swap one in; tests `test/relay-providers.test.ts`, «PLG-266» in
+`test/relay-flow.test.ts`. A waiting permission request is
 named in the feed and the notice — tool and command or path, 200 characters (`server/relay/permission.ts`, PLG-141). A refusal is no failure of
 the task (PLG-80): with no preset of another provider the launch waits (`hold`), and ZeroSub's free
 accounts (`zerosubRoom` in `server/zerosub-usage.ts`: the candidates of ZeroSub's own `chooseAccount`,
@@ -174,6 +177,9 @@ relay.json `paused` is only the default). It watches task changes by wrapping me
   (pure helpers), `server/relay/feed.ts` (pages of `state.listEvents` — the rows of `paseo-tasks relay events`),
   tests `test/relay-feed.test.ts`.
 
+- `server/domain.ts` `delegate`: the last argument of `choosePresetByQuota(...)` — the relay's
+  `forkSkipProviders` (relay.json `providers` switched off, PLG-266): delegate's own quota fallback does not swap
+  in a preset of a provider the relay does not take. Marked `// fork: relay providers off (PLG-266, FORK.md)`.
 - `server/domain.ts` `delegate` (one line + import): `forkTaskWorkspace(...)` from `server/fork/workspace.ts`
   picks the workspace — a directory asked by the relay (`forkWorkspaceDirectory`: the reviewer's own copy,
   `server/fork/review-copy.ts`, design §14.1), else the card's live workspace; null → upstream creates one.

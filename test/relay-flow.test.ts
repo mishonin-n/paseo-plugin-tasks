@@ -2890,6 +2890,51 @@ describe("relay flow", () => {
     expect(relay!.state.listEvents({ type: "archive" }).some((e) => e.text.includes("агент не этой карточки"))).toBe(true);
   });
 
+  it("PLG-266: a provider off in relay.json — its preset passed over with the reason in the feed, delegate told not to swap it in; the edit works without a restart", async () => {
+    const { make } = board();
+    const claude = preset("Dev Claude", "claude");
+    const codex = domain.createPreset({ name: "Dev Codex", providerId: "codex", modelId: "gpt-6", reasoningLevel: "high", permissionMode: "auto", fallbackPresetIds: [claude.id] }).preset;
+    const first = make("First");
+    await writeConfig({ executors: { PLG: { preset: "Dev Codex", reviewPresets: ["Review Codex", "Dev Claude"] } }, providers: { codex: false } });
+    const delegated: unknown[] = [];
+    const original = domain.delegate.bind(domain);
+    domain.delegate = (async (input: unknown, paseo: unknown) => {
+      delegated.push(input);
+      return original(input as never, paseo as never);
+    }) as TasksDomain["delegate"];
+    start();
+    await relay!.reconcileNow();
+    expect(fake.created.map((c) => c.provider.split("/")[0])).toEqual(["claude"]);
+    expect(delegated[0]).toMatchObject({ taskId: first.id, presetId: claude.id, forkSkipProviders: ["codex"] });
+    const launch = relay!.state.listEvents({ type: "launch" }).map((e) => e.text);
+    expect(launch.join("\n")).toContain("«Dev Codex» пропущена: codex выключен в relay.json");
+    // Switched on again: the next pass reads relay.json anew, the next task goes to Codex.
+    await agentSays(fake.created[0]!.agentId, first.id, "Готово.\nПредлагаю следующим: нет");
+    domain.updateTask({ taskId: first.id, status: "done", authorName: "You" });
+    await turnEnds(fake.created[0]!.agentId);
+    const second = make("Second");
+    await writeConfig({ executors: { PLG: { preset: "Dev Codex", reviewPresets: ["Review Codex", "Dev Claude"] } }, providers: { codex: true } });
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    // The second executor on Codex (the handoff after the first report is on Claude).
+    expect(delegated.find((d) => (d as { taskId: string }).taskId === second.id)).toMatchObject({ presetId: codex.id, forkSkipProviders: [] });
+    expect(fake.created.map((c) => c.provider.split("/")[0])).toContain("codex");
+  });
+
+  it("PLG-266: a wrong value in providers — one error in the log and the relay waits, as with the rest of relay.json", async () => {
+    const { make } = board();
+    make("Work");
+    await writeConfig({ providers: { codex: "off" } });
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    start();
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(fake.created).toHaveLength(0);
+    expect(errors).toHaveBeenCalledTimes(1);
+    expect(String(errors.mock.calls[0]![0])).toContain("providers.codex");
+    errors.mockRestore();
+  });
+
   it("74: relay status without relay.json says the relay is off", async () => {
     board();
     start();

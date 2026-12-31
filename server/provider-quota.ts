@@ -95,13 +95,18 @@ export function choosePresetByQuota(
   usage: readonly ProviderUsageEntry[] | null,
   now: number,
   roomOf?: RoomOf | null,
+  // Providers the caller does not take (the relay's relay.json `providers`, PLG-266): their fallbacks
+  // are never swapped in. The primary is the caller's own choice and stays a candidate.
+  skipProviders: readonly string[] = [],
 ): QuotaChoice {
   if ((!usage && !roomOf) || primary.fallbackPresetIds.length === 0) return { preset: primary, skipped: [] };
+  const off = new Set(skipProviders.map((p) => p.toLowerCase()));
   const chain = [
     primary,
     ...primary.fallbackPresetIds
       .map(getPreset)
-      .filter((preset): preset is Preset => preset !== undefined && preset.id !== primary.id),
+      .filter((preset): preset is Preset => preset !== undefined && preset.id !== primary.id)
+      .filter((preset) => !off.has(preset.providerId.toLowerCase().split("/")[0]!)),
   ];
   const skipped: Preset[] = [];
   for (const preset of chain) {
