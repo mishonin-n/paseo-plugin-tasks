@@ -2189,16 +2189,27 @@ export function wasNoWork(run: RelayRun): boolean {
 }
 
 // Runs of a role on a task today that count against runsPerTaskPerDay.
-function dayRuns(s: ChainSnapshot, taskId: string, role: "executor" | "reviewer"): number {
+function dayRuns(s: ChainSnapshot, taskId: string, role: "executor" | "reviewer"): RelayRun[] {
   const tz = s.chain.workHours?.timezone ?? "UTC";
   const today = dayKey(s.now, tz);
-  return s.runsToday.filter((r) => r.taskId === taskId && r.role === role && dayKey(r.startedAt, tz) === today && !wasNoWork(r)).length;
+  return s.runsToday.filter((r) => r.taskId === taskId && r.role === role && dayKey(r.startedAt, tz) === today && !wasNoWork(r));
+}
+
+/**
+ * When the task first came back from review, or null (PLG-120): a reviewer's «вернуть» (outcome
+ * "returned") or «приёмка владельца» (outcome "owner": the owner's remarks send it back too).
+ * Executor runs from then on are reworks.
+ */
+function firstReturnAt(s: ChainSnapshot, taskId: string): number | null {
+  const runs = [...(s.taskRuns.get(taskId) ?? []), ...s.runsToday.filter((r) => r.taskId === taskId)];
+  const returns = runs.filter((r) => r.role === "reviewer" && r.endedAt && (r.outcome === "returned" || r.outcome === "owner")).map((r) => Date.parse(r.endedAt!));
+  return returns.length > 0 ? Math.min(...returns) : null;
 }
 
 /** Why the queue will not start a reviewer on this task today (runsPerTaskPerDay), or null. */
 export function reviewerDayLimit(s: ChainSnapshot, taskId: string): string | null {
   const limit = s.chain.limits.runsPerTaskPerDay;
-  const started = dayRuns(s, taskId, "reviewer");
+  const started = dayRuns(s, taskId, "reviewer").length;
   return started >= limit ? `запусков проверяющего сегодня ${started} из ${limit}` : null;
 }
 
@@ -2208,12 +2219,21 @@ export function reviewerDayLimit(s: ChainSnapshot, taskId: string): string | nul
  * handoff's choice and the waiting choice (PLG-30). Refusals and launch errors are not counted
  * against the limit (wasNoWork); launch errors are failures, a provider's refusal for its usage
  * limit is not (PLG-80): the task did nothing wrong, and the choice keeps launches off the provider.
+ * Reworks after the task came back from review have a count of their own, with the same limit
+ * (PLG-120): first runs that waited for people used up the day, and the rework stood till tomorrow.
+ * maxReworks bounds the reworks.
  */
 export function executorDayLimit(s: ChainSnapshot, taskId: string): string | null {
   const runs = s.runsToday.filter((r) => r.taskId === taskId && r.role === "executor");
   const limit = s.chain.limits.runsPerTaskPerDay;
-  const started = dayRuns(s, taskId, "executor");
-  if (started >= limit) return `запусков исполнителя сегодня ${started} из ${limit}`;
+  const counted = dayRuns(s, taskId, "executor");
+  const returned = firstReturnAt(s, taskId);
+  const reworks = returned === null ? 0 : counted.filter((r) => Date.parse(r.startedAt) >= returned).length;
+  const first = counted.length - reworks;
+  if (returned === null && first >= limit) return `запусков исполнителя сегодня ${first} из ${limit}`;
+  if (returned !== null && reworks >= limit) {
+    return `доработок исполнителя сегодня ${reworks} из ${limit}${first > 0 ? `; запусков до возврата сегодня ещё ${first}, у них свой счёт` : ""}`;
+  }
   if (runs.filter((r) => r.outcome === "failed" && !isLimitRefusal(r)).length >= 2) return "два запуска исполнителя сегодня не удались";
   return null;
 }

@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { parseRelayConfig, stripJsonComments, type ChainConfig, type RelayConfig } from "../server/relay/config";
 import { choosePreset } from "../server/relay/choose";
 import { FAILED_TURN_SETTLE_MS } from "../server/relay/continuation";
-import { buildQueue, decide, executorDayLimit, pickReviewPreset, WAITS_FOR_TASK, WAITS_FOR_TIME, type DeferredItem } from "../server/relay/decide";
+import { buildQueue, decide, executorDayLimit, pickReviewPreset, WAITS_FOR_PEOPLE, WAITS_FOR_TASK, WAITS_FOR_TIME, type DeferredItem } from "../server/relay/decide";
 import { formatWaitTime, localTimeZone } from "../server/fork/wait-until";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "../server/relay/model";
 import { executorInstructions, HANDOFF_PLAN_REASON, handoffInstructions, handoffRunOf, handoffRunReason, handoffWakeText, isOwnerYes, ownerAnswerFor, ownerReplyText, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "../server/relay/prompts";
@@ -2135,5 +2135,71 @@ describe("relay: a director's comment while the question waits in the owner's ba
   it("the director's own «Директор: да, делай …» after the batch line still returns the task to Todo", () => {
     const t = plg171([comment({ authorName: dir, threadId: "dir", body: "Директор: да, делай вариант (б) — решаю сам, это обратимо.", createdAt: iso(5 * MIN) })]);
     expect(of(decide(snap({ tasks: [t] })), "setStatus")).toEqual([expect.objectContaining({ taskId: t.id, status: "todo", removeLabels: ["question"] })]);
+  });
+});
+
+describe("relay: reworks after a return from review have a day count of their own (PLG-120, live DST-47)", () => {
+  const exec = (taskId: string, minutesAgo: number, patch: Partial<RelayRun>) =>
+    run({ role: "executor", taskId, startedAt: iso(minutesAgo * MIN), endedAt: iso((minutesAgo - 10) * MIN), ...patch });
+  // A run that did no work and went On Hold (DST-47 06:40: six minutes on the owner's phone), and one
+  // that did work, left its report and then went On Hold (DST-47 04:39: commit, «Промежуточный отчёт»).
+  const idleHold = (taskId: string, minutesAgo: number) => exec(taskId, minutesAgo, { outcome: "waiting", detail: WAITS_FOR_PEOPLE, reportCommentId: "c-wait" });
+  const workedHold = (taskId: string, minutesAgo: number) => exec(taskId, minutesAgo, { outcome: "waiting", detail: WAITS_FOR_PEOPLE, reportCommentId: "c-report" });
+  const reviewer = (taskId: string, minutesAgo: number, outcome: RelayRun["outcome"]) =>
+    run({ role: "reviewer", taskId, startedAt: iso(minutesAgo * MIN), endedAt: iso((minutesAgo - 5) * MIN), outcome });
+
+  it("DST-47: two runs On Hold and one report, the reviewer returned → the rework runs today", () => {
+    const t = task("PLG-47", { labels: ["rework"] });
+    const runs = [workedHold(t.id, 200), idleHold(t.id, 120), exec(t.id, 100, { outcome: "reported" }), reviewer(t.id, 50, "returned")];
+    const s = snap({ tasks: [t], runsToday: runs });
+    expect(executorDayLimit(s, t.id)).toBeNull();
+    expect(buildQueue(s).map((q) => [q.task.key, q.kind])).toEqual([["PLG-47", "executor"]]);
+    const actions = decide(s);
+    expect(of(actions, "launchExecutor").map((a) => a.taskId)).toEqual([t.id]);
+    expect(of(actions, "journal").filter((j) => j.onceKey?.startsWith("day-limit:"))).toEqual([]);
+  });
+
+  it("first runs keep the limit of 3 whatever they ended with: On Hold with or without work, Todo waiting for another task", () => {
+    const t = task("PLG-5");
+    const cases: RelayRun[][] = [
+      [idleHold(t.id, 300), idleHold(t.id, 250), idleHold(t.id, 200)],
+      [workedHold(t.id, 300), workedHold(t.id, 250), workedHold(t.id, 200)],
+      [exec(t.id, 300, { outcome: "waiting", detail: WAITS_FOR_TASK }), workedHold(t.id, 250), exec(t.id, 200, { outcome: "reported" })],
+    ];
+    for (const runs of cases) expect(executorDayLimit(snap({ tasks: [t], runsToday: runs }), t.id)).toBe("запусков исполнителя сегодня 3 из 3");
+    expect(executorDayLimit(snap({ tasks: [t], runsToday: [idleHold(t.id, 300), workedHold(t.id, 250)] }), t.id)).toBeNull();
+  });
+
+  it("reworks keep the limit of 3 too: On Hold or waiting for another task after the return counts as a rework", () => {
+    const t = task("PLG-5", { labels: ["rework"] });
+    const before = [idleHold(t.id, 500), exec(t.id, 450, { outcome: "reported" }), reviewer(t.id, 400, "returned")];
+    const after = [workedHold(t.id, 300), exec(t.id, 250, { outcome: "waiting", detail: WAITS_FOR_TASK })];
+    expect(executorDayLimit(snap({ tasks: [t], runsToday: [...before, ...after] }), t.id)).toBeNull();
+    const third = idleHold(t.id, 200);
+    expect(executorDayLimit(snap({ tasks: [t], runsToday: [...before, ...after, third] }), t.id)).toBe(
+      "доработок исполнителя сегодня 3 из 3; запусков до возврата сегодня ещё 2, у них свой счёт",
+    );
+  });
+
+  it("a return on an earlier day makes all of today's runs reworks; the owner's remarks after «приёмка владельца» are a return too", () => {
+    const t = task("PLG-5", { labels: ["rework"] });
+    const yesterday = reviewer(t.id, 30 * 60, "owner");
+    const today = [300, 250, 200].map((m) => exec(t.id, m, { outcome: "reported" }));
+    expect(executorDayLimit(snap({ tasks: [t], runsToday: today, taskRuns: new Map([[t.id, [yesterday]]]) }), t.id)).toBe("доработок исполнителя сегодня 3 из 3");
+  });
+
+  it("the feed says how many runs the task had today and why the next one waits", () => {
+    const t = task("PLG-5", { labels: ["rework"] });
+    const runs = [
+      ...[600, 550, 500].map((m) => idleHold(t.id, m)),
+      reviewer(t.id, 450, "returned"),
+      ...[400, 350, 300].map((m) => exec(t.id, m, { outcome: "reported" })),
+      reviewer(t.id, 250, "returned"),
+    ];
+    const actions = decide(snap({ tasks: [t], runsToday: runs }));
+    expect(of(actions, "launchExecutor")).toHaveLength(0);
+    expect(of(actions, "journal").filter((j) => j.onceKey?.startsWith("day-limit:")).map((j) => j.text)).toEqual([
+      "PLG-5: запуск исполнителя отложен до завтра — доработок исполнителя сегодня 3 из 3; запусков до возврата сегодня ещё 3, у них свой счёт.",
+    ]);
   });
 });
