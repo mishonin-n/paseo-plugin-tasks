@@ -30,6 +30,7 @@ import { IDEAS_BOOLEAN_FLAGS, IDEAS_HELP, isIdeasCommand, runIdeasCli } from "./
 import { ARCHIVED_BOOLEAN_FLAGS, ARCHIVED_HELP, isArchivedListCommand, runArchivedListCli } from "./fork/archived"; // fork: archive (FORK.md)
 import { WAIT_BOOLEAN_FLAGS, WAIT_HELP, isWaitCommand, runWaitCli } from "./fork/wait-until"; // fork: wait until (FORK.md)
 import { BLOCKS_HELP, isBlocksCommand, runBlocksCli } from "./fork/deps"; // fork: task blocks (FORK.md)
+import { labelIdsByName } from "./fork/label-filter"; // fork: label filter (FORK.md)
 
 export interface CliRunContext {
   cwd?: string;
@@ -944,17 +945,13 @@ export async function runTasksCli(
         }
       }
       const labelNames = getRepeatableFlag(parsed, "label", "labels");
-      const labelIds = labelNames.map((name) => {
-        const matches = [...labelById.values()].filter(
-          (l) => l.name.toLowerCase() === name.toLowerCase(),
-        );
-        if (matches.length === 0) {
-          throw new TasksCliError(`label not found: ${name}`, {
-            code: "label_not_found",
-          });
-        }
-        return matches[0]!.id;
-      });
+      const byName = labelIdsByName(labelById.values(), labelNames); // fork: label filter (FORK.md)
+      if (!byName.ok) {
+        throw new TasksCliError(`label not found: ${byName.missing}`, {
+          code: "label_not_found",
+        });
+      }
+      const labelIds = byName.labelIds;
 
       const statuses = getRepeatableFlag(
         parsed,
