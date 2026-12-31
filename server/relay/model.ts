@@ -34,7 +34,8 @@ export interface TaskView {
   createdAt: string;
   updatedAt: string;
   labels: string[];
-  // Only for an epic in In Review or In Progress: its plan (PLG-49, PLG-154).
+  // An epic In Progress: its plan (PLG-49, PLG-154); any task in In Review (an epic: its plan; every task:
+  // its «Готово, когда» for costlyReview, PLG-231) or On Hold.
   description?: string;
   // The epic this task is a sub-task of (PLG-154); absent or null: a top-level task.
   parentId?: string | null;

@@ -2,6 +2,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
+import { costlyReviewSchema } from "./review-cost";
 import { isTimeZone } from "./time";
 
 // An IANA zone name; a typo stops the relay with an error instead of days counted in a wrong zone.
@@ -73,6 +74,8 @@ const chainSchema = z.object({
     directory: z.string().nullable().default(null),
   }).nullable().default(null),
   executors: z.record(z.string(), executorSchema),
+  // Scarce review presets only for costly tasks (PLG-231, server/relay/review-cost.ts); null — no rule.
+  costlyReview: costlyReviewSchema,
   projectLimits: projectLimitsSchema,
   limits: z.object({
     launchesPerDay: z.number().int().min(0).default(20),
@@ -169,6 +172,8 @@ const boardSchema = z.object({
   notify: notifySchema,
   ladder: ladderSchema,
   presets: boardPresetsSchema,
+  // Codex checks only the tasks where a mistake costs more (PLG-231, director 30.12): review-cost.ts.
+  costlyReview: costlyReviewSchema,
   // How many may work at once in a project, by project prefix (PLG-94).
   projectLimits: projectLimitsSchema,
   triageBatch: z.number().int().min(1).default(10),
@@ -270,6 +275,7 @@ function boardToRelay(board: z.infer<typeof boardSchema>): unknown {
       product: presets.product ? { preset: presets.product, fallbackPreset: presets.productFallback } : null,
       director: presets.director ? { preset: presets.director, fallbackPreset: presets.directorFallback, directory: board.directorDirectory } : null,
       executors,
+      costlyReview: board.costlyReview,
       projectLimits: board.projectLimits,
       limits: board.limits,
       timezone: board.timezone,

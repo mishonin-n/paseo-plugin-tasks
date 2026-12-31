@@ -121,8 +121,9 @@ function taskView(store: TasksApiStore, task: Task, prefix: string, withComments
   // An On Hold task may carry its «Вопрос:» there when it was created on hold (ladder.ts questionRemoved).
   // A Todo sub-task may wait for the owner's «да» on an item of his zone (PLG-153): its line is in the
   // description, his answer in its comments.
+  // Any task in In Review: its «Готово, когда» says whether its check is costly (PLG-231, review-cost.ts).
   const subTodo = task.status === "todo" && Boolean(task.parentTaskId);
-  const withDescription = ((task.status === "in_review" || task.status === "in_progress") && labels.includes(epicLabel)) || task.status === "on_hold" || subTodo;
+  const withDescription = task.status === "in_review" || (task.status === "in_progress" && labels.includes(epicLabel)) || task.status === "on_hold" || subTodo;
   const waitsForOwner = task.status === "on_hold" || labels.some((l) => ownerLabels.includes(l)) || (subTodo && ownerZoneHeldLine(task.description) !== null);
   // An epic carries its comments: the relay's hand-over («план одобрен», «правки») and its status
   // changes say which step its lead is on (PLG-85).
