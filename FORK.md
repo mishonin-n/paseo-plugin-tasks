@@ -227,7 +227,7 @@ the shared step, `archiveTaskNow` (one task, now) is what «влить и зак
 At once on closing (PLG-319, design §17.4): between passes the archive timer looks every
 `onCloseCheckSeconds` (30) at Done/Canceled tasks closed within `afterDays` and not settled
 (`relay_once` `archive-now:<task>:<updated_at>`) — `archiveClosedNow`, the same `archiveTaskWorkspace`
-checks; an agent at work or the relay's open run — tried again; the task stays in Done for the pass to
+checks; an agent at work, the relay's open run or a wait the pass respects — tried again (SQL only); the task stays in Done for the pass to
 hide. Kept workspaces go to `archive-closed-now.json`, shown by `relay archive` («Сразу при закрытии»,
 `--json` `closedNow`). `untrackedKeepDirs` now also keeps a task's workspace in those folders.
 Tests: «PLG-319» in `test/fork-archive.test.ts`.
