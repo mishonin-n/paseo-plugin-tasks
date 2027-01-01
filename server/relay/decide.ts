@@ -8,7 +8,7 @@ import { agentLabel, continuationOf, continuationsOf, failedTurnSettlesAt, isAtW
 import { orphanOf, OWNER_STOP_STALE_MINUTES, OWNER_STOPPED, ownerStopped, pastText, sessionsText } from "./orphan";
 import { CLOSED_WITH_DAEMON, closedWithDaemon, isCutOff, isSpawnError, isSpawnFailed, SPAWN_FAILED, SPAWN_FAILURES_PER_DAY } from "./restart";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "./model";
-import { chatIncoming, isOwnerComment, isQuestionComment, ladderHandoffs, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, LEAD_STEP, leadQuestion, leadRunOf, ownerAnswers, ownerZoneHold, planDecision, openQuestion, productRunOf, questionKeptBy, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type OwnerZoneHold, type UrgentStage } from "./ladder";
+import { approveRunOf, chatIncoming, EPIC_ACCEPTANCE_LINE, isOwnerComment, isQuestionComment, ladderAnswers, ladderHandoffs, LEAD_APPROVED_LINE, LEAD_REMARKS_LINE, LEAD_STEP, leadQuestion, leadRunOf, ownerAnswers, ownerZoneHold, planDecision, openQuestion, productRunOf, questionKeptBy, questionRemoved, questionSince, questionText, RELAY_AUTHOR_NAME, upperAnswers, URGENT_LINE, urgentRunOf, type LeadPhase, type OpenQuestion, type OwnerZoneHold, type UrgentStage } from "./ladder";
 import { disputeDecision, handoffRunOf, isOwnerYes, toDirector, urgentToDirector, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST, askLeadHoldText, leadAnswerText, ASK_LEAD_NO_EPIC } from "./prompts";
 import { allClosedAt, epicInbox, leadAsk, wakes, type LeadItem } from "./epic-run";
 import type { EventType, RelayRun, ResumeRow, RunOutcome, RunRole } from "./state";
@@ -107,6 +107,8 @@ function ownComments(task: TaskView | null | undefined, run: RelayRun): CommentV
 function turnKey(run: Pick<RelayRun, "role" | "reason" | "taskId">): string {
   const urgent = urgentRunOf(run);
   if (urgent) return `urgent:${urgent.taskId}:${urgent.stage}`;
+  const approve = approveRunOf(run);
+  if (approve) return `approve:${approve.taskId}:${approve.caseKey}`;
   const lead = leadRunOf(run);
   if (lead) return `lead:${lead.taskId}`;
   if (run.role === "product") return `product:${productRunOf(run)?.prefix ?? ""}`;
@@ -158,6 +160,9 @@ export function decide(s: ChainSnapshot): Action[] {
   const failedNow = new Set<string>();
   const touched = new Set<string>();
   const busy = new Set<string>();
+  // Acceptances that wake the director at once (PLG-300), by task: one case per task and pass.
+  // `since`: when the case arose — a «Директор: …» or the owner's answer after it means it is in hand.
+  const approveCases = new Map<string, { task: TaskView; caseKey: string; since: string; what: string; detail: string | null }>();
   let chainWorking = 0;
   let handoffOpen = false;
   // The handoff's choice as of now: a handoff that answers in this pass changes it before the
@@ -612,6 +617,7 @@ export function decide(s: ChainSnapshot): Action[] {
       } else if (verdict.verdict === "owner") {
         close(run, "owner", { detail: verdict.why, reportCommentId: lastOwn?.id ?? null });
         setStatus(task, { add: ["approve"] });
+        approveCases.set(task.id, { task, caseKey: `review:${run.id}`, since: new Date(now).toISOString(), what: `вердикт проверяющего «приёмка владельца»${verdict.why ? ` — ${verdict.why}` : ""}`, detail: lastOwn ? `Проверяющий (комментарий ${lastOwn.id}):\n${lastOwn.body}` : null });
         decision(task, `приёмка: решает директор${verdict.why ? ` — ${verdict.why}` : ""} (проверяющий просит приёмки выше; владелец — если в результате его зона). «Директор: да» в задаче — Done, «Директор: …» с замечаниями — на доработку.`, `notify:owner:${run.id}`);
       } else {
         const returns = allRuns(task.id).filter((r) => r.role === "reviewer" && r.outcome === "returned").length + 1;
@@ -909,10 +915,19 @@ export function decide(s: ChainSnapshot): Action[] {
 
   // ── Urgent runs (PLG-57): the product or the director on one urgent task ──
   // Not one per project: an urgent case does not wait for the product's other questions.
+  // The director on an acceptance (PLG-300) is the same turn: its runs are read here too.
   const urgentOpen = new Set<string>();
+  // The director's runs at work (urgent or acceptance): a second one is not started on an acceptance.
+  const directorOpen = new Set<string>();
   const onUrgent = (run: RelayRun) => {
-    const of = urgentRunOf(run)!;
+    const approve = approveRunOf(run);
+    const of = urgentRunOf(run) ?? { stage: "director" as const, prefix: approve!.prefix, taskId: approve!.taskId };
+    const onWhat = approve ? "приёмке" : "срочному";
     const who = of.stage === "director" ? "Директор" : `Продакт ${of.prefix}`;
+    const keep = () => {
+      urgentOpen.add(run.id);
+      if (of.stage === "director") directorOpen.add(run.id);
+    };
     const task = byId.get(run.taskId);
     const agent = run.agentId ? s.live.get(run.agentId) : undefined;
     const turnDone = !agent || (!WORKING.has(agent.status) && agent.pendingPermissionIds.length === 0);
@@ -920,16 +935,16 @@ export function decide(s: ChainSnapshot): Action[] {
       close(run, "failed", { detail: why });
       // On its account's limit the agent waits for ZeroSub's continuation a while (PLG-136).
       if (agent && of.stage === "product" && !limitRefusal(run, task)) archive(run, false);
-      journal(`${who} не справился со срочным ${task?.key ?? ""}: ${why}.`, `urgent-failed:${run.id}`, "error", run.taskId, run.agentId ?? undefined);
+      journal(`${who} не справился ${approve ? "с приёмкой" : "со срочным"} ${task?.key ?? ""}: ${why}.`, `urgent-failed:${run.id}`, "error", run.taskId, run.agentId ?? undefined);
     };
     if (carriedTurn(run, agent, task)) {
-      urgentOpen.add(run.id);
+      keep();
       return;
     }
     // ZeroSub carried the turn on in the same agent (PLG-234): the same turn on the urgent task.
     const failure = turnFailure(run, agent, task);
     if (failure === "settling") {
-      urgentOpen.add(run.id);
+      keep();
       return;
     }
     if (failure === "failed") return fail(run.lastError ?? "ошибка хода");
@@ -942,10 +957,10 @@ export function decide(s: ChainSnapshot): Action[] {
       close(run, "reported");
       // The director stays: the owner's answer by Telegram comes back to the one who asked.
       if (of.stage === "product") archive(run, false);
-      journal(`${who} закончил ход по срочному ${task?.key ?? ""}.`, `urgent-done:${run.id}`, "run", run.taskId, run.agentId ?? undefined);
+      journal(`${who} закончил ход по ${onWhat} ${task?.key ?? ""}.`, `urgent-done:${run.id}`, "run", run.taskId, run.agentId ?? undefined);
       return;
     }
-    urgentOpen.add(run.id);
+    keep();
   };
 
   // ── Epic leads (PLG-85, design §16): one turn per step of the epic ───
@@ -1005,7 +1020,7 @@ export function decide(s: ChainSnapshot): Action[] {
   };
 
   for (const run of s.openRuns) {
-    if (urgentRunOf(run)) onUrgent(run);
+    if (urgentRunOf(run) || approveRunOf(run)) onUrgent(run);
     else if (leadRunOf(run)) onLead(run);
     else if (run.role === "executor") onExecutor(run);
     else if (run.role === "reviewer") onReviewer(run);
@@ -1102,7 +1117,10 @@ export function decide(s: ChainSnapshot): Action[] {
       if (latest.role === "handoff") {
         handoffOpen = true;
         handoffRetryOf = null;
-      } else if (urgentRunOf(latest)) urgentOpen.add(latest.id);
+      } else if (urgentRunOf(latest) || approveRunOf(latest)) {
+        urgentOpen.add(latest.id);
+        if (latest.role === "director") directorOpen.add(latest.id);
+      }
       else if (leadRunOf(latest)) leadOpen.add(latest.taskId);
       else productOpen.add(productRunOf(latest)?.prefix ?? "");
       continue;
@@ -1114,6 +1132,7 @@ export function decide(s: ChainSnapshot): Action[] {
         strayOtherSeen.add(stray.id);
         straysOther.push(stray);
         if (product && !openOne) productStray.add(product.prefix);
+        if (latest.role === "director") directorOpen.add(stray.id);
         journal(
           openOne
             ? `${task.key}: продолжение сбойной сессии (${agentLabel(stray)}) работает вместе с ${who} эстафеты — два агента на одном ходе; нового запуска нет.`
@@ -1293,6 +1312,9 @@ export function decide(s: ChainSnapshot): Action[] {
     } else if (!has(task, "approve")) {
       setStatus(task, { status: "done", remove: ["rework"] });
       journal(`${task.key}: approve снят — принято.`);
+    } else {
+      const report = lastReview.reportCommentId ? task.comments.find((c) => c.id === lastReview.reportCommentId) : undefined;
+      approveCases.set(task.id, { task, caseKey: `review:${lastReview.id}`, since: lastReview.endedAt!, what: `вердикт проверяющего «приёмка владельца»${lastReview.detail ? ` — ${lastReview.detail}` : ""}`, detail: report ? `Проверяющий (комментарий ${report.id}):\n${report.body}` : null });
     }
   }
 
@@ -1456,6 +1478,9 @@ export function decide(s: ChainSnapshot): Action[] {
     const text = short(questionText(open));
     if (has(task, "epic")) {
       decision(task, `вопрос ведущего эпика — решает директор: ${text}`, `notify:question:${asked.id}`);
+      if (open.by === "line" && EPIC_ACCEPTANCE_LINE.test(asked.body)) {
+        approveCases.set(task.id, { task, caseKey: `epic:${asked.id}`, since: asked.createdAt, what: "ведущий просит приёмки эпика («Вопрос: директору — приёмка эпика», question)", detail: `Ведущий (комментарий ${asked.id}):\n${asked.body}` });
+      }
       continue;
     }
     if (s.openRuns.some((r) => r.taskId === task.id && r.role !== "product")) continue;
@@ -1502,6 +1527,7 @@ export function decide(s: ChainSnapshot): Action[] {
     const plan = planDecision(config, s.tasks, task, since, label("approve"), isOwnerYes, relayThreads);
     if (plan.kind === "wait") {
       if (!has(task, "approve")) setStatus(task, { add: ["approve"] });
+      approveCases.set(task.id, { task, caseKey: `plan:${since}`, since, what: "план эпика на утверждении (эпик In Review, approve)", detail: null });
       decision(task, `план эпика ждёт одобрения — решает директор (пункты зоны владельца ждут его «да» своими подзадачами, план не держат). «Директор: да» в эпике — одобрен, «Директор: …» — правки ведущему.`, `notify:epic-plan:${task.id}:${since}`);
     } else if (plan.kind === "approved") {
       setStatus(task, { status: "in_progress", remove: ["approve"] });
@@ -1859,8 +1885,81 @@ export function decide(s: ChainSnapshot): Action[] {
     launchesLeft -= 1;
     launched += 1;
     urgentOpen.add(`new:${want.task.id}:${want.stage}`);
+    if (want.stage === "director") directorOpen.add(`new:${want.task.id}:director`);
     launchedOn(choice);
     actions.push({ kind: "launchUrgent", stage: want.stage, taskId: want.task.id, prefix: want.task.prefix.toUpperCase(), presetName: choice.presetName, why: `${want.why}; ${choice.why}`, attempt: want.attempt });
+  }
+
+  // ── Acceptance → the director at once (PLG-300, owner 01.01.2027) ───
+  // The reviewer's verdict «приёмка владельца», an epic plan for approval, the lead's «Вопрос: директору —
+  // приёмка эпика» + question: the director starts at once as on an urgent case (presets.director in
+  // directorDirectory, directorFallback after a failure), not on its pass by the schedule — the owner's
+  // acceptance goes to him at once. One launch per case; a second failure — an error in the feed, the
+  // case waits for the director's pass (its notice is in the inbox). The relay's director at work
+  // (urgent or another acceptance) — no second one: the case takes the next launch after its turn.
+  // A «Директор: …» or the owner's answer after the case: it is in hand, nobody is started.
+  for (const c of approveCases.values()) {
+    const { task, caseKey, since } = c;
+    if (["done", "canceled"].includes(task.status) || !inChain(task)) continue;
+    if (ladderAnswers(task, since, config.ladder.accept).length > 0 || ladderHandoffs(task, since, config.ladder.accept).length > 0 || ownerAnswers(s.tasks, task, since).length > 0) continue;
+    const tried = recentRuns.filter((r) => {
+      const of = approveRunOf(r);
+      return of !== null && of.taskId === task.id && of.caseKey === caseKey;
+    });
+    // At work, ended in this pass (read on the next one), done, or carried on by ZeroSub.
+    if (tried.some((r) => r.outcome !== "failed") || carriedTurns.has(`approve:${task.id}:${caseKey}`)) continue;
+    const stuck = (why: string) =>
+      journal(`Приёмка ${task.key}: директор не запущен — ${why}; приёмка ждёт прохода директора по расписанию (уведомление ему ушло).`, `approve-stuck:${task.id}:${caseKey}`, "error", task.id);
+    if (tried.length >= 2) {
+      stuck("директор дважды не справился");
+      continue;
+    }
+    if (!chain.director) {
+      journal(`Приёмка ${task.key}: директора в эстафете нет (presets.director) — приёмка ждёт его прохода по расписанию.`, `approve-no-director:${task.id}:${caseKey}`, "note", task.id);
+      continue;
+    }
+    if (directorOpen.size > 0) {
+      journal(`Приёмка ${task.key}: директор эстафеты уже работает — второго не запускаю, приёмку запущу после конца его хода.`, `approve-wait:${task.id}:${caseKey}`, "note", task.id);
+      continue;
+    }
+    const choice = choosePreset({ role: "director", prefix: task.prefix, attempt: tried.length + 1, previous: tried.at(-1)?.presetName ?? null }, chooseCtx);
+    if (typeof choice === "string") {
+      stuck("нет заготовки директора");
+      continue;
+    }
+    if (held(choice, `Приёмка ${task.key}`, `approve:${task.id}`, task.id)) continue;
+    let stop: string | null = null;
+    if (paused) {
+      blocked.add("paused");
+      stop = "эстафета на паузе";
+    } else if (launchesLeft <= 0) {
+      blocked.add("launches");
+      stop = "запуски на сегодня кончились";
+    } else if (boardWorking() >= config.maxAgents + config.urgentExtra) {
+      blocked.add("maxAgents");
+      stop = `заняты все ${config.maxAgents + config.urgentExtra} мест`;
+    }
+    if (stop) {
+      journal(`Приёмка ${task.key}: директор пока не запущен — ${stop}; запущу, когда будет можно.`, `approve-hold:${task.id}:${caseKey}:${stop}`, "pause", task.id);
+      continue;
+    }
+    launchesLeft -= 1;
+    launched += 1;
+    urgentOpen.add(`new-approve:${task.id}`);
+    directorOpen.add(`new-approve:${task.id}`);
+    launchedOn(choice);
+    actions.push({
+      kind: "launchApprove",
+      taskId: task.id,
+      prefix: task.prefix.toUpperCase(),
+      presetName: choice.presetName,
+      caseKey,
+      what: c.what,
+      detail: c.detail,
+      why: choice.why,
+      attempt: tried.length + 1,
+      onceKey: `approve-launch:${task.id}:${caseKey}:${tried.length + 1}`,
+    });
   }
 
   // ── Handoff ──────────────────────────────────────────────────────────

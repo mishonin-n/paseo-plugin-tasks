@@ -135,6 +135,12 @@ preset `presets.product`); notifications go by channel through relay.json `notif
 Urgent from below (PLG-57, design §19f): «Срочно:» + urgent wakes the product of the task's project at once
 (`launchUrgent`), its «К директору: срочно» wakes the director (run role `director`, preset `presets.director`,
 folder `directorDirectory`); the relay has no Telegram channel any more — only the director writes to the owner.
+An acceptance wakes the director at once (PLG-300, owner 01.01.2027, design §19f.1): the reviewer's verdict
+«приёмка владельца», an epic plan In Review for approval, the lead's «Вопрос: директору — приёмка эпика» + question
+in an epic start the director like an urgent case (`launchApprove`, run role `director`, reason
+`approve:PREFIX:taskId:review:<run>|plan:<since>|epic:<comment>`), one launch per case (`onceKey`), the fallback
+after a failure, two failures — an error in the feed; no second director while one of the relay's is at work.
+Tests: `test/relay-approve.test.ts`, «PLG-300» in `test/relay-flow.test.ts`.
 The lead of an epic (PLG-85, design §16.1): an epic in Todo, or one the relay handed a step
 («Эстафета: план одобрен» / «правки к плану»), gets the product of its project as its lead — run role
 `product`, reason `lead:PREFIX:taskId:plan|slice` (`server/relay/ladder.ts`), action `launchLead`; the answer to the

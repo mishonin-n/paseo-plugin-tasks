@@ -2206,6 +2206,38 @@ describe("relay flow", () => {
     expect(notices).toHaveLength(0);
   });
 
+  it("PLG-300: the verdict «приёмка владельца» wakes the director in the office at once; the feed says «Запущен директор … на приёмку KEY»; no second one", async () => {
+    const { make } = board();
+    preset("Director", "claude");
+    const office = join(tempDir, "hq");
+    await mkdir(office, { recursive: true });
+    const work = make("Screens", "in_review");
+    const inbox = { command: ["inbox", "{taskKey}", "{message}"], batch: false };
+    await writeConfig({ director: { preset: "Director", directory: office } }, { notify: { decision: inbox, digest: inbox } });
+    start();
+    await relay!.reconcileNow();
+    const reviewer = fake.created.find((c) => c.prompt.includes("Ты проверяющий"))!;
+    await agentSays(reviewer.agentId, work.id, "Экраны сверил.\nВердикт: приёмка владельца — экраны видят пользователи");
+    await turnEnds(reviewer.agentId);
+    // One pass: the verdict read, approve set, the notice, and the director started.
+    await relay!.reconcileNow();
+    expect(notices).toEqual([["inbox", work.key, expect.stringContaining("приёмка: решает директор")]]);
+    const director = fake.created.find((c) => c.prompt.includes(`Приёмка ${work.key}: реши по навыку \`ahq-director\``))!;
+    expect(director).toBeDefined();
+    expect(director.prompt).toContain("Экраны сверил.");
+    expect(fake.workspaces.get(director.workspaceId)!.dir).toBe(office);
+    expect(relay!.state.listEvents({ type: "launch" }).some((e) => e.text.startsWith(`Запущен директор «Director» (claude) на приёмку ${work.key}`))).toBe(true);
+    expect(store.tasks.getTask(work.id)!.status).toBe("in_review");
+    // The next passes: at work, then done — no second director on the same case; it is not archived.
+    await relay!.reconcileNow();
+    await turnEnds(director.agentId);
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(fake.created.filter((c) => c.prompt.includes("Ты — директор"))).toHaveLength(1);
+    expect(fake.archivedAgents).not.toContain(director.agentId);
+    expect(relay!.state.listEvents({ type: "run" }).some((e) => e.text.includes(`Директор закончил ход по приёмке ${work.key}`))).toBe(true);
+  });
+
   it("PLG-85: an epic in Todo without a lead → the relay starts its lead (the product), plan → In Review + approve → «Директор: да» → the lead slices", async () => {
     const { project, make } = board();
     preset("Product", "claude");

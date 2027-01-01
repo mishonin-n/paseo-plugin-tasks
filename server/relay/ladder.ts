@@ -43,6 +43,22 @@ export function urgentRunOf(run: { reason: string | null }): { stage: UrgentStag
   return match ? { stage: match[1] as UrgentStage, prefix: match[2]!.toUpperCase(), taskId: match[3]! } : null;
 }
 
+// Acceptance wakes the director at once (PLG-300, owner 01.01.2027): the reviewer's verdict «приёмка
+// владельца», an epic plan for approval, «Вопрос: директору — приёмка эпика» with question in an epic.
+// One director run per case: "approve:PREFIX:taskId:case", the case being "review:<reviewer run>",
+// "plan:<In Review since>" or "epic:<question comment>".
+export function approveRunReason(prefix: string, taskId: string, caseKey: string): string {
+  return `approve:${prefix.toUpperCase()}:${taskId}:${caseKey}`;
+}
+
+export function approveRunOf(run: { reason: string | null }): { prefix: string; taskId: string; caseKey: string } | null {
+  const match = /^approve:([^:]+):([^:]+):(.+)$/.exec(run.reason ?? "");
+  return match ? { prefix: match[1]!.toUpperCase(), taskId: match[2]!, caseKey: match[3]! } : null;
+}
+
+// The lead's question for the epic's acceptance (prompts.ts, the final step): «Вопрос: директору — приёмка эпика…».
+export const EPIC_ACCEPTANCE_LINE = /^[\s*_]*Вопрос[\s*_]*:[\s*_]*директору[\s*_]*[—–-]+[\s*_]*приёмк[аеуи][\s*_]+эпика/i;
+
 // The lead of an epic (PLG-85, design §16): the product of the epic's project, launched by the
 // relay on the epic itself. "lead:PREFIX:taskId:phase" — "plan" writes the plan for approval,
 // "slice" cuts the approved plan into sub-tasks. Role "product": the same preset and skill.
