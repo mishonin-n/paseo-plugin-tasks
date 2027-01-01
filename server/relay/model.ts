@@ -148,6 +148,9 @@ export type Action =
   | { kind: "launchProduct"; prefix: string; presetName: string; why?: string; attempt: number; taskIds: string[] }
   // Urgent from below (PLG-57): the product of the task's project, or the director, at once on one task.
   | { kind: "launchUrgent"; stage: "product" | "director"; taskId: string; prefix: string; presetName: string; why: string; attempt: number }
+  // An acceptance (PLG-300): the director at once on one case — the reviewer's verdict «приёмка владельца»,
+  // an epic plan for approval, the lead's «Вопрос: директору — приёмка эпика». One launch per case and attempt (onceKey).
+  | { kind: "launchApprove"; taskId: string; prefix: string; presetName: string; caseKey: string; what: string; detail: string | null; why: string; attempt: number; onceKey: string }
   // The lead of an epic (PLG-85): the product of the epic's project on the epic, for its plan or slicing;
   // after slicing (PLG-158) for what the epic owes it (items), the final step, or the wrap before its
   // replacement. `agentId`: the lead's session of the last turn goes on (a new run on it, the prompt

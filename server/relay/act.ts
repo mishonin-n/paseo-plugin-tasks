@@ -6,7 +6,7 @@ import type { TasksApiStore, TasksDomain } from "../domain";
 import { join } from "node:path";
 import { copyHeads, createReviewCopy, findReviewTargets, removeReviewCopy, type ReviewCopy } from "../fork/review-copy";
 import { agentLabel, roleWho } from "./continuation";
-import { LEAD_STEP, leadRunReason, openQuestion, productRunReason, questionText, URGENT_LINE, urgentRunReason } from "./ladder";
+import { approveRunReason, LEAD_STEP, leadRunReason, openQuestion, productRunReason, questionText, URGENT_LINE, urgentRunReason } from "./ladder";
 import { leadCarries } from "./epic-run";
 import { refCommit, resolveTaskBase, reviewBase, taskBaseBranch, worktreeStart } from "../fork/task-base";
 import { reviewSource, taskProjectRoot } from "./review-source";
@@ -16,7 +16,7 @@ import { describeWorkspace } from "../fork/workspace";
 import type { Preset } from "../types";
 import { disabledProviders, labelName, type ChainConfig, type LabelKey, type RelayConfig } from "./config";
 import type { Action, ChainSnapshot } from "./model";
-import { executorInstructions, handoffInstructions, handoffRunReason, handoffWakeText, leadInstructions, productInstructions, reviewerInstructions, urgentDirectorInstructions, urgentProductInstructions, urgentToDirector } from "./prompts";
+import { approveDirectorInstructions, executorInstructions, handoffInstructions, handoffRunReason, handoffWakeText, leadInstructions, productInstructions, reviewerInstructions, urgentDirectorInstructions, urgentProductInstructions, urgentToDirector } from "./prompts";
 import { STATUS_LABELS } from "../../shared/constants";
 import { RELAY_ACTOR, type EventType, type RelayRun, type RelayState } from "./state";
 import { buildQueue, executorDayLimit } from "./decide";
@@ -119,6 +119,8 @@ function describe(action: Action, snapshot: ChainSnapshot): string {
       return `запустить продакта ${action.prefix} «${action.presetName}» на вопросы: ${action.taskIds.map(key).join(", ")}`;
     case "launchLead":
       return `запустить ведущего эпика ${key(action.taskId)} (продакт ${action.prefix} «${action.presetName}», ${LEAD_STEP[action.phase]})`;
+    case "launchApprove":
+      return `приёмка: запустить директора «${action.presetName}» на ${key(action.taskId)} (${action.what})`;
     case "launchUrgent":
       return `срочно: запустить ${action.stage === "director" ? "директора" : `продакта ${action.prefix}`} «${action.presetName}» на ${key(action.taskId)} (${action.why})`;
     case "adoptContinuation":
@@ -192,6 +194,7 @@ function eventOf(action: Action, state: RelayState): { type: EventType; taskId: 
     case "launchProduct":
       return { type: "launch", taskId: action.taskIds[0] ?? null };
     case "launchUrgent":
+    case "launchApprove":
     case "launchLead":
       return { type: "launch", taskId: action.taskId };
     default:
@@ -710,6 +713,54 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       state.setRunAgent(run.id, { agentId: started.threadId, workspaceId: started.workspaceId, provider: used.providerId, presetName: used.name });
       journal(
         `Срочное ${task.key}: запущен ${action.stage === "director" ? "директор" : `продакт ${action.prefix}`} «${used.name}» (${used.providerId})${whyText(action.why, used, preset)}.`,
+        undefined,
+        { type: "launch", taskId: task.id },
+      );
+      return;
+    }
+    case "launchApprove": {
+      // An acceptance (PLG-300): the director at once in its own folder (relay.json directorDirectory),
+      // attached to the task; the task keeps its status. One launch per case and attempt.
+      const task = snapshot.tasks.find((t) => t.id === action.taskId);
+      if (!task) return false;
+      const preset = presetByName(action.presetName);
+      if (!preset) throw new Error(`заготовка «${action.presetName}» не найдена`);
+      if (!state.once(action.onceKey)) return false;
+      const run = state.insertRun({
+        chainId: chain.id,
+        role: "director",
+        taskId: task.id,
+        presetName: preset.name,
+        provider: preset.providerId,
+        attempt: action.attempt,
+        reason: approveRunReason(action.prefix, task.id, action.caseKey),
+      });
+      const extra = approveDirectorInstructions({
+        chain: chain.id,
+        prefix: action.prefix,
+        key: task.key,
+        title: task.title,
+        status: STATUS_LABELS[task.status],
+        what: action.what,
+        detail: action.detail,
+        epic: task.labels.includes(labelName(config, "epic")),
+      });
+      const directory = chain.director?.directory ?? null;
+      const status = store.tasks.getTask(task.id)?.status;
+      let started: { threadId: string; workspaceId: string | null };
+      try {
+        started = await delegate({ taskId: task.id, presetId: preset.id, extraInstructions: extra, ...(directory ? { forkWorkspaceDirectory: directory } : {}) });
+      } catch (error) {
+        state.closeRun(run.id, "failed", { detail: `запуск не удался: ${(error as Error).message}` });
+        throw error;
+      } finally {
+        // delegate moves Todo to In Progress; the task keeps its status.
+        if (status && store.tasks.getTask(task.id)?.status !== status) store.tasks.updateTask(task.id, { status });
+      }
+      const used = startedPreset(store, task.id, started.threadId) ?? preset;
+      state.setRunAgent(run.id, { agentId: started.threadId, workspaceId: started.workspaceId, provider: used.providerId, presetName: used.name });
+      journal(
+        `Запущен директор «${used.name}» (${used.providerId}) на приёмку ${task.key}: ${action.what}${whyText(action.why, used, preset)}.`,
         undefined,
         { type: "launch", taskId: task.id },
       );

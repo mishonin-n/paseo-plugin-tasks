@@ -578,6 +578,33 @@ export function urgentDirectorInstructions(input: UrgentPromptInput & { why: str
   ].join("\n\n");
 }
 
+export interface ApprovePromptInput {
+  chain: string;
+  prefix: string;
+  key: string;
+  title: string;
+  status: string;
+  // What the case is: the reviewer's verdict «приёмка владельца», the epic plan, the lead's question.
+  what: string;
+  // The text to read: the reviewer's verdict, the lead's question; null — read the task.
+  detail: string | null;
+  epic: boolean;
+}
+
+// The director woken by an acceptance (PLG-300, owner 01.01.2027): at once, not on its scheduled pass.
+export function approveDirectorInstructions(input: ApprovePromptInput): string {
+  const yes = input.epic ? `«Директор: да» в ${input.key} одобряет${input.status === "In Review" ? " план" : " эпик"}, «Директор: …» — правки ведущему` : `«Директор: да» и \`paseo-tasks update ${input.key} --status done --remove-label approve\` — принято, «Директор: вернуть — …» — на доработку`;
+  return [
+    `Ты — директор компании Auterva. Приёмка ${input.key}: реши по навыку \`ahq-director\` — своё реши, приёмку владельца отправь сразу. Эстафета «${input.chain}» разбудила тебя сразу, не дожидаясь прохода по расписанию: ${input.what}.`,
+    `### ${input.key} · ${input.status} · ${input.title} (направление ${input.prefix})${input.detail ? `\n${input.detail}` : ""}`,
+    [
+      `Своё (план эпика, приёмка пользовательского после проверяющего и QA — \`company/authority.md\`): комментарий в ${input.key}, который начинается с «Директор:»: ${yes}.`,
+      `Приёмка владельца («посмотри и одобри»: экраны, витрина, страница, знак, сборка-кандидат) — сразу владельцу одним сообщением по навыку \`ahq-notify-owner\` («Приёмка владельца»): что смотреть и что решить, вложения задачи, ссылка на сборку, кнопки; затем в ${input.key} «Директор: приёмка ушла владельцу DD.MM HH:MM», метку approve оставь до ответа. Материалов в задаче нет — «Директор: вернуть — положить в задачу, что смотреть владельцу».`,
+      "Код задач не пиши, других агентов не запускай, к задачам не прикрепляйся: сессию уже привязала эстафета. Закончи ход, когда решил или отправил владельцу.",
+    ].join("\n"),
+  ].join("\n\n");
+}
+
 export interface ProductPromptInput {
   chain: string;
   skill: string;
