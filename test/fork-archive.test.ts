@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runTasksCli } from "../server/cli-runner";
 import { createApiStore, createDomainHandlers, type TasksApiStore, type TasksDomain } from "../server/domain";
-import { archiveSettings, archiveTaskWorkspace, planAndArchive, planText, runArchivePass, type ArchiveSettings } from "../server/fork/archive";
+import { archiveClosedNow, archiveSettings, archiveTaskWorkspace, planAndArchive, planText, runArchivePass, startArchive, type ArchiveSettings } from "../server/fork/archive";
 import { parseRelayConfig, type RelayConfig } from "../server/relay/config";
 import { createRelayState, type RelayState } from "../server/relay/state";
 import { ensureBlocksTable } from "../server/fork/deps";
@@ -502,5 +502,176 @@ describe("PLG-159: archive of closed tasks and their workspaces", () => {
     expect(cli.exitCode).toBe(0);
     expect(cli.stdout).toContain(task.key);
     expect(fake.archivedWorkspaces).toEqual([]);
+  });
+
+  // ── PLG-319: at once when a task closes ──────────────────────────────
+  const JUST = new Date(NOW - 60_000).toISOString();
+  const closeNow = (over: Partial<ArchiveSettings> = {}, at = NOW) => archiveClosedNow({ store, paseo: fake.paseo as never, config, settings: settings({ mode: "live", ...over }), state, now: at });
+  const archiveEvents = () => state.listEvents({ limit: 50 }).filter((e) => e.type === "archive");
+
+  it("PLG-319: Done or Canceled a minute ago — its agents and local workspace go at once, the task stays in Done; one feed line; the next check adds nothing", async () => {
+    const done = card("done", JUST);
+    const a = session(done.id);
+    age(done.id, JUST);
+    fake.agents.set("agent-loose", { id: "agent-loose", status: "closed", workspaceId: null, updatedAt: JUST, archivedAt: null, pendingPermissions: [] });
+    store.tasks.upsertTaskThread({ taskId: done.id, threadId: "agent-loose", workspaceId: null, presetName: "Dev", title: "t", liveStatus: "completed" });
+    age(done.id, JUST);
+    const canceled = card("canceled", JUST);
+    const c = session(canceled.id);
+    age(canceled.id, JUST);
+    const result = await closeNow();
+    expect(fake.archivedWorkspaces.sort()).toEqual([a.workspaceId, c.workspaceId].sort());
+    expect(fake.archivedAgents).toEqual(expect.arrayContaining([a.agentId, c.agentId, "agent-loose"]));
+    expect(result.settled.map((e) => e.key).sort()).toEqual([done.key, canceled.key].sort());
+    expect(archivedAt(done.id)).toBeNull();
+    expect(board_()).toEqual(expect.arrayContaining([done.key, canceled.key]));
+    const lines = archiveEvents();
+    expect(lines).toHaveLength(2);
+    expect(lines.find((e) => e.taskKey === done.key)!.text).toBe(`${done.key} Done → архив сразу: рабочих мест 1, агентов 2. Задача в Done, скроется через 3 дн.`);
+    expect(lines.find((e) => e.taskKey === canceled.key)!.text).toContain(`${canceled.key} Canceled → архив сразу: рабочих мест 1, агентов 1`);
+    await closeNow();
+    expect(archiveEvents()).toHaveLength(2);
+    // The pass after afterDays hides it, as before.
+    await pass({ mode: "live" });
+    expect(archivedAt(done.id)).toBeNull();
+    const later = NOW + 4 * DAY;
+    await planAndArchive({ store, paseo: fake.paseo as never, config, settings: settings({ mode: "live" }), state, now: later });
+    expect(archivedAt(done.id)).not.toBeNull();
+  });
+
+  it("PLG-319: an agent still at work (finishing its report) keeps its workspace — tried again until it ends; the relay's open run too", async () => {
+    const task = card("done", JUST);
+    const w = session(task.id, {}, { status: "running" });
+    age(task.id, JUST);
+    const first = await closeNow();
+    expect(first.waiting).toEqual([{ key: task.key, reason: expect.stringContaining(`в нём работает агент ${w.agentId}`) }]);
+    expect(fake.archivedWorkspaces).toEqual([]);
+    expect(archiveEvents()).toHaveLength(0);
+    fake.agents.get(w.agentId)!.status = "idle";
+    const second = await closeNow();
+    expect(second.settled.map((e) => e.key)).toEqual([task.key]);
+    expect(fake.archivedWorkspaces).toEqual([w.workspaceId]);
+    // The relay's run not closed yet: waits with no call to Paseo.
+    const other = card("done", JUST);
+    const o = session(other.id);
+    age(other.id, JUST);
+    const run = state.insertRun({ chainId: "factory", role: "reviewer", taskId: other.id, agentId: o.agentId, workspaceId: o.workspaceId });
+    expect((await closeNow()).waiting.map((x) => x.key)).toEqual([other.key]);
+    expect(fake.archivedWorkspaces).not.toContain(o.workspaceId);
+    state.closeRun(run.id, "done", {});
+    await closeNow();
+    expect(fake.archivedWorkspaces).toContain(o.workspaceId);
+  });
+
+  it("PLG-319: a worktree goes only merged and clean; unmerged or dirty stays — comment, feed line «оставлено», `relay archive` lists it with the reason", async () => {
+    const root = await repo();
+    const merged = await worktree(root, "plg-1-a", true);
+    const open = await worktree(root, "plg-2-b", false);
+    const dirty = await worktree(root, "plg-3-c", true);
+    await writeFile(join(dirty, "x.txt"), "x\n");
+    const a = card("done", JUST);
+    const b = card("done", JUST);
+    const c = card("done", JUST);
+    const wa = session(a.id, { kind: "worktree", dir: merged, branch: "plg-1-a" });
+    const wb = session(b.id, { kind: "worktree", dir: open, branch: "plg-2-b" });
+    const wc = session(c.id, { kind: "worktree", dir: dirty, branch: "plg-3-c" });
+    for (const t of [a, b, c]) age(t.id, JUST);
+    await writeFile(join(dir, "relay.json"), JSON.stringify({ ...board, archive: { mode: "live" } }));
+    await closeNow();
+    expect(fake.archivedWorkspaces).toEqual([wa.workspaceId]);
+    expect(isDir(open)).toBe(true);
+    expect(isDir(dirty)).toBe(true);
+    expect(fake.archivedAgents).toEqual([wa.agentId]);
+    const lineB = archiveEvents().find((e) => e.taskKey === b.key)!.text;
+    expect(lineB).toContain(`${b.key} Done → архив сразу: рабочих мест 0, агентов 0; оставлено: ${wb.workspaceId} (worktree, ветка plg-2-b) — ветка plg-2-b не влита в main`);
+    expect(lineB).toContain("Список: paseo-tasks relay archive.");
+    expect(store.tasks.listComments(c.id).filter((x) => x.body.startsWith("Архив: не архивировано"))).toHaveLength(1);
+    const cli = await runTasksCli(["relay", "archive"], store, domain);
+    expect(cli.exitCode).toBe(0);
+    expect(cli.stdout).toContain("Сразу при закрытии — рабочие места оставлены (2):");
+    expect(cli.stdout).toContain(`${wb.workspaceId} worktree plg-2-b`);
+    expect(cli.stdout).toContain("есть незакоммиченное или неотслеженное: 1 файл");
+    expect(cli.stdout).toContain(wc.workspaceId);
+    const json = JSON.parse((await runTasksCli(["relay", "archive", "--json"], store, domain)).stdout);
+    expect(json.closedNow.map((e: { key: string }) => e.key).sort()).toEqual([b.key, c.key].sort());
+    // Reopened: it leaves the list.
+    domain.updateTask({ taskId: b.id, status: "todo" });
+    expect((await runTasksCli(["relay", "archive"], store, domain)).stdout).not.toContain(wb.workspaceId);
+  });
+
+  it("PLG-319: not at once — an epic with open sub-tasks and its lead, a workspace another open task shares, the owner's own chats, waiting tasks", async () => {
+    const epic = card("done", JUST, { title: "Эпик" });
+    const lead = session(epic.id);
+    card("todo", OLD, { parentTaskId: epic.id });
+    age(epic.id, JUST);
+    const shared = card("done", JUST);
+    const open = card("in_progress");
+    const ws = session(shared.id);
+    store.tasks.upsertTaskThread({ taskId: open.id, threadId: "agent-open", workspaceId: ws.workspaceId, presetName: "Dev", title: "t", liveStatus: "working" });
+    age(shared.id, JUST);
+    await mkdir(join(dir, "chats", "owner"), { recursive: true });
+    const chat = card("done", JUST);
+    const wchat = session(chat.id, { dir: join(dir, "chats", "owner") });
+    age(chat.id, JUST);
+    const waiting = card("done", JUST);
+    const wwait = session(waiting.id);
+    store.db.prepare("INSERT INTO relay_resume (task_id, reason, created_at) VALUES (?, 'waiting', ?)").run(waiting.id, JUST);
+    age(waiting.id, JUST);
+    await closeNow({ untrackedKeepDirs: [join(dir, "chats")] });
+    expect(fake.archivedWorkspaces).toEqual([]);
+    expect(fake.archivedAgents).toEqual([]);
+    const text = (key: string) => archiveEvents().find((e) => e.taskKey === key)?.text ?? "";
+    expect(text(epic.key)).toBe("");
+    expect(text(waiting.key)).toBe("");
+    expect(text(shared.key)).toContain(`рабочее место нужно задаче ${open.key} (in_progress)`);
+    expect(text(chat.key)).toContain(`личная папка владельца (untrackedKeepDirs: ${join(dir, "chats")})`);
+    for (const id of [lead.workspaceId, wwait.workspaceId, wchat.workspaceId]) expect(fake.workspaces.get(id)!.archived).toBe(false);
+    // The open task closes too: the shared workspace goes with it.
+    domain.updateTask({ taskId: open.id, status: "done" });
+    await closeNow({ untrackedKeepDirs: [join(dir, "chats")] });
+    expect(fake.archivedWorkspaces).toEqual([ws.workspaceId]);
+  });
+
+  it("PLG-319: opened again and closed again — looked at again; older closings, dry-run and onClose false are left to the pass", async () => {
+    const task = card("done", JUST);
+    const first = session(task.id);
+    age(task.id, JUST);
+    await closeNow();
+    expect(fake.archivedWorkspaces).toEqual([first.workspaceId]);
+    // Back in work: a new executor in a new workspace (the archived one is not the card's live one).
+    domain.updateTask({ taskId: task.id, status: "in_progress" });
+    const second = session(task.id);
+    const at = new Date(NOW + 3_600_000).toISOString();
+    domain.updateTask({ taskId: task.id, status: "done" });
+    age(task.id, at);
+    await closeNow({}, NOW + 3_660_000);
+    expect(fake.archivedWorkspaces).toEqual([first.workspaceId, second.workspaceId]);
+    expect(archiveEvents().filter((e) => e.taskKey === task.key)).toHaveLength(2);
+    const old = card("done", OLD);
+    const o = session(old.id);
+    const fresh = card("done", JUST);
+    const f = session(fresh.id);
+    age(fresh.id, JUST);
+    await closeNow({ mode: "dry-run" });
+    await closeNow({ onClose: false });
+    expect(fake.archivedWorkspaces).not.toContain(f.workspaceId);
+    await closeNow();
+    expect(fake.archivedWorkspaces).toContain(f.workspaceId);
+    expect(fake.archivedWorkspaces).not.toContain(o.workspaceId);
+  });
+
+  it("PLG-319: the timer checks closings between passes (relay.json live, onClose on by default)", async () => {
+    await writeFile(join(dir, "relay.json"), JSON.stringify({ ...board, archive: { mode: "live" } }));
+    const task = card("done", new Date(Date.now() - 60_000).toISOString());
+    const w = session(task.id);
+    age(task.id, new Date(Date.now() - 60_000).toISOString());
+    const stop = startArchive({ store, getPaseo: () => fake.paseo as never, state, firstDelayMs: 3_600_000, tickMs: 10 });
+    try {
+      for (let i = 0; i < 100 && fake.archivedWorkspaces.length === 0; i += 1) await new Promise((r) => setTimeout(r, 20));
+    } finally {
+      stop();
+    }
+    expect(fake.archivedWorkspaces).toEqual([w.workspaceId]);
+    expect(archivedAt(task.id)).toBeNull();
   });
 });

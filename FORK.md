@@ -223,6 +223,15 @@ the shared step, `archiveTaskNow` (one task, now) is what «влить и зак
 - `server/bridge.ts`: the import; `...ARCHIVED_MCP_LIST_PROPERTIES` in the `tasks_list` schema;
   `argv.push(...archivedMcpArgs(name, args))` after the ideas line.
 
+
+At once on closing (PLG-319, design §17.4): between passes the archive timer looks every
+`onCloseCheckSeconds` (30) at Done/Canceled tasks closed within `afterDays` and not settled
+(`relay_once` `archive-now:<task>:<updated_at>`) — `archiveClosedNow`, the same `archiveTaskWorkspace`
+checks; an agent at work or the relay's open run — tried again; the task stays in Done for the pass to
+hide. Kept workspaces go to `archive-closed-now.json`, shown by `relay archive` («Сразу при закрытии»,
+`--json` `closedNow`). `untrackedKeepDirs` now also keeps a task's workspace in those folders.
+Tests: «PLG-319» in `test/fork-archive.test.ts`.
+
 ## «Влить и закрыть» (PLG-161, branch `feat/merge-close`)
 
 A task with the label `code` (relay.json `merge.label`) and one worktree of its own (its executors' relay runs and
