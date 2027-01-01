@@ -9,7 +9,7 @@ import { relayStatus, setRelayPaused } from "../relay/control";
 import { buildQuotaSnapshot, quotaLine, quotaText, readQuotaFile, zerosubInstall } from "../relay/quota";
 import { createRelayState, type EventType, type RelayEvent } from "../relay/state";
 import { readZerosubFiles } from "../zerosub-usage";
-import { archiveNow, planText, readArchivePlan } from "./archive";
+import { archiveNow, closedNowKept, closedNowText, planText, readArchivePlan, readClosedNow } from "./archive";
 import { mergeRunner, resultText } from "./merge-close";
 import { RELAY_EVENT_TYPES, type RelayStatus } from "../../shared/relay-contract";
 import { devicesText } from "./leases";
@@ -155,8 +155,11 @@ async function archiveCli(store: TasksApiStore, flag: Flag, wantJson: boolean): 
     if (result.status === "no-paseo") return { exitCode: 1, stdout: "", stderr: "relay archive: Paseo is not reachable yet" };
   }
   const plan = readArchivePlan(store.dataDir);
-  if (!plan) return { exitCode: 1, stdout: "", stderr: "relay archive: no list yet — the archive is off or has not run (relay.json `archive`, a pass every 15 min)" };
-  return { exitCode: 0, stdout: wantJson ? JSON.stringify(plan) : planText(plan) };
+  // Workspaces kept when their task closed (PLG-319): between passes the pass's list does not have them yet.
+  const closedNow = closedNowKept(store, readClosedNow(store.dataDir));
+  if (!plan && closedNow.length === 0) return { exitCode: 1, stdout: "", stderr: "relay archive: no list yet — the archive is off or has not run (relay.json `archive`, a pass every 15 min)" };
+  if (wantJson) return { exitCode: 0, stdout: JSON.stringify({ ...(plan ?? {}), closedNow }) };
+  return { exitCode: 0, stdout: [plan ? planText(plan) : null, closedNowText(closedNow) || null].filter(Boolean).join("\n\n") };
 }
 
 const MERGE_WAIT_MS = 240_000;

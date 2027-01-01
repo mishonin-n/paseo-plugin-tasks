@@ -51,6 +51,10 @@ const archiveSchema = z.object({
   notBases: z.array(z.string().min(1)).default([]),
   // At most so many workspaces archived in one live pass; the rest go on the next one.
   maxPerPass: z.number().int().min(1).default(40),
+  // PLG-319: a task gone Done/Canceled has its agents and workspaces archived at once (checked every
+  // `onCloseCheckSeconds`), by the same checks; `afterDays` hides the task and catches what stayed.
+  onClose: z.boolean().default(true),
+  onCloseCheckSeconds: z.number().int().min(5).default(30),
 });
 
 export type ArchiveSettings = z.infer<typeof archiveSchema>;
@@ -268,6 +272,8 @@ export interface WorkspaceOutcome {
   outcome: "archived" | "ready" | "gone" | "kept";
   reason: string | null;
   agentIds: string[];
+  // kept for now only: an agent still works in it (PLG-319 waits for its end and tries again).
+  busy?: boolean;
 }
 
 export interface ArchiveWorkspaceInput {
@@ -280,6 +286,8 @@ export interface ArchiveWorkspaceInput {
   bases: readonly string[];
   // Branches that never count as a base (archive.notBases).
   notBases?: readonly string[];
+  // Folders never archived with a task (archive.untrackedKeepDirs: the owner's own chats, PLG-319).
+  keepDirs?: readonly string[];
   dryRun: boolean;
   git?: Git;
 }
@@ -288,9 +296,11 @@ export async function archiveTaskWorkspace(paseo: PaseoApi, input: ArchiveWorksp
   const ws = await readWorkspace(paseo, input.workspaceId);
   const base = { workspaceId: input.workspaceId, kind: ws?.kind ?? null, directory: ws?.directory ?? null, branch: ws?.branch ?? null, agentIds: [] as string[] };
   if (!ws || ws.archived) return { ...base, outcome: "gone", reason: null };
+  const keep = ws.directory ? (input.keepDirs ?? []).find((dir) => within(ws.directory!, dir)) : undefined;
+  if (keep) return { ...base, outcome: "kept", reason: `личная папка владельца (untrackedKeepDirs: ${keep})` };
   const inside = input.agents.filter((a) => a.workspaceId === input.workspaceId);
   const working = inside.filter((a) => WORKING_STATUSES.has(a.status) || a.pending);
-  if (working.length > 0) return { ...base, outcome: "kept", reason: `в нём работает агент ${working.map(agentName).join(", ")}` };
+  if (working.length > 0) return { ...base, outcome: "kept", reason: `в нём работает агент ${working.map(agentName).join(", ")}`, busy: true };
   const strangers = inside.filter((a) => !input.ownAgentIds.has(a.id) && a.status !== "closed");
   if (strangers.length > 0) return { ...base, outcome: "kept", reason: `в нём агент не этой задачи: ${strangers.map(agentName).join(", ")}` };
   if (!ws.kind || !LOCAL_WORKSPACE_KINDS.has(ws.kind)) {
@@ -471,8 +481,21 @@ function idsOf(store: TasksApiStore, table: string, sql: string): Set<string> {
   return new Set(store.db.prepare<[], { id: string }>(sql).all().map((r) => r.id));
 }
 
+type KeepFacts = { home: Set<string>; resume: Set<string>; blocks: Set<string>; waits: Set<string>; openRuns: Set<string>; waitingLabel: Set<string> };
+
+function keepFacts(store: TasksApiStore, config: RelayConfig): KeepFacts {
+  return {
+    home: new Set(config.chains.map((c) => store.tasks.getTaskByKey(c.homeTask)?.id).filter((id): id is string => Boolean(id))),
+    resume: idsOf(store, "relay_resume", "SELECT task_id AS id FROM relay_resume"),
+    blocks: idsOf(store, "task_blocks", "SELECT task_id AS id FROM task_blocks WHERE resolved_at IS NULL UNION SELECT blocker_id AS id FROM task_blocks WHERE resolved_at IS NULL"),
+    waits: idsOf(store, "relay_waits", "SELECT task_id AS id FROM relay_waits"),
+    openRuns: idsOf(store, "relay_runs", "SELECT task_id AS id FROM relay_runs WHERE ended_at IS NULL"),
+    waitingLabel: idsOf(store, "task_labels", `SELECT tl.task_id AS id FROM task_labels tl JOIN labels l ON l.id = tl.label_id WHERE l.name = '${(config.labels.waiting ?? "waiting").replace(/'/g, "''")}' COLLATE NOCASE`),
+  };
+}
+
 // Why a closed task stays as it is, or null.
-function keepReason(store: TasksApiStore, task: TaskRow, facts: { home: Set<string>; resume: Set<string>; blocks: Set<string>; waits: Set<string>; openRuns: Set<string>; waitingLabel: Set<string> }): string | null {
+function keepReason(store: TasksApiStore, task: Pick<TaskRow, "id">, facts: KeepFacts): string | null {
   if (facts.home.has(task.id)) return "дом цепочки эстафеты";
   if (facts.resume.has(task.id)) return "ждёт продолжения эстафеты (relay_resume)";
   if (facts.blocks.has(task.id)) return "связана ожиданием с другой задачей (task_blocks)";
@@ -492,15 +515,7 @@ export async function planAndArchive(deps: ArchivePassDeps): Promise<ArchivePlan
   if (!dryRun) store.db.prepare("UPDATE tasks SET archived_at = NULL WHERE archived_at IS NOT NULL AND status NOT IN ('done', 'canceled')").run();
   const agents = await listAgents(paseo);
   const own = ownership(store, agents);
-  const home = new Set(config.chains.map((c) => store.tasks.getTaskByKey(c.homeTask)?.id).filter((id): id is string => Boolean(id)));
-  const facts = {
-    home,
-    resume: idsOf(store, "relay_resume", "SELECT task_id AS id FROM relay_resume"),
-    blocks: idsOf(store, "task_blocks", "SELECT task_id AS id FROM task_blocks WHERE resolved_at IS NULL UNION SELECT blocker_id AS id FROM task_blocks WHERE resolved_at IS NULL"),
-    waits: idsOf(store, "relay_waits", "SELECT task_id AS id FROM relay_waits"),
-    openRuns: idsOf(store, "relay_runs", "SELECT task_id AS id FROM relay_runs WHERE ended_at IS NULL"),
-    waitingLabel: idsOf(store, "task_labels", `SELECT tl.task_id AS id FROM task_labels tl JOIN labels l ON l.id = tl.label_id WHERE l.name = '${(config.labels.waiting ?? "waiting").replace(/'/g, "''")}' COLLATE NOCASE`),
-  };
+  const facts = keepFacts(store, config);
   const cutoff = now - settings.afterDays * DAY_MS;
   const eligible = new Map<string, TaskRow>();
   const kept = new Map<string, { task: TaskRow; reason: string }>();
@@ -562,7 +577,7 @@ export async function planAndArchive(deps: ArchivePassDeps): Promise<ArchivePlan
       // Agents of every eligible task sharing it are its own.
       const owners = new Set<string>(ownAgents);
       for (const other of own.tasksOfWorkspace.get(workspaceId) ?? []) for (const id of own.agentsOf.get(other) ?? []) owners.add(id);
-      const outcome = await archiveTaskWorkspace(paseo, { workspaceId, ownAgentIds: owners, agents, bases, notBases: settings.notBases, dryRun, git });
+      const outcome = await archiveTaskWorkspace(paseo, { workspaceId, ownAgentIds: owners, agents, bases, notBases: settings.notBases, keepDirs: settings.untrackedKeepDirs, dryRun, git });
       if (outcome.outcome === "archived") budget -= 1;
       done.set(workspaceId, outcome);
       outcomes.push(outcome);
@@ -709,6 +724,168 @@ function within(path: string, dir: string): boolean {
   return path === base || path.startsWith(`${base}/`);
 }
 
+// ── At once when a task closes (PLG-319) ──────────────────────────────
+// Owner 01.01.2027: a task gone Done/Canceled (button, command, reviewer, «влить и закрыть», the owner's
+// answer — any way, the board is read) has its agents and workspaces archived at once, by the checks of
+// the pass: a worktree only merged and clean, a workspace another open task needs stays, the owner's own
+// folders (`untrackedKeepDirs`) stay, a task the pass would not touch (waits, open relay run, an epic with
+// open sub-tasks and so its lead, the chain's home) is not touched. An agent still at work (the reviewer
+// finishing its verdict) keeps its workspace: tried again on every check until it ends. The task itself
+// stays in Done; the pass hides it after `afterDays` and catches what stayed (a failure, a hang).
+// Each closing (task + its `updated_at`) is settled once: opened and closed again — looked at again.
+
+export const CLOSED_NOW_FILE = "archive-closed-now.json";
+const CLOSED_NOW_KEEP = 60;
+
+export interface ClosedNowEntry {
+  taskId: string;
+  key: string;
+  status: string;
+  at: string;
+  archivedWorkspaces: number;
+  agents: number;
+  // Workspaces that stayed, with the reason (archived ones are a count).
+  kept: WorkspaceOutcome[];
+}
+
+export interface ClosedNowResult {
+  settled: ClosedNowEntry[];
+  // Tasks tried again on the next check: an agent still at work, or the relay's run still open.
+  waiting: { key: string; reason: string }[];
+}
+
+const closedNowKey = (task: Pick<TaskRow, "id" | "updated_at">) => `archive-now:${task.id}:${task.updated_at}`;
+
+export async function archiveClosedNow(deps: ArchivePassDeps): Promise<ClosedNowResult> {
+  const { store, paseo, config, settings, state, now } = deps;
+  const result: ClosedNowResult = { settled: [], waiting: [] };
+  if (settings.mode !== "live" || !settings.onClose || !state) return result;
+  const git = deps.git ?? runGit;
+  // Older closings belong to the pass; a fresh one not settled yet is looked at (SQL only until one is).
+  const since = now - settings.afterDays * DAY_MS;
+  const fresh = closedTasks(store).filter((t) => Date.parse(t.updated_at) > since && !state.seen(closedNowKey(t)));
+  if (fresh.length === 0) return result;
+  const facts = keepFacts(store, config);
+  const ready: TaskRow[] = [];
+  for (const task of fresh) {
+    const reason = keepReason(store, task, facts);
+    // The relay's run still open: its agent is finishing, the relay closes the run on its pass.
+    if (reason && facts.openRuns.has(task.id)) result.waiting.push({ key: task.key, reason });
+    // Waits, the home, an epic with open sub-tasks: the pass decides later (no line, nothing archived).
+    else if (reason) state.once(closedNowKey(task));
+    else ready.push(task);
+  }
+  if (ready.length === 0) return result;
+  const agents = await listAgents(paseo);
+  const own = ownership(store, agents);
+  const hidden = idsOf(store, "tasks", "SELECT id FROM tasks WHERE archived_at IS NOT NULL");
+  // Another task needs the workspace unless it is closed with nothing holding it (or hidden already).
+  const neededBy = (workspaceId: string, taskId: string): string | null => {
+    for (const other of own.tasksOfWorkspace.get(workspaceId) ?? []) {
+      if (other === taskId || hidden.has(other)) continue;
+      const t = store.tasks.getTask(other);
+      if (!t) continue;
+      if (!CLOSED_STATUSES.has(t.status) || keepReason(store, { id: other }, facts)) return `${t.key} (${t.status})`;
+    }
+    return null;
+  };
+  let budget = settings.maxPerPass;
+  for (const task of ready) {
+    if (budget <= 0) break;
+    const ownAgents = own.agentsOf.get(task.id) ?? new Set<string>();
+    const bases = [...new Set([...(own.basesOf.get(task.id) ?? []), ...ownBase(task), ...(settings.projectBases[task.prefix] ?? []), ...settings.baseBranches])];
+    const outcomes: WorkspaceOutcome[] = [];
+    for (const workspaceId of own.workspacesOf.get(task.id) ?? []) {
+      const needed = neededBy(workspaceId, task.id);
+      if (needed) {
+        const ws = await readWorkspace(paseo, workspaceId);
+        if (ws && !ws.archived) outcomes.push({ workspaceId, kind: ws.kind, directory: ws.directory, branch: ws.branch, outcome: "kept", reason: `рабочее место нужно задаче ${needed}`, agentIds: [] });
+        continue;
+      }
+      const owners = new Set<string>(ownAgents);
+      for (const other of own.tasksOfWorkspace.get(workspaceId) ?? []) for (const id of own.agentsOf.get(other) ?? []) owners.add(id);
+      const outcome = await archiveTaskWorkspace(paseo, { workspaceId, ownAgentIds: owners, agents, bases, notBases: settings.notBases, keepDirs: settings.untrackedKeepDirs, dryRun: false, git });
+      if (outcome.outcome === "archived") budget -= 1;
+      outcomes.push(outcome);
+    }
+    const stays = outcomes.filter((o) => o.outcome === "kept");
+    const inWorkspaces = new Set(outcomes.filter((o) => o.outcome === "archived").flatMap((o) => o.agentIds));
+    // The task's agents outside what was archived and what stays (none, or one already archived).
+    const mine = agents.filter((a) => ownAgents.has(a.id) && !inWorkspaces.has(a.id) && !(a.workspaceId && stays.some((o) => o.workspaceId === a.workspaceId)));
+    const loose = mine.filter((a) => !WORKING_STATUSES.has(a.status) && !a.pending);
+    const busyLoose = mine.filter((a) => WORKING_STATUSES.has(a.status) || a.pending);
+    for (const agent of loose) await paseo.agents.ref(agent.id).archive().catch(() => undefined);
+    const busy = stays.filter((o) => o.busy);
+    if (busy.length > 0 || busyLoose.length > 0) {
+      // Archived what could go; the rest waits for its agent's end (next check).
+      const why = [...busy.map((o) => o.reason ?? ""), ...busyLoose.map((a) => `работает агент ${agentName(a)}`)].join("; ");
+      result.waiting.push({ key: task.key, reason: why });
+      if (inWorkspaces.size + loose.length > 0 || outcomes.some((o) => o.outcome === "archived")) {
+        closedNowLine(deps, task, outcomes.filter((o) => o.outcome === "archived").length, inWorkspaces.size + loose.length, [], `ждёт конца агента: ${why}`);
+      }
+      continue;
+    }
+    state.once(closedNowKey(task));
+    const archived = outcomes.filter((o) => o.outcome === "archived").length;
+    const agentCount = inWorkspaces.size + loose.length;
+    if (archived === 0 && agentCount === 0 && stays.length === 0) continue;
+    for (const o of stays) noteKept(deps, task, o);
+    closedNowLine(deps, task, archived, agentCount, stays, null);
+    result.settled.push({ taskId: task.id, key: task.key, status: task.status, at: new Date(now).toISOString(), archivedWorkspaces: archived, agents: agentCount, kept: stays });
+  }
+  if (result.settled.length > 0) recordClosedNow(store.dataDir, result.settled);
+  return result;
+}
+
+function closedNowLine(deps: ArchivePassDeps, task: TaskRow, workspaces: number, agents: number, stays: WorkspaceOutcome[], waits: string | null): void {
+  const chainId = deps.config.chains[0]?.id;
+  if (!chainId || !deps.state) return;
+  const status = task.status === "done" ? "Done" : "Canceled";
+  const left = stays.map((o) => `${o.workspaceId}${o.kind ? ` (${o.kind}${o.branch ? `, ветка ${o.branch}` : ""})` : ""} — ${o.reason}`);
+  const parts = [`рабочих мест ${workspaces}, агентов ${agents}`];
+  if (left.length > 0) parts.push(`оставлено: ${left.join("; ")}`);
+  if (waits) parts.push(waits);
+  const text = `${task.key} ${status} → архив сразу: ${parts.join("; ")}. Задача в ${status}, скроется через ${deps.settings.afterDays} дн.${left.length > 0 ? " Список: paseo-tasks relay archive." : ""}`;
+  deps.state.addEvent({ chainId, taskId: task.id, taskKey: task.key, type: "archive", text });
+  deps.log?.(text);
+}
+
+export function readClosedNow(dataDir: string): ClosedNowEntry[] {
+  try {
+    const parsed = JSON.parse(readFileSync(join(dataDir, CLOSED_NOW_FILE), "utf8")) as { entries?: ClosedNowEntry[] };
+    return Array.isArray(parsed.entries) ? parsed.entries : [];
+  } catch {
+    return [];
+  }
+}
+
+function recordClosedNow(dataDir: string, entries: ClosedNowEntry[]): void {
+  const ids = new Set(entries.map((e) => e.taskId));
+  const all = [...readClosedNow(dataDir).filter((e) => !ids.has(e.taskId)), ...entries].slice(-CLOSED_NOW_KEEP);
+  const path = join(dataDir, CLOSED_NOW_FILE);
+  writeFileSync(`${path}.tmp`, `${JSON.stringify({ entries: all }, null, 2)}\n`);
+  renameSync(`${path}.tmp`, path);
+}
+
+// Kept workspaces of closings still on the board and still closed (for `relay archive`).
+export function closedNowKept(store: TasksApiStore, entries: readonly ClosedNowEntry[]): ClosedNowEntry[] {
+  return entries.filter((e) => {
+    if (e.kept.length === 0) return false;
+    const row = store.db.prepare<[string], { status: string; archived_at: string | null }>("SELECT status, archived_at FROM tasks WHERE id = ?").get(e.taskId);
+    return Boolean(row && CLOSED_STATUSES.has(row.status) && !row.archived_at);
+  });
+}
+
+export function closedNowText(entries: readonly ClosedNowEntry[]): string {
+  if (entries.length === 0) return "";
+  const lines = [`Сразу при закрытии — рабочие места оставлены (${entries.length}):`];
+  for (const e of entries) {
+    lines.push(`  ${e.key} ${e.status} ${e.at.slice(0, 16).replace("T", " ")} — в архив рабочих мест: ${e.archivedWorkspaces}, агентов: ${e.agents}`);
+    for (const w of e.kept) lines.push(wsLine(w));
+  }
+  return lines.join("\n");
+}
+
 // ── Plan file and text ─────────────────────────────────────────────────
 
 export function readArchivePlan(dataDir: string): ArchivePlan | null {
@@ -818,14 +995,36 @@ export function archiveNow(): Promise<ArchivePassResult> | null {
   return activeRunner ? activeRunner() : null;
 }
 
-// The timer: a pass every `intervalMinutes` of relay.json (read each time), the first a minute after start.
+// At-once archive of fresh closings (PLG-319) in the plugin's process: reads relay.json, then `archiveClosedNow`.
+export async function runClosedNow(deps: ArchiveRunnerDeps): Promise<ClosedNowResult | null> {
+  const loaded = readRelayConfig(deps.store.dataDir);
+  if (loaded.status !== "ok") return null;
+  const settings = archiveSettings(loaded.config);
+  if (settings.status !== "ok" || settings.settings.mode !== "live" || !settings.settings.onClose) return null;
+  let paseo = deps.getPaseo();
+  if (!paseo && deps.ensurePaseo) {
+    await deps.ensurePaseo().catch(() => {});
+    paseo = deps.getPaseo();
+  }
+  if (!paseo) return null;
+  return archiveClosedNow({ store: deps.store, paseo, config: loaded.config, settings: settings.settings, state: deps.state, now: (deps.now ?? Date.now)(), git: deps.git, log: deps.log });
+}
+
+// The timer: a pass every `intervalMinutes` of relay.json (read each time), the first a minute after start;
+// between passes, fresh closings every `onCloseCheckSeconds` (PLG-319). One at a time.
 export function startArchive(deps: ArchiveRunnerDeps & { firstDelayMs?: number; tickMs?: number }): () => void {
   let stopped = false;
   let running: Promise<ArchivePassResult> | null = null;
+  let closing: Promise<unknown> | null = null;
   let lastAt = 0;
+  let lastClosedAt = 0;
+  let started = false;
   let lastError: string | null = null;
   const now = deps.now ?? Date.now;
-  const pass = (): Promise<ArchivePassResult> => {
+  const pass = async (): Promise<ArchivePassResult> => {
+    if (running) return running;
+    // A check of closings at work finishes first: both archive the same workspaces.
+    if (closing) await closing.catch(() => undefined);
     if (running) return running;
     lastAt = now();
     running = runArchivePass(deps)
@@ -843,24 +1042,39 @@ export function startArchive(deps: ArchiveRunnerDeps & { firstDelayMs?: number; 
       });
     return running;
   };
-  const due = (): boolean => {
+  const checkClosed = (): void => {
+    lastClosedAt = now();
+    closing = runClosedNow(deps)
+      .catch((error: unknown) => {
+        deps.log?.(`архив сразу при закрытии не удался — ${error instanceof Error ? error.message : String(error)}`);
+      })
+      .finally(() => {
+        closing = null;
+      });
+  };
+  const tick = (): void => {
+    if (stopped || running || closing) return;
     const loaded = readRelayConfig(deps.store.dataDir);
-    if (loaded.status !== "ok") return false;
+    if (loaded.status !== "ok") return;
     const settings = archiveSettings(loaded.config);
+    if (settings.status === "off") return;
     const minutes = settings.status === "ok" ? settings.settings.intervalMinutes : 15;
-    return settings.status !== "off" && now() - lastAt >= minutes * 60_000;
+    if (started && now() - lastAt >= minutes * 60_000) {
+      void pass();
+      return;
+    }
+    if (settings.status === "ok" && settings.settings.onClose && settings.settings.mode === "live" && now() - lastClosedAt >= settings.settings.onCloseCheckSeconds * 1000) checkClosed();
   };
   activeRunner = pass;
   const first = setTimeout(() => {
+    started = true;
     if (!stopped) void pass();
   }, deps.firstDelayMs ?? 60_000);
-  const tick = setInterval(() => {
-    if (!stopped && !running && due()) void pass();
-  }, deps.tickMs ?? 60_000);
+  const timer = setInterval(tick, deps.tickMs ?? 10_000);
   return () => {
     stopped = true;
     if (activeRunner === pass) activeRunner = null;
     clearTimeout(first);
-    clearInterval(tick);
+    clearInterval(timer);
   };
 }
