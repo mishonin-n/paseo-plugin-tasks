@@ -768,11 +768,11 @@ export async function archiveClosedNow(deps: ArchivePassDeps): Promise<ClosedNow
   const facts = keepFacts(store, config);
   const ready: TaskRow[] = [];
   for (const task of fresh) {
+    // The relay's run still open (its agent finishing), a wait the code ends right after the closing
+    // (task_blocks, relay_resume), an epic whose sub-tasks close later: looked at again on every check,
+    // SQL only, no line; after `afterDays` it is the pass's.
     const reason = keepReason(store, task, facts);
-    // The relay's run still open: its agent is finishing, the relay closes the run on its pass.
-    if (reason && facts.openRuns.has(task.id)) result.waiting.push({ key: task.key, reason });
-    // Waits, the home, an epic with open sub-tasks: the pass decides later (no line, nothing archived).
-    else if (reason) state.once(closedNowKey(task));
+    if (reason) result.waiting.push({ key: task.key, reason });
     else ready.push(task);
   }
   if (ready.length === 0) return result;

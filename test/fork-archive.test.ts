@@ -630,6 +630,10 @@ describe("PLG-159: archive of closed tasks and their workspaces", () => {
     domain.updateTask({ taskId: open.id, status: "done" });
     await closeNow({ untrackedKeepDirs: [join(dir, "chats")] });
     expect(fake.archivedWorkspaces).toEqual([ws.workspaceId]);
+    // The wait ends after the closing (the code resolves task_blocks, relay_resume goes): archived then, not skipped.
+    store.db.prepare("DELETE FROM relay_resume WHERE task_id = ?").run(waiting.id);
+    await closeNow({ untrackedKeepDirs: [join(dir, "chats")] });
+    expect(fake.archivedWorkspaces).toEqual([ws.workspaceId, wwait.workspaceId]);
   });
 
   it("PLG-319: opened again and closed again — looked at again; older closings, dry-run and onClose false are left to the pass", async () => {
