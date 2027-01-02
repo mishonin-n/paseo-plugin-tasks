@@ -2621,6 +2621,21 @@ describe("relay flow", () => {
       sh(dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", file);
       return sh(dir, "rev-parse", "HEAD");
     };
+    // A commit whose first 7 characters are digits only, as about 1 in 27 commits are (PLG-395): the same change
+    // committed again with another message until its hash reads as a number.
+    const digitCommitIn = async (dir: string, file: string, text: string) => {
+      const first = await commitIn(dir, file, text);
+      const parent = sh(dir, "rev-parse", "HEAD^");
+      const tree = sh(dir, "rev-parse", "HEAD^{tree}");
+      for (let n = 0; n < 5000; n++) {
+        const sha = /^\d{7}/.test(first) && n === 0 ? first : sh(dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", tree, "-p", parent, "-m", `${file} ${n}`);
+        if (/^\d{7}/.test(sha)) {
+          sh(dir, "update-ref", "HEAD", sha);
+          return sha;
+        }
+      }
+      throw new Error("no commit of digits");
+    };
     // The executor reports and goes to In Review; the reviewer starts. Returns the reviewer and its copy.
     const toReview = async (report: string) => {
       const { make } = board();
@@ -2738,6 +2753,33 @@ describe("relay flow", () => {
       expect([...(await findReviewTargets(tempDir, report)).values()].map((t) => t.repo)).toEqual([inner]);
       // Only the separate repository knows a commit: it is copied.
       expect([...(await findReviewTargets(tempDir, `Работа в ${app}, коммит ${quoted.slice(0, 8)}.`)).values()].map((t) => t.repo)).toEqual([app]);
+    });
+
+    it("PLG-395: a short hash of digits only finds its commit; the separate repository merely mentioned gets no copy", async () => {
+      const inner = join(tempDir, "plugins", "inner");
+      await commitIn(inner, "code.ts", "inner v1");
+      const fixed = await digitCommitIn(inner, "code.ts", "inner v2");
+      const app = join(outerDir, "app");
+      const quoted = await commitIn(app, "app.ts", "app v1");
+      const { findReviewTargets } = await import("../server/fork/review-copy");
+      const report = `Сделано: коммит ${fixed.slice(0, 7)}. Проверил на отчёте другой задачи: ${app} @ ${quoted.slice(0, 8)}.`;
+      expect([...(await findReviewTargets(tempDir, report)).values()].map((t) => [t.repo, t.commit])).toEqual([[inner, fixed]]);
+      // 8 characters too.
+      expect([...(await findReviewTargets(tempDir, `Сделано: коммит ${fixed.slice(0, 8)}.`)).values()].map((t) => t.commit)).toEqual([fixed]);
+    });
+
+    it("PLG-395: dates, numbers and task keys of a report are no commit when no repository knows them, nor push out real hashes", async () => {
+      const inner = join(tempDir, "plugins", "inner");
+      const fixed = await commitIn(inner, "code.ts", "inner v1");
+      const { findReviewTargets } = await import("../server/fork/review-copy");
+      const numbers = "Проверено 20270102 и 20261231, прогонов 1234567, 7654321, 9999999, задачи PLG-395 и DST-1234567, время 1767225600.";
+      expect((await findReviewTargets(tempDir, `Сделано. ${numbers}\nПредлагаю следующим: нет`)).size).toBe(0);
+      // Fifty numbers before the real hash: it is still found.
+      const many = Array.from({ length: 50 }, (_, i) => String(1000000 + i * 7919)).join(", ");
+      // The hash with a letter a–f, as a word of digits after fifty numbers would be past the limit.
+      const word = fixed.slice(0, Math.max(7, fixed.search(/[a-f]/) + 1));
+      const found = await findReviewTargets(tempDir, `Числа: ${many}. ${numbers} Сделано: коммит ${word}.`);
+      expect([...found.values()].map((t) => [t.repo, t.commit])).toEqual([[inner, fixed]]);
     });
 
     it("a report without commits: the reviewer is told to cut the copy himself and where from", async () => {

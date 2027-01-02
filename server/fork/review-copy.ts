@@ -15,6 +15,9 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 const LINKED_DEPENDENCIES = ["node_modules"];
 // How many hex words of a report are tried as commits.
 const MAX_COMMIT_WORDS = 40;
+// How many words of digits only are tried as commits, on top of the hex words: numbers of a report must not push out
+// real hashes (PLG-395).
+const MAX_NUMBER_WORDS = 10;
 
 function git(cwd: string, args: string[], timeoutMs = 60_000): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -107,6 +110,12 @@ async function toplevel(dir: string): Promise<string | null> {
   return git(at, ["rev-parse", "--show-toplevel"]).catch(() => null);
 }
 
+// A word of 8 digits that reads as a date YYYYMMDD of 1900–2099.
+function isDate(word: string): boolean {
+  const date = /^(19|20)\d\d(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$/;
+  return date.test(word);
+}
+
 // Absolute paths, hex words (commits) and branch-like words of a report.
 function reportWords(report: string) {
   const paths = new Set<string>();
@@ -115,11 +124,18 @@ function reportWords(report: string) {
     if (path.length > 1) paths.add(path);
   }
   const commits = new Set<string>();
+  const numbers = new Set<string>();
   for (const match of report.matchAll(/(?<![0-9A-Za-z_/-])([0-9a-f]{7,40})(?![0-9A-Za-z_-])/g)) {
-    // A date or a number is not a commit.
-    if (/[a-f]/.test(match[1]!)) commits.add(match[1]!);
-    if (commits.size >= MAX_COMMIT_WORDS) break;
+    const word = match[1]!;
+    if (/[a-f]/.test(word)) {
+      if (commits.size < MAX_COMMIT_WORDS) commits.add(word);
+    }
+    // About 1 in 27 commits has 7 first characters of digits only (PLG-395): a word of digits is a commit only when
+    // a candidate repository knows it (the lookup in findReviewTargets), a date (20270102) never.
+    else if (numbers.size < MAX_NUMBER_WORDS && !isDate(word)) numbers.add(word);
+    if (commits.size >= MAX_COMMIT_WORDS && numbers.size >= MAX_NUMBER_WORDS) break;
   }
+  for (const word of numbers) commits.add(word);
   const branches = new Set<string>();
   const branchWord = /^[A-Za-z0-9][A-Za-z0-9._/-]*[A-Za-z0-9]$/;
   // Right after «ветка/ветке/ветку/branch», or in backticks with a slash (feat/…, fix/…).
